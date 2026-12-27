@@ -80,11 +80,19 @@ def test_ci_python_matrix_should_be_timeout_bounded() -> None:
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     python_section = workflow.split("  test-python:", 1)[1].split("  test-rust-core:", 1)[0]
     # The full Windows suite grew past 15,200 tests (90m) and the Linux py3.12 coverage + eval
-    # lane reached 45m00s as the suite grew past 16,000 tests (75m); py3.11 retains 45m.
-    assert (
-        "timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || "
-        "(matrix.python-version == '3.12' && 75 || 45) }}" in python_section
-    )
+    # lane reached 45m00s as the suite grew past 16,000 tests (75m); py3.11 comes close to it.
+    assert "timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 75 }}" in python_section
+
+
+def test_one_python_job_should_have_ripgrep() -> None:
+    # Without this step, the tests that compare tg with ripgrep are skipped and CI stays green.
+    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    python_section = workflow.split("  test-python:", 1)[1].split("  test-rust-core:", 1)[0]
+    step = python_section.split("- name: Install ripgrep (one Linux job)", 1)[1]
+    step = step.split("- name: Run Pytest", 1)[0]
+    assert "if: runner.os == 'Linux' && matrix.python-version == '3.12'" in step
+    assert "sha256sum -c -" in step
+    assert '>> "$GITHUB_PATH"' in step
 
 
 def test_ci_gpu_workflow_should_keep_dependency_retry_guards() -> None:

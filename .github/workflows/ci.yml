@@ -569,9 +569,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     # The Windows lane reached the 60-minute job limit as the suite grew past 15,200 tests,
     # and the Linux Python 3.12 coverage + eval lane reached the 45-minute limit as the suite
-    # grew past 16,000 tests (run 49363235147 hit 45m00s on tests/eval). Keep bounded headroom
-    # for Windows and the Python 3.12 coverage lane; Python 3.11 runs the eval gate within 45m.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || (matrix.python-version == '3.12' && 75 || 45) }}
+    # grew past 16,000 tests (run 49363235147 hit 45m00s on tests/eval). Python 3.11 has since
+    # come within minutes of it too.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 75 }}
     permissions:
       contents: read
     strategy:
@@ -671,6 +671,23 @@ jobs:
           }
           throw "Dependency install failed after 5 attempts."
           
+      - name: Install ripgrep (one Linux job)
+        # Without it, every test that compares tg with ripgrep is skipped; the other jobs still
+        # cover tg without ripgrep, and this one has room in its time limit. Pinned because the
+        # comparisons follow one version's output (16.0 changed `--json` for multi-line matches).
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        env:
+          RG: ripgrep-15.1.0-x86_64-unknown-linux-musl
+          RG_SHA256: 1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 -o rg.tar.gz "https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/$RG.tar.gz"
+          echo "$RG_SHA256  rg.tar.gz" | sha256sum -c -
+          tar xzf rg.tar.gz
+          "$RG/rg" --version
+          echo "$RUNNER_TEMP/$RG" >> "$GITHUB_PATH"
+
       - name: "Task 22 diagnostic: which route does an explicit --gpu-device-ids search take"
         # NON-GATING (continue-on-error): pure instrumentation for the PR #868 dispute over
         # whether `resolve_native_tg_binary()` returns a real, working native binary on THIS job
