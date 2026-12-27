@@ -134,7 +134,8 @@ run_python() {
     # CLI being present, not the Python package). The rust lane is green WITHOUT it and stays that
     # way; only the lane that needs it gets it.
     #
-    # This makes the python lane a deliberate SUPERSET of CI: it runs tests CI skips. That is the
+    # This makes the python lane a deliberate SUPERSET of CI's `test-python`: it runs tests that
+    # job skips (CI runs the end-to-end ones in `native-build-smoke`). That is the
     # safe direction (more coverage, not less) but it is still a divergence -- a failure here may
     # not correspond to any CI failure. The GitHub run remains the arbiter.
     ( cd /work && uv pip install --python /work/.venv/bin/python -e ".[dev,ast]" ast-grep-cli )
