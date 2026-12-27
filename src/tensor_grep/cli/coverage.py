@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import json
 import sqlite3
-import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -206,8 +205,7 @@ def _ast_cache_entries(root: Path, floor: Path | None = None) -> dict[str, tuple
     ignore_policy = sorted(repo_map._SKIP_DIR_NAMES)
     connection = symbols_cache._database(cache_root, cache_path)
     try:
-        deadline = time.monotonic() + 0.25
-        connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        symbols_cache._limit_work(connection, None)
         generation = connection.execute(
             "SELECT id, created, complete, scope FROM generations "
             "WHERE scope IN (?, ?) ORDER BY created DESC LIMIT 1",

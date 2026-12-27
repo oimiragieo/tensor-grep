@@ -636,6 +636,8 @@ class SymbolGeneration:
                 try:
                     connection = _database(self.root, self.path, deadline=self.deadline)
                 except (sqlite3.Error, ValueError):
+                    if self.deadline is not None and time.monotonic() >= self.deadline:
+                        raise  # out of time, not corrupt: keep the published cache
                     rebuilt = True
                     connection = _database(
                         self.root, self.path, rebuild=True, deadline=self.deadline

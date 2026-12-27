@@ -227,3 +227,48 @@ def test_a_slow_machine_does_not_discard_a_healthy_symbol_cache(
     # A caller's own deadline still counts wall time.
     with pytest.raises(sqlite3.OperationalError, match="interrupted"):
         symbols_cache._database(tmp_path, path, deadline=clock.monotonic() + 1.0)
+
+
+def test_a_deadline_during_publication_keeps_the_published_symbol_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generation = symbols_cache.SymbolGeneration(
+        tmp_path,
+        scope=tmp_path,
+        max_bytes=1,
+        ignore_policy=[],
+        deadline=time.monotonic() + 60.0,
+        persist_cache=False,
+    )
+    built = symbols_cache._database(tmp_path, generation.path, rebuild=True)
+    built.executemany(
+        "INSERT INTO entries VALUES(?,'{}','r',1)", [(f"key{i}",) for i in range(3000)]
+    )
+    built.commit()
+    generation.path.parent.mkdir(parents=True)
+    generation.path.write_bytes(built.serialize())
+    built.close()
+    published = generation.path.read_bytes()
+    real_read = symbols_cache.read_confined
+    lost = [0.0]
+
+    def slow_read(*args: object) -> bytes:
+        lost[0] = 120.0  # the caller's deadline passes while the old cache is read
+        return real_read(*args)
+
+    monkeypatch.setattr(symbols_cache, "read_confined", slow_read)
+    monkeypatch.setattr(
+        symbols_cache,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: time.monotonic() + lost[0],
+            thread_time=time.thread_time,
+            time=time.time,
+        ),
+    )
+    generation._persist("merkle", True)
+
+    assert lost[0], "the published cache was never read"
+    kept = generation.path.read_bytes() == published  # a bool: no database dump on failure
+    assert kept
+    assert generation.cache_status == "not-persisted: interrupted"

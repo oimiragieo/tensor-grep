@@ -322,8 +322,9 @@ def _validate_hybrid_sqlite_schema(work_db: Path) -> str | None:
     try:
         conn.setlimit(sqlite3.SQLITE_LIMIT_TRIGGER_DEPTH, 0)
         conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
-        deadline = time.monotonic() + 2.0
-        conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        # CPU time, not wall time: a busy machine must not make a healthy index look corrupt.
+        end = time.thread_time() + 2.0
+        conn.set_progress_handler(lambda: int(time.thread_time() >= end), 1000)
         if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
             return "corrupt_index"
         ver_row = conn.execute("PRAGMA user_version").fetchone()

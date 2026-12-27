@@ -726,10 +726,7 @@ def symbols_view_matches_snapshot(
     except (OSError, ValueError, sqlite3.Error):
         return False
     try:
-        deadline = time.monotonic() + 0.25
-        if deadline_monotonic is not None:
-            deadline = min(deadline, deadline_monotonic)
-        connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        symbols_cache._limit_work(connection, deadline_monotonic)
         generation = connection.execute(
             "SELECT id, complete, scope FROM generations "
             "WHERE scope IN (?, ?) ORDER BY id DESC LIMIT 1",
