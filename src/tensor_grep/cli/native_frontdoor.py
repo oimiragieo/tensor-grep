@@ -794,6 +794,7 @@ def _publish_native_publication_target(
             expected_file_identity=target.previous_identity,
             temp_ready=_capture_identity,
             after_publish=_commit_identity,
+            running_program=True,
         )
     except BaseException as publication_error:
         # An asynchronous exception can arrive after the rename/link but before
@@ -1171,6 +1172,11 @@ def _install_release_native_frontdoor_impl(
             finally:
                 if fresh_hold is not None:
                     fresh_hold.close()
+            if os.name == "nt":
+                from tensor_grep.io.windows_publication import remove_replaced
+
+                for target in transaction_targets:
+                    remove_replaced(target.path)
             requested_flavor = _requested_native_frontdoor_flavor()
             downgrade_reason = _native_frontdoor_downgrade_reason(
                 requested_flavor=requested_flavor,

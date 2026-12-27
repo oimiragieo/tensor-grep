@@ -44,6 +44,7 @@ def _publish_windows(
     before_publish: Callable[[], None] | None,
     on_published: Callable[[], None] | None,
     replace_open_pinned_target: bool,
+    running_program: bool = False,
 ) -> tuple[int, int]:
     """Publish under pinned directory handles, refusing new-destination races atomically."""
     from tensor_grep.io.windows_publication import (
@@ -81,7 +82,14 @@ def _publish_windows(
 
             replace_open(descriptor, path)
         else:
-            rename_open(descriptor, path, replace=True)
+            try:
+                rename_open(descriptor, path, replace=True)
+            except PermissionError:
+                if not running_program:
+                    raise
+                from tensor_grep.io.windows_publication import replace_running
+
+                replace_running(descriptor, path, identity[:2])
         published = True
         if on_published is not None:
             callback_started = True
@@ -604,6 +612,7 @@ def publish_confined(
     parent_fd: int | None = None,
     expected_parent_identity: tuple[int, int] | None = None,
     expected_file_identity: tuple[int, int] | None = None,
+    running_program: bool = False,
 ) -> tuple[int, int]:
     """Publish rebuildable advisory bytes; this is not a same-user filesystem CAS boundary.
 
@@ -663,6 +672,7 @@ def publish_confined(
                 before_publish,
                 on_published,
                 getattr(expected_file_identity, "_descriptor", None) is not None,
+                running_program,
             )
         else:
             temporary = f".{path.name}.{uuid4().hex}.tmp"

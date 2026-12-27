@@ -8,11 +8,13 @@ import os
 import re
 import stat
 import sys
+import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 _SE_FILE_OBJECT = 1
 _OWNER_SECURITY_INFORMATION = 0x1
@@ -476,6 +478,50 @@ def replace_open(descriptor: int, path: Path) -> None:
     _rename_open(descriptor, path, flags=3, kind=22)
 
 
+def _rename_when_free(source: Path, target: Path, *, timeout_s: float = 10.0) -> None:
+    """Rename without overwriting; wait for a scanner that briefly holds the file."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            os.rename(source, target)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
+def replace_running(descriptor: int, path: Path, expected_identity: tuple[int, int]) -> None:
+    """Replace a program that may be running: Windows lets its file be renamed, not replaced.
+
+    The old file stays beside the new one until ``remove_replaced`` finds it unused.
+    """
+    aside = path.with_name(f"{path.name}.{uuid4().hex}.old")
+    try:
+        _rename_when_free(path, aside)
+        info = aside.lstat()
+        if (info.st_dev, info.st_ino) != expected_identity:
+            raise OSError(f"program changed before replacement: {path}")
+        rename_open(descriptor, path, replace=False)
+    finally:
+        # Decided by what is on disk, so that Ctrl-C at any point is covered too.
+        if os.path.lexists(aside) and not os.path.lexists(path):
+            _rename_when_free(aside, path)
+
+
+def remove_replaced(path: Path) -> None:
+    """Delete what ``replace_running`` left beside ``path``, except files still in use.
+
+    Never raises ``OSError``: the installation it follows has already succeeded.
+    """
+    name = re.compile(re.escape(path.name) + r"\.[0-9a-f]{32}\.old")
+    with suppress(OSError):
+        for old in path.parent.iterdir():
+            if name.fullmatch(old.name):
+                with suppress(OSError):
+                    old.unlink()
+
+
 def unlink_open(
     path: Path, expected_identity: tuple[int, int], *, allow_reparse: bool = False
 ) -> None:
@@ -533,7 +579,6 @@ def write_private_bytes_atomic(
     if sys.platform != "win32":
         raise OSError("Windows handle publication is unavailable on this platform")
     import msvcrt
-    from uuid import uuid4
 
     from tensor_grep.io import winsec
 
