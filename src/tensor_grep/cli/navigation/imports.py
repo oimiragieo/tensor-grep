@@ -7,6 +7,7 @@ from typing import Any
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_fast_cache as _fast_cache
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
+from tensor_grep.cli.repo_map_cache import request_graph_memo
 from tensor_grep.cli.symbols_cache import collect_content_receipts
 
 
@@ -96,23 +97,21 @@ def _resolve_raw_import_entry(
         provenance = list(candidate_info["provenance"]) or (["relative"] if is_relative else [])
         confidence = float(candidate_info["confidence"]) if resolved is not None else 0.0
     elif language_id == "rust":
-        candidates = _repo_map._rust_module_candidates(importer_path, module, repo_root)
+        candidates = _repo_map._rust_use_candidates(importer_path, module, repo_root, line)
+        itself = str(_repo_map._resolved_input_path(importer_path))
         resolved_candidate = next(
             (
                 current
                 for current in candidates
-                if _repo_map._is_file_with_receipt(_repo_map.Path(str(current["path"])))
+                if str(current["path"]) != itself
+                and _repo_map._is_file_with_receipt(_repo_map.Path(str(current["path"])))
             ),
             None,
         )
-        parts = [part.strip() for part in module.split("::") if part.strip()]
-        first = parts[0] if parts else ""
-        is_workspace_crate = first not in {"crate", "self", "super"} and (
-            _repo_map._rust_workspace_entry_for_crate(first, repo_root) is not None
-        )
-        is_local_syntax = first in {"crate", "self", "super"} or is_workspace_crate
         resolved = str(resolved_candidate["path"]) if resolved_candidate else None
-        external = resolved is None and not is_local_syntax
+        external = resolved is None and not _repo_map._rust_is_local_use(
+            importer_path, module.removeprefix("::"), repo_root, line
+        )
         provenance = list(resolved_candidate["provenance"]) if resolved_candidate else []
         confidence = float(resolved_candidate["confidence"]) if resolved_candidate else 0.0
     elif language_id == "python":
@@ -211,6 +210,8 @@ def _resolve_raw_import_entry(
     return result
 
 
+# One memo per file, so each manifest is parsed once.
+@request_graph_memo()
 def build_file_imports(
     file_path: str | _repo_map.Path,
     *,
@@ -323,7 +324,9 @@ def build_file_imports(
                     current["dynamic_unresolved"] = bool(raw_entry.get("dynamic_unresolved", False))
                 imports.append(current)
         else:
-            for raw_entry in raw_entries:
+            for raw_entry in _repo_map._rust_expand_local_uses(
+                resolved_file, raw_entries, repo_root
+            ):
                 imports.append(
                     _repo_map._resolve_raw_import_entry(
                         resolved_file, raw_entry, repo_root, str(language_id)
@@ -474,6 +477,8 @@ def _tier_reverse_importer_candidates(
     return sorted(candidates, key=lambda candidate: (_tier(candidate), candidate))
 
 
+# One memo per query, so each import is resolved once.
+@request_graph_memo()
 def build_file_importers_from_map(
     repo_map: dict[str, Any],
     file_path: str | _repo_map.Path,
@@ -557,10 +562,26 @@ def build_file_importers_from_map(
         reverse_map.get(target_file, set()), target_file
     )
 
+    if resolved_file.suffix.lower() == ".rs":
+        # A library is imported by its crate name, which its file name does not carry.
+        heads_by_file = {
+            current: {name.split("::")[0].strip() for name in names}
+            for current, names in imports_by_file.items()
+            if current.endswith(".rs") and current != target_file
+        }
+        library_names = {
+            head
+            for head in set().union(*heads_by_file.values())
+            if _repo_map._rust_names_library(head, resolved_file, repo_root)
+        }
+        named = {current for current, heads in heads_by_file.items() if heads & library_names}
+        prefiltered += sorted(named.difference(prefiltered))
+
     ceiling_hit = len(prefiltered) > _repo_map.CALLER_SCAN_FILE_CEILING
     bounded_candidates = prefiltered[: _repo_map.CALLER_SCAN_FILE_CEILING]
 
     edges: list[dict[str, Any]] = []
+    unresolved_rust: list[str] = []
     deadline_hit = reverse_importers_deadline_hit.hit
     scanned_count = 0
     for candidate in bounded_candidates:
@@ -571,6 +592,8 @@ def build_file_importers_from_map(
         edges.extend(
             _repo_map._confirm_import_edges(_repo_map.Path(candidate), target_file, repo_root)
         )
+        if _repo_map._rust_has_unresolved_local_use(_repo_map.Path(candidate), repo_root):
+            unresolved_rust.append(candidate)
     edges.sort(key=lambda item: (str(item["file"]), int(item.get("line", 0) or 0)))
 
     _fast_cache.finalize_importers_payload(payload, edges, _repo_map._is_test_file)
@@ -632,6 +655,7 @@ def build_file_importers_from_map(
         repo_root,
         resolved_file,
         answer_empty=_repo_map.answer_empty(payload, "importers"),
+        unresolved_rust=sorted(unresolved_rust),
     )
     return payload
 

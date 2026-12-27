@@ -70,7 +70,8 @@ def _rust_code_only(source: str) -> str:
     return _RUST_NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), source)
 
 
-# (file-backed module declarations, brace offsets, inline modules open after each brace)
+# (file-backed module declarations, `a::b` when `mod b;` sits inside inline `mod a {}`;
+# brace offsets; inline modules open after each brace)
 _RustModuleScan = tuple[list[str], list[int], list[tuple[str, ...]]]
 
 
@@ -99,11 +100,6 @@ def _rust_inline_at(scan: _RustModuleScan, offset: int) -> tuple[str, ...]:
     """Inline modules open at ``offset``."""
     index = bisect_right(scan[1], offset)
     return scan[2][index - 1] if index else ()
-
-
-def _rust_mod_declarations(source: str) -> list[str]:
-    """Modules that live in their own file, `a::b` when `mod b;` sits inside inline `mod a {}`."""
-    return _rust_scan_modules(_rust_code_only(source))[0]
 
 
 @_mtime_aware_cache(maxsize=1024)
@@ -156,6 +152,37 @@ def _rust_is_file(path: Path) -> bool:
         if _path_key(path) not in signed.get(_path_key(path.parent), {}):
             return False
     return bool(_self._is_file_with_receipt(path))
+
+
+def _rust_case_matches_disk(path: Path) -> bool:
+    """False if only letter case differs: the type `Invoice` is not the module `invoice.rs`."""
+    named = path.parent if path.name == "mod.rs" else path
+    signed = _rust_signed_sources()
+    if signed is not None:
+        real = signed.get(_path_key(path.parent), {}).get(_path_key(path), path)
+        return (real.parent if path.name == "mod.rs" else real).name == named.name
+
+    def build() -> frozenset[str]:
+        try:
+            return frozenset(os.listdir(named.parent))
+        except OSError:
+            return frozenset()
+
+    names = _remembered(("rust_names", str(named.parent)), build)
+    return named.name in names or named.name.lower() not in {name.lower() for name in names}
+
+
+def _rust_binds_name(importer: Path, name: str) -> bool:
+    """Whether ``importer`` has a module `name` or imports something under that name."""
+    word = re.escape(name)
+    pattern = (
+        rf"\bmod\s+(?:r\#)?{word}\b|\bas\s+{word}\b(?!\s*::)"
+        rf"|\buse\s[^;]*::[^;]*\b{word}\s*(?:[;,}}]|::\s*\{{\s*self\b)"
+    )
+    return _remembered(
+        ("rust_binds", str(importer), name),
+        lambda: re.search(pattern, _rust_file_facts(importer)[0]) is not None,
+    )
 
 
 def _rust_declared_names(directory: Path) -> dict[str, set[str]]:
@@ -257,7 +284,7 @@ def _rust_relative_files(
     if rest and rest[0] == "self":
         rest = rest[1:]
     if rest:
-        return _rust_module_files(_self._resolved_input_path(origin.joinpath(*rest))), []
+        return _rust_module_files(origin.joinpath(*rest)), []
     # A bare `self` / `super` chain names a module itself, not something below `origin`.
     if parts[0] not in {"self", "super"}:
         return [], []

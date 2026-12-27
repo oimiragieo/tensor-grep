@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tensor_grep.cli import repo_map, session_resume_service, session_store
+from tensor_grep.cli import (
+    repo_map,
+    repo_map_lang_rust,
+    session_resume_service,
+    session_store,
+    symbols_cache,
+)
+from tensor_grep.cli.agent import context_pack
 from tensor_grep.cli.repo_map_cache import request_graph_memo
 from tensor_grep.cli.symbols_cache import collect_content_receipts
 
@@ -22,7 +30,7 @@ def _crate(root: Path, files: dict[str, str]) -> Path:
     return root.resolve()
 
 
-def test_mod_declarations_cover_visibility_attributes_and_inline_nesting() -> None:
+def test_mod_declarations_cover_visibility_attributes_and_inline_nesting(tmp_path: Path) -> None:
     source = """\
 pub(crate) mod a;
 pub(super) mod b;
@@ -51,7 +59,9 @@ mod inline {
 #[path = "elsewhere.rs"]
 mod moved;
 """
-    assert repo_map._rust_mod_declarations(source) == [
+    path = tmp_path / "lib.rs"
+    path.write_text(source, encoding="utf-8")
+    assert repo_map._rust_file_facts(path)[1][0] == [
         *"abcdef",
         "inline::child",
         "inline::deeper::leaf",
@@ -689,3 +699,535 @@ def test_one_search_lists_a_target_directory_once(
     for searches in (1, 2):
         getattr(repo_map, search)("create", root)
         assert len(listings) == searches
+
+
+_ITEM_CRATE = {
+    "Cargo.toml": '[package]\nname = "x"\n',
+    "src/lib.rs": "pub mod billing;\nmod client;\n",
+    "src/billing.rs": "pub fn create() {}\n",
+}
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "use crate::billing::create;",
+        "use crate::billing::create as mk;",
+        "use crate::billing;",
+        "use crate::billing::{create, other};",
+        "use crate::billing::{self as b, create};",
+        "use crate::{billing::create};",
+        "use crate::billing::*;",
+        "use super::billing::create;",
+        "mod t {\n    use super::super::billing::create;\n}",
+    ],
+)
+def test_an_item_import_reaches_the_module_that_declares_it(tmp_path: Path, statement: str) -> None:
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/client.rs": f"{statement}\n"})
+    client, billing = root / "src" / "client.rs", root / "src" / "billing.rs"
+
+    imports = repo_map.build_file_imports(client)
+    assert imports["resolved_files"] == [str(billing)]
+    assert imports["unresolved"] == []
+    importers = repo_map.build_file_importers(billing, root)
+    assert importers["importer_files"] == [str(client)]
+
+
+@pytest.mark.parametrize("statement", ["use super::*;", "use super::create;"])
+def test_super_in_an_inline_module_is_not_an_import_of_the_parent_file(
+    tmp_path: Path, statement: str
+) -> None:
+    body = f"pub fn create() {{}}\nmod billing_tests {{\n    {statement}\n}}\n"
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/billing.rs": body, "src/client.rs": "\n"})
+
+    importers = repo_map.build_file_importers(root / "src" / "lib.rs", root)
+    assert importers["importer_files"] == []
+    assert importers["resolution_gaps"] == []
+
+
+def test_an_unresolved_local_import_leaves_an_empty_importers_answer_incomplete(
+    tmp_path: Path,
+) -> None:
+    client = "use crate::generated::billing::Kind::Card;\n"
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/client.rs": client})
+
+    importers = repo_map.build_file_importers(root / "src" / "billing.rs", root)
+    assert importers["importer_files"] == []
+    assert importers["result_incomplete"] is True
+    assert [gap["files_sample"] for gap in importers["resolution_gaps"]] == [["src/client.rs"]]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "use tracing::info;",
+        "use tracing::{info, warn};",
+        "use tracing::{self};",
+        "use tracing::*;",
+        "use serde::Serialize;",
+    ],
+)
+def test_an_external_crate_import_is_not_an_item_of_a_local_file(
+    tmp_path: Path, statement: str
+) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n[dependencies]\ntracing = "1"\nserde = "1"\n',
+        "src/lib.rs": "mod tracing;\nmod svc;\n",
+        "src/tracing.rs": "pub fn info() {}\n",
+        "src/svc/mod.rs": "mod h;\n",
+        "src/svc/serde.rs": "pub struct Serialize;\n",
+        "src/svc/h.rs": f"{statement}\n",
+    }
+    root = _crate(tmp_path, files)
+
+    imports = repo_map.build_file_imports(root / "src" / "svc" / "h.rs")
+    assert imports["resolved_files"] == []
+    assert imports["external_modules"] and imports["unresolved"] == []
+    for target in ("src/tracing.rs", "src/svc/serde.rs"):
+        edges = repo_map.build_file_importers(root / target, root)["importers"]
+        # A glob keeps the older 0.2 name-suffix guess; it never becomes a resolved edge.
+        guess = [0.2] if statement == "use tracing::*;" and target == "src/tracing.rs" else []
+        assert [edge["resolution_confidence"] for edge in edges] == guess
+
+
+@pytest.mark.parametrize("statement", ["use crate::billing::create;", "use crate::billing;"])
+def test_a_mod_rs_target_finds_its_importers(tmp_path: Path, statement: str) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "pub mod billing;\nmod client;\n",
+        "src/billing/mod.rs": "pub fn create() {}\n",
+        "src/client.rs": f"{statement}\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "src" / "billing" / "mod.rs", root)
+    assert importers["importer_files"] == [str(root / "src" / "client.rs")]
+
+
+@pytest.mark.parametrize("crate_root", ["lib.rs", "main.rs"])
+def test_a_crate_root_target_finds_its_item_importers(tmp_path: Path, crate_root: str) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        f"src/{crate_root}": "mod client;\npub fn create() {}\n",
+        "src/client.rs": "use crate::create;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "src" / crate_root, root)
+    assert importers["importer_files"] == [str(root / "src" / "client.rs")]
+
+
+def test_a_raw_identifier_module_resolves(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "mod r#type;\nmod client;\n",
+        "src/type.rs": "pub fn f() {}\n",
+        "src/client.rs": "use crate::r#type::f;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    imports = repo_map.build_file_imports(root / "src" / "client.rs")
+    assert imports["resolved_files"] == [str(root / "src" / "type.rs")]
+    importers = repo_map.build_file_importers(root / "src" / "type.rs", root)
+    assert importers["importer_files"] == [str(root / "src" / "client.rs")]
+
+
+def test_importers_resolves_each_import_path_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = "use crate::billing::create;\nuse crate::billing::other;\n"
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/client.rs": client})
+    built: list[tuple[str, str]] = []
+    real = repo_map_lang_rust._rust_build_module_candidates
+
+    def counting(importer: Path, module: str, repo_root: Any = None) -> Any:
+        built.append((str(importer), module))
+        return real(importer, module, repo_root)
+
+    monkeypatch.setattr(repo_map_lang_rust, "_rust_build_module_candidates", counting)
+    repo_map.build_file_importers(root / "src" / "billing.rs", root)
+
+    assert built and len(built) == len(set(built))
+
+
+_OWN_PACKAGE = {
+    "Cargo.toml": '[package]\nname = "my-app"\n',
+    "src/lib.rs": "pub mod billing;\n",
+    "src/billing.rs": "pub fn create() {}\n",
+}
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "use my_app::billing::create;",
+        "use my_app::billing::create as mk;",
+        "use my_app::billing::{create, other};",
+        "use my_app::billing::{\n    create, // one\n    other,\n};",
+    ],
+)
+def test_the_packages_own_name_reaches_the_item_from_its_targets(
+    tmp_path: Path, statement: str
+) -> None:
+    targets = {"src/main.rs": f"{statement}\n", "tests/it.rs": f"{statement}\n"}
+    root = _crate(tmp_path, {**_OWN_PACKAGE, **targets})
+
+    importers = repo_map.build_file_importers(root / "src" / "billing.rs", root)
+    assert importers["importer_files"] == sorted(str(root / name) for name in targets)
+
+
+def test_a_workspace_member_name_reaches_the_item(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["app", "dep"]\n',
+        "app/Cargo.toml": '[package]\nname = "app"\n',
+        "app/src/lib.rs": "use dep::billing::{\n    create,\n};\n",
+        "dep/Cargo.toml": '[package]\nname = "dep"\n',
+        "dep/src/lib.rs": "pub mod billing;\n",
+        "dep/src/billing.rs": "pub fn create() {}\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "dep" / "src" / "billing.rs", root)
+    assert importers["importer_files"] == [str(root / "app" / "src" / "lib.rs")]
+
+
+def test_a_multi_line_brace_import_is_extracted(tmp_path: Path) -> None:
+    client = "use crate::billing::{\n    create,\n    other,\n};\n"
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/client.rs": client})
+
+    importers = repo_map.build_file_importers(root / "src" / "billing.rs", root)
+    assert importers["importer_files"] == [str(root / "src" / "client.rs")]
+
+
+@pytest.mark.parametrize("bin_root", ["src/main.rs", "src/bin/tool.rs", "src/bin/tool/main.rs"])
+def test_crate_in_a_bin_root_is_not_the_library(tmp_path: Path, bin_root: str) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "pub fn create() {}\n",
+        bin_root: "use crate::create;\nfn create() {}\n",
+    }
+    root = _crate(tmp_path, files)
+
+    assert repo_map.build_file_importers(root / "src" / "lib.rs", root)["importer_files"] == []
+    assert repo_map.build_file_imports(root / bin_root)["resolved_files"] == []
+
+
+def test_the_symbol_cache_key_carries_the_extractor_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def key() -> str:
+        return symbols_cache.entry_key_for_digest(
+            tmp_path,
+            tmp_path / "a.rs",
+            "0" * 64,
+            scope=tmp_path,
+            max_bytes=1,
+            ignore_policy=[],
+        )
+
+    def options() -> dict[str, Any]:
+        generation = symbols_cache.SymbolGeneration(
+            tmp_path,
+            scope=tmp_path,
+            max_bytes=1,
+            ignore_policy=[],
+            deadline=None,
+            persist_cache=False,
+        )
+        return generation._options(tmp_path / "a.rs")
+
+    before = key(), options()
+    monkeypatch.setattr(symbols_cache, "_EXTRACTOR_VERSION", -1)
+    assert key() != before[0]
+    assert options() != before[1]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["use tracing::info;", "use tracing::*;", "use tracing::{self, info};", "use tracing;"],
+)
+def test_beside_a_module_of_that_name_a_sibling_file_sees_the_workspace_member(
+    tmp_path: Path, statement: str
+) -> None:
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["app", "tracing"]\n',
+        "app/Cargo.toml": '[package]\nname = "app"\n',
+        "app/src/lib.rs": "mod tracing;\nmod user;\n",
+        "app/src/tracing.rs": "pub fn other() {}\n",
+        "app/src/user.rs": f"{statement}\n",
+        "tracing/Cargo.toml": '[package]\nname = "tracing"\n',
+        "tracing/src/lib.rs": "pub fn info() {}\n",
+    }
+    root = _crate(tmp_path, files)
+
+    local = repo_map.build_file_importers(root / "app" / "src" / "tracing.rs", root)
+    assert str(root / "app" / "src" / "user.rs") not in local["importer_files"]
+    member = repo_map.build_file_importers(root / "tracing" / "src" / "lib.rs", root)
+    assert member["importer_files"] == [str(root / "app" / "src" / "user.rs")]
+
+
+@pytest.mark.parametrize("member", ["config", "other"])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "use config::Settings;",
+        "use config::*;",
+        "use config::{self, Settings};",
+        "use config as c;",
+    ],
+)
+def test_a_module_the_file_declares_wins_over_a_crate_of_that_name(
+    tmp_path: Path, statement: str, member: str
+) -> None:
+    files = {
+        "Cargo.toml": f'[workspace]\nmembers = ["app", "{member}"]\n',
+        "app/Cargo.toml": '[package]\nname = "app"\n',
+        "app/src/main.rs": f"mod config;\n{statement}\nfn main() {{}}\n",
+        "app/src/config.rs": "pub struct Settings;\n",
+        f"{member}/Cargo.toml": f'[package]\nname = "{member}"\n',
+        f"{member}/src/lib.rs": "pub struct Settings;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    crate = repo_map.build_file_importers(root / member / "src" / "lib.rs", root)
+    assert crate["importer_files"] == []
+    local = repo_map.build_file_importers(root / "app" / "src" / "config.rs", root)
+    confidence = [e["resolution_confidence"] for e in local["importers"] if e["line"] == 2]
+    assert confidence == [1.0]
+
+
+def test_an_inline_module_does_not_see_the_module_its_parent_declares(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["app", "config"]\n',
+        "app/Cargo.toml": '[package]\nname = "app"\n',
+        "app/src/lib.rs": "mod config;\nmod tests {\n    use config::Settings;\n}\n",
+        "app/src/config.rs": "\n",
+        "config/Cargo.toml": '[package]\nname = "config"\n',
+        "config/src/lib.rs": "pub struct Settings;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    crate = repo_map.build_file_importers(root / "config" / "src" / "lib.rs", root)
+    assert [edge["line"] for edge in crate["importers"]] == [3]
+
+
+def test_crate_in_a_file_no_known_root_declares_is_only_a_guess(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n[[bin]]\nname = "s"\npath = "src/s/main.rs"\n',
+        "src/lib.rs": "pub struct Opt;\n",
+        "src/s/main.rs": "mod args;\nstruct Opt;\nfn main() {}\n",
+        "src/s/args.rs": "use crate::Opt;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "src" / "lib.rs", root)["importers"]
+    assert [edge["resolution_confidence"] for edge in importers] == [0.2]
+
+
+@pytest.mark.parametrize(
+    ("beside", "confidence"),
+    [
+        ("mod config { pub struct Settings; }", 0.2),
+        ("use crate::a::config;", 0.2),
+        ("use crate::a::{b, config};", 0.2),
+        ("use sdk::config;", 0.2),
+        ("use crate::config::Other;", 0.92),
+        ("fn f() { <X as config::T>::g() }", 0.92),
+        ("use super::*;", 0.92),
+    ],
+)
+def test_a_local_name_like_the_crate_makes_the_crate_a_guess(
+    tmp_path: Path, beside: str, confidence: float
+) -> None:
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["app", "config"]\n',
+        "app/Cargo.toml": '[package]\nname = "app"\n',
+        "app/src/lib.rs": "mod user;\n",
+        "app/src/user.rs": f"{beside}\nuse config::Settings;\n",
+        "config/Cargo.toml": '[package]\nname = "config"\n',
+        "config/src/lib.rs": "pub struct Settings;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "config" / "src" / "lib.rs", root)
+    assert [e["resolution_confidence"] for e in importers["importers"]] == [confidence]
+
+
+@pytest.mark.parametrize("module", ["invoice.rs", "invoice/mod.rs"])
+def test_a_type_is_not_the_module_file_that_differs_only_in_case(
+    tmp_path: Path, module: str
+) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "mod billing;\nmod user;\n",
+        "src/billing/mod.rs": "mod invoice;\npub use invoice::Invoice;\n",
+        f"src/billing/{module}": "pub struct Invoice;\n",
+        "src/user.rs": "use crate::billing::Invoice;\n",
+    }
+    root = _crate(tmp_path, files)
+    user = str(root / "src" / "user.rs")
+
+    found = repo_map.build_file_importers(root / "src" / "billing" / module, root)
+    assert user not in found["importer_files"]
+    found = repo_map.build_file_importers(root / "src" / "billing" / "mod.rs", root)
+    assert user in found["importer_files"]
+
+
+def test_a_use_of_a_module_at_a_custom_path_is_unresolved_not_external(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": '#[path = "elsewhere.rs"]\nmod imp;\nuse imp::S;\n',
+        "src/elsewhere.rs": "pub struct S;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    imports = repo_map.build_file_imports(root / "src" / "lib.rs")["imports"]
+    assert [e["external"] for e in imports if e["module"] == "imp::S"] == [False]
+
+
+def test_import_aliases_of_a_huge_group_stay_bounded() -> None:
+    group = "crate::{" + ", ".join(f"item{index}" for index in range(2000)) + "}"
+
+    assert len(context_pack._import_alias_candidates(group)) < 2000 * 33
+
+
+def test_crate_in_a_module_only_main_declares_is_the_binary(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "pub fn f() {}\n",
+        "src/main.rs": "mod cli;\nstruct Args;\nfn main() {}\n",
+        "src/cli.rs": "use crate::Args;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    assert repo_map.build_file_importers(root / "src" / "lib.rs", root)["importer_files"] == []
+    importers = repo_map.build_file_importers(root / "src" / "main.rs", root)
+    assert importers["importer_files"] == [str(root / "src" / "cli.rs")]
+
+
+@pytest.mark.parametrize("beside", ["src/lib.rs", "src/main.rs"])
+@pytest.mark.parametrize(
+    ("bin_root", "module"),
+    [("src/bin/tool/main.rs", "src/bin/tool/args.rs"), ("src/bin/tool.rs", "src/bin/args.rs")],
+)
+def test_crate_in_a_module_of_a_src_bin_target_is_that_target(
+    tmp_path: Path, bin_root: str, module: str, beside: str
+) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        beside: "struct Opt;\nmod cfg;\n",
+        "src/cfg.rs": "\n",
+        bin_root: "mod args;\nstruct Opt;\n",
+        module: "use crate::Opt;\nuse crate::cfg;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    for other in (beside, "src/cfg.rs"):
+        found = repo_map.build_file_importers(root / other, root)["importer_files"]
+        assert str(root / module) not in found
+    importers = repo_map.build_file_importers(root / bin_root, root)
+    assert importers["importer_files"] == [str(root / module)]
+
+
+def test_crate_in_a_module_both_roots_declare_is_either_root(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "mod shared;\nstruct A;\n",
+        "src/main.rs": "mod shared;\nstruct A;\nfn main() {}\n",
+        "src/shared.rs": "use crate::A;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    for name in ("lib.rs", "main.rs"):
+        importers = repo_map.build_file_importers(root / "src" / name, root)
+        assert importers["importer_files"] == [str(root / "src" / "shared.rs")]
+
+
+def test_a_library_name_is_looked_up_once_per_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = "".join(f"use my_app::billing::item{index};\n" for index in range(20))
+    root = _crate(tmp_path, {**_OWN_PACKAGE, "src/main.rs": client})
+    looked_up: list[str] = []
+    real = repo_map._rust_names_library
+
+    def counting(name: str, *args: Any) -> bool:
+        looked_up.append(name)
+        return real(name, *args)
+
+    monkeypatch.setattr(repo_map, "_rust_names_library", counting)
+    importers = repo_map.build_file_importers(root / "src" / "billing.rs", root)
+
+    assert importers["importer_files"] == [str(root / "src" / "main.rs")]
+    assert looked_up.count("my_app") == len(looked_up) == 1
+
+
+def test_hostile_use_groups_neither_crash_nor_stall(tmp_path: Path) -> None:
+    nested = "use crate" + "::{b" * 1100 + "}" * 1100 + ";\n"
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/client.rs": nested})
+    assert repo_map.build_file_imports(root / "src" / "client.rs")["resolved_files"] == []
+
+    line = "use " + "{" * 65536 + ";"  # the former pattern needed about 20 s of CPU
+    started = time.process_time()
+    assert repo_map._rust_join_use_lines([line]) == [line]
+    assert time.process_time() - started < 2
+
+
+def test_joining_use_lines_stays_linear_in_the_input() -> None:
+    lines = ["use a {"] * 4000 + ["};"]
+
+    joined = repo_map._rust_join_use_lines(lines)
+
+    assert sum(map(len, joined)) <= 3 * sum(map(len, lines))
+    assert repo_map._rust_join_use_lines(["use a {"] * 4000) == ["use a {"] * 4000
+
+
+def test_unresolved_imports_read_no_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _crate(tmp_path, {**_OWN_PACKAGE, "src/main.rs": "use my_app::{billing};\n"})
+
+    def refuse(*_args: Any) -> None:
+        raise AssertionError("read a manifest")
+
+    monkeypatch.setattr(repo_map_lang_rust, "_rust_own_library_entry", refuse)
+    monkeypatch.setattr(repo_map_lang_rust, "_rust_workspace_entry_for_crate", refuse)
+    source = (root / "src" / "main.rs").read_bytes()
+
+    payload = repo_map.build_file_imports(
+        root / "src" / "main.rs",
+        _source_bytes=source,
+        _source_root=root,
+        _resolve_import_targets=False,
+    )
+    assert [entry["module"] for entry in payload["imports"]] == ["my_app::{billing}"]
+
+
+def test_a_library_finds_the_module_imports_made_by_crate_name(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "server"\n',
+        "src/lib.rs": "pub fn run() {}\n",
+        "src/main.rs": "use server::run;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "src" / "lib.rs", root)
+    assert importers["importer_files"] == [str(root / "src" / "main.rs")]
+
+
+def test_one_imports_query_reads_the_manifest_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = "".join(f"use my_app::billing::item{index};\n" for index in range(20))
+    root = _crate(tmp_path, {**_OWN_PACKAGE, "src/main.rs": client})
+    read: list[str] = []
+    real = repo_map._read_text_with_receipt
+
+    def counting(path: Path, *args: Any, **kwargs: Any) -> Any:
+        read.append(Path(path).name)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(repo_map, "_read_text_with_receipt", counting)
+    repo_map.build_file_imports(root / "src" / "main.rs")
+
+    assert read.count("Cargo.toml") <= 2

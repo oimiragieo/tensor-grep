@@ -33,6 +33,8 @@ from tensor_grep.cli.symbols_cache_io import (
 )
 
 _SCHEMA = 1
+# Bump when an extractor reads the same bytes differently: cached `imports` are its output.
+_EXTRACTOR_VERSION = 2
 _DATABASE_LIMIT = 32 * 1024 * 1024
 _ENTRY_LIMIT = 2 * 1024 * 1024
 _MAX_ENTRIES = 8192
@@ -340,6 +342,7 @@ def entry_key_for_digest(
     )
     options = {
         "schema": _SCHEMA,
+        "extractor": _EXTRACTOR_VERSION,
         "parser_versions": parser_versions or _parser_versions(),
         "scope": str(scope),
         "suffix": path.suffix.lower(),
@@ -473,6 +476,7 @@ class SymbolGeneration:
             self._parser_available_cache[parser_key] = available
         options: dict[str, Any] = {
             "schema": _SCHEMA,
+            "extractor": _EXTRACTOR_VERSION,
             "parser_versions": self.versions,
             "scope": self.scope,
             "suffix": suffix,

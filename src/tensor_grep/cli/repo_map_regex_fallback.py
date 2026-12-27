@@ -68,7 +68,9 @@ def _regex_imports_and_symbols(path: Path) -> tuple[list[str], list[dict[str, An
     imports: list[str] = []
     symbols: list[dict[str, Any]] = []
 
-    for line_number, line in enumerate(lines, start=1):
+    rust = path.suffix.lower() in _self._RUST_SUFFIXES
+    scanned = _self._rust_join_use_lines(lines) if rust else lines
+    for line_number, line in enumerate(scanned, start=1):
         if path.suffix.lower() in _self._JS_TS_SUFFIXES:
             import_match = re.match(r'^\s*import\s+.*?from\s+["\']([^"\']+)["\']', line)
             export_from_match = re.match(r'^\s*export\s+.*?from\s+["\']([^"\']+)["\']', line)

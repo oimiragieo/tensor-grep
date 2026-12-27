@@ -946,3 +946,30 @@ def test_sql_python_siblings_without_sys_path_resolve_shared_module(tmp_path: Pa
     resolved_by_name = {Path(row["file"]).name: row["resolved_file"] for row in payload["rows"]}
     assert resolved_by_name["alpha.py"] == str(common.resolve())
     assert resolved_by_name["beta.py"] == str(common.resolve())
+
+
+def test_sql_imports_resolves_super_by_the_line_it_is_written_on(tmp_path: Path) -> None:
+    """The same `use super::*;` names another module inside an inline `mod`."""
+    proj = tmp_path / "proj"
+    _write(proj / "Cargo.toml", '[package]\nname = "x"\n')
+    _write(proj / "src" / "lib.rs", "mod billing;\nmod client;\n")
+    _write(proj / "src" / "billing.rs", "pub fn f() {}\n")
+    _write(
+        proj / "src" / "client.rs",
+        "use super::*;\nmod tests {\n    use super::*;\n}\n",
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "sql",
+            str(proj),
+            "SELECT line, resolved_file FROM imports ORDER BY line",
+            "--json",
+            "--scan-deadline",
+            "900",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    rows = [row for row in json.loads(result.stdout)["rows"] if row["line"] in (1, 3)]
+    assert [bool(row["resolved_file"]) for row in rows] == [True, False]

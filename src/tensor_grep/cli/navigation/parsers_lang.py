@@ -162,13 +162,14 @@ def _is_valid_rust_use_path(path: str) -> bool:
     return all(_repo_map._RUST_USE_SEGMENT_RE.match(segment.strip()) for segment in segments)
 
 
-def _flatten_rust_use_items(expression: str, prefix: str = "") -> list[str]:
+def _flatten_rust_use_items(expression: str, prefix: str = "", depth: int = 0) -> list[str]:
     normalized = expression.strip()
     if not normalized:
         return []
 
     brace_index = normalized.find("{")
-    if brace_index < 0:
+    # Deeper nesting is not real code; it stays unsplit instead of exhausting the stack.
+    if brace_index < 0 or depth == 32:
         return [f"{prefix}::{normalized}".strip(":") if prefix else normalized]
 
     prefix_part = normalized[:brace_index].rstrip(":").strip()
@@ -188,7 +189,7 @@ def _flatten_rust_use_items(expression: str, prefix: str = "") -> list[str]:
                 flattened.append(combined_prefix)
             continue
         if "{" in item:
-            flattened.extend(_repo_map._flatten_rust_use_items(item, combined_prefix))
+            flattened.extend(_repo_map._flatten_rust_use_items(item, combined_prefix, depth + 1))
             continue
         flattened.append(f"{combined_prefix}::{item}".strip(":") if combined_prefix else item)
     return flattened
@@ -207,13 +208,8 @@ def _build_rust_module_tree(
         return {}
     visited.add(current_key)
 
-    try:
-        source = _repo_map._read_text_with_receipt(normalized_entry)
-    except (OSError, UnicodeDecodeError):
-        return {}
-
     module_tree: dict[str, str] = {}
-    for module_name in _repo_map._rust_mod_declarations(source):
+    for module_name in _repo_map._rust_file_facts(normalized_entry)[1][0]:
         module_file = _repo_map._rust_module_file_for_declaration(normalized_entry, module_name)
         if module_file is None:
             continue

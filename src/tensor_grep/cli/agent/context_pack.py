@@ -67,6 +67,11 @@ def _reverse_importer_extra_aliases(path: str) -> frozenset[str]:
     test_build_file_importers_bare_specifier_matches_local_directory_index_package.
     """
     current = _repo_map.Path(path)
+    # A Rust crate root is imported as `crate`, not by its file name.
+    if current.suffix.lower() == ".rs" and (
+        current.stem in {"lib", "main"} or current.parent.name == "bin"
+    ):
+        return frozenset({"crate"})
     if current.stem.lower() not in _repo_map._DIRECTORY_INDEX_STEMS:
         return frozenset()
     parts = [part.lower() for part in current.with_suffix("").parts]
@@ -85,8 +90,9 @@ def _import_alias_candidates_cached(import_name: str) -> frozenset[str]:
     parts = [part for part in normalized.split(".") if part]
     candidates = {lowered, normalized}
     candidates.update(parts)
+    # 32 names: longer than any real module path; a joined `use` group can hold thousands.
     for start in range(len(parts)):
-        for end in range(start + 2, len(parts) + 1):
+        for end in range(start + 2, min(len(parts), start + 32) + 1):
             candidates.add(".".join(parts[start:end]))
     return frozenset(candidate for candidate in candidates if candidate)
 

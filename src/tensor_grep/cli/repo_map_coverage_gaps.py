@@ -542,10 +542,22 @@ def attach_importer_coverage(
     target: Path,
     *,
     answer_empty: bool,
+    unresolved_rust: list[str],
 ) -> None:
     """`tg importers`: an EMPTY answer is unknown when a candidate importer was skipped or the
     target's language has no reverse-import resolver at all."""
     gaps = [*repo_map.get("resolution_gaps", []), *universe_gaps([Path(f) for f in files], root)]
+    if unresolved_rust:
+        gaps.append({
+            "language": "rust",
+            "reason": "a local `use` path could not be resolved to a file",
+            "files_affected": len(unresolved_rust),
+            "files_sample": [
+                _sample_name(Path(name), root) for name in unresolved_rust[:_SAMPLE_LIMIT]
+            ],
+            "remediation": "Search the sampled files for the module name (tg search).",
+            "affects_completeness": "when_empty",
+        })
     payload["resolution_gaps"] = gaps
     apply_coverage_gap_incompleteness(payload, gaps, answer_empty=answer_empty)
     spec = lang_registry.spec_for_path(target)

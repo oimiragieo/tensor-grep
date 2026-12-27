@@ -358,8 +358,10 @@ def _run_imports_pass(
         clock = time.monotonic
 
     resolve_cache: dict[
-        tuple[str, str, str, str, int, tuple[str, ...], bool, bool], dict[str, Any]
+        tuple[str, str, str, str, int, tuple[str, ...], bool, bool, int], dict[str, Any]
     ] = {}
+    from tensor_grep.cli.repo_map import _rust_expand_local_uses
+
     imports_deadline_hit = False
     imports_unsupported_files_hit = False
     imports_parse_errors_hit = False
@@ -418,7 +420,9 @@ def _run_imports_pass(
                 unreadable_hit.record(exc)
             continue
         repo_root = infer_project_root(file_path)
-        raw_entries = imports_with_lines_for_path(file_path)
+        raw_entries = _rust_expand_local_uses(
+            file_path, imports_with_lines_for_path(file_path), repo_root
+        )
         file_deadline_hit = False
         for raw_entry in raw_entries:
             if clock() >= deadline_monotonic:
@@ -438,6 +442,8 @@ def _run_imports_pass(
                 names_key,
                 bool(raw_entry.get("dynamic", False)),
                 bool(raw_entry.get("dynamic_unresolved", False)),
+                # Rust `super::` depends on the inline `mod` the line sits in.
+                int(raw_entry.get("line", 0) or 0) if spec.language_id == "rust" else 0,
             )
             cached = resolve_cache.get(cache_key)
             if cached is not None:
