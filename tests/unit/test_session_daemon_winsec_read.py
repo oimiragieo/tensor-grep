@@ -298,3 +298,33 @@ def test_ReadAll_Limit512_Rejects513BytesAfterBoundedProbe(
     assert returned == [513]
     assert max(requested) <= 513
     assert sum(returned) <= 513
+
+
+def test_HotPathPrimitives_BuildBindingsOncePerLoader(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"x")
+    real_loader = ctypes.WinDLL
+    loads: list[str] = []
+
+    def counting_loader(name: str, **kwargs: Any) -> Any:
+        loads.append(name)
+        return real_loader(name, **kwargs)
+
+    monkeypatch.setattr(ctypes, "WinDLL", counting_loader)
+
+    def use_every_primitive() -> None:
+        handle = winsec.open_no_follow(str(source))
+        assert handle is not None
+        assert winsec.link_count(handle) == 1
+        assert winsec.file_id_info(handle) is not None
+        assert winsec.final_path(handle) is not None
+        winsec.close_handle(handle)
+
+    use_every_primitive()
+    after_first = len(loads)
+    use_every_primitive()
+
+    assert after_first > 0  # the patched loader is honoured even though real bindings are cached
+    assert len(loads) == after_first
