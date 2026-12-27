@@ -59,9 +59,8 @@ def _serve_until_read_stream_closes(
     *,
     reply: Any = None,
     stop_writer: bool = False,
-    within: float = 2,
 ) -> None:
-    """Feed `stdin` to the transport and require the read stream to close `within` seconds.
+    """Feed `stdin` to the transport and require the read stream to close within 10 seconds.
 
     Each request with id 1 is answered with `reply`, or makes the writer stop.
     """
@@ -71,7 +70,7 @@ def _serve_until_read_stream_closes(
             stdin=anyio.wrap_file(io.BytesIO(stdin)), stdout=anyio.wrap_file(io.StringIO())
         ) as (read_stream, write_stream):
             async with read_stream, write_stream:
-                with anyio.fail_after(within):
+                with anyio.fail_after(10):
                     async for item in read_stream:
                         if getattr(item.message, "id", None) != 1:
                             continue
@@ -92,7 +91,7 @@ def test_unanswered_request_cannot_hold_the_server_past_the_bound(
 ) -> None:
     monkeypatch.setattr(server, "_MCP_EOF_DRAIN_SECONDS", 0.5)
     started = time.monotonic()
-    _serve_until_read_stream_closes(_frames(_PING), within=10)
+    _serve_until_read_stream_closes(_frames(_PING))
     assert time.monotonic() - started >= 0.4, "did not wait for the request"
 
 

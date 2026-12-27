@@ -230,9 +230,9 @@ _JSONRPC_MESSAGE_ADAPTER: pydantic.TypeAdapter[types.JSONRPCMessage] = pydantic.
     types.JSONRPCMessage
 )
 
-# After stdin EOF, how long to wait for replies. This caps only async waits: a synchronous tool runs
-# in a thread the SDK cannot cancel and holds the process for as long as it runs.
-_MCP_EOF_DRAIN_SECONDS = 30.0
+# After stdin EOF, how long to wait for replies: longer than `tg_batch`'s limit of 120 s. It caps only
+# async waits: a synchronous tool runs in a thread the SDK cannot cancel and holds the process.
+_MCP_EOF_DRAIN_SECONDS = 130.0
 
 
 async def _read_bounded_line(stdin: anyio.AsyncFile[bytes], limit: int) -> bytes:
