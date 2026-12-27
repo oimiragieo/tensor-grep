@@ -96,12 +96,14 @@ def _resolve_raw_import_entry(
         provenance = list(candidate_info["provenance"]) or (["relative"] if is_relative else [])
         confidence = float(candidate_info["confidence"]) if resolved is not None else 0.0
     elif language_id == "rust":
-        candidates = _repo_map._rust_module_candidates(importer_path, module, repo_root)
+        candidates = _repo_map._rust_use_candidates(importer_path, module, repo_root, line)
+        itself = str(_repo_map._resolved_input_path(importer_path))
         resolved_candidate = next(
             (
                 current
                 for current in candidates
-                if _repo_map._is_file_with_receipt(_repo_map.Path(str(current["path"])))
+                if str(current["path"]) != itself
+                and _repo_map._is_file_with_receipt(_repo_map.Path(str(current["path"])))
             ),
             None,
         )
@@ -561,6 +563,7 @@ def build_file_importers_from_map(
     bounded_candidates = prefiltered[: _repo_map.CALLER_SCAN_FILE_CEILING]
 
     edges: list[dict[str, Any]] = []
+    unresolved_rust: list[str] = []
     deadline_hit = reverse_importers_deadline_hit.hit
     scanned_count = 0
     for candidate in bounded_candidates:
@@ -571,6 +574,8 @@ def build_file_importers_from_map(
         edges.extend(
             _repo_map._confirm_import_edges(_repo_map.Path(candidate), target_file, repo_root)
         )
+        if _repo_map._rust_has_unresolved_local_use(_repo_map.Path(candidate), repo_root):
+            unresolved_rust.append(candidate)
     edges.sort(key=lambda item: (str(item["file"]), int(item.get("line", 0) or 0)))
 
     _fast_cache.finalize_importers_payload(payload, edges, _repo_map._is_test_file)
@@ -632,6 +637,7 @@ def build_file_importers_from_map(
         repo_root,
         resolved_file,
         answer_empty=_repo_map.answer_empty(payload, "importers"),
+        unresolved_rust=sorted(unresolved_rust),
     )
     return payload
 

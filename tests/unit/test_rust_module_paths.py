@@ -689,3 +689,61 @@ def test_one_search_lists_a_target_directory_once(
     for searches in (1, 2):
         getattr(repo_map, search)("create", root)
         assert len(listings) == searches
+
+
+_ITEM_CRATE = {
+    "Cargo.toml": '[package]\nname = "x"\n',
+    "src/lib.rs": "pub mod billing;\nmod client;\n",
+    "src/billing.rs": "pub fn create() {}\n",
+}
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "use crate::billing::create;",
+        "use crate::billing::create as mk;",
+        "use crate::billing;",
+        "use crate::billing::{create, other};",
+        "use crate::billing::{self as b, create};",
+        "use crate::{billing::create};",
+        "use crate::billing::*;",
+        "use super::billing::create;",
+        "mod t {\n    use super::super::billing::create;\n}",
+    ],
+)
+def test_an_item_import_reaches_the_module_that_declares_it(tmp_path: Path, statement: str) -> None:
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/client.rs": f"{statement}\n"})
+    client, billing = root / "src" / "client.rs", root / "src" / "billing.rs"
+
+    imports = repo_map.build_file_imports(client)
+    assert imports["resolved_files"] == [str(billing)]
+    assert imports["unresolved"] == []
+    importers = repo_map.build_file_importers(billing, root)
+    assert importers["importer_files"] == [str(client)]
+
+
+@pytest.mark.parametrize("statement", ["use super::*;", "use super::create;"])
+def test_super_in_an_inline_module_is_not_an_import_of_the_parent_file(
+    tmp_path: Path, statement: str
+) -> None:
+    body = f"pub fn create() {{}}\nmod billing_tests {{\n    {statement}\n}}\n"
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/billing.rs": body, "src/client.rs": "\n"})
+
+    importers = repo_map.build_file_importers(root / "src" / "lib.rs", root)
+    assert importers["importer_files"] == []
+    assert importers["resolution_gaps"] == []
+
+
+def test_an_unresolved_local_import_leaves_an_empty_importers_answer_incomplete(
+    tmp_path: Path,
+) -> None:
+    client = "use crate::generated::billing::Kind::Card;\n"
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/client.rs": client})
+
+    importers = repo_map.build_file_importers(root / "src" / "billing.rs", root)
+    assert importers["importer_files"] == []
+    assert importers["result_incomplete"] is True
+    assert [gap["files_sample"] for gap in importers["resolution_gaps"]] == [
+        [str(root / "src" / "client.rs")]
+    ]

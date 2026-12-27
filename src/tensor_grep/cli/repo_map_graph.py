@@ -169,6 +169,14 @@ def confirm_edges(
             matched = bool(details.get("matched"))
             path_provenance = list(details.get("provenance", []))
             confidence = float(details.get("confidence", 0.0))
+            if not matched and target_file != str(candidate_importer):
+                for found in owner._rust_use_candidates(
+                    candidate_importer, module, repo_root, line
+                ):
+                    if found["path"] == target_file:
+                        matched = True
+                        path_provenance = list(found["provenance"])
+                        confidence = float(found["confidence"])
         else:
             details = owner._python_module_match_details(
                 candidate_importer,

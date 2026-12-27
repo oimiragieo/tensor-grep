@@ -329,6 +329,9 @@ from tensor_grep.cli.repo_map_lang_rust import (
     _rust_file_references_symbol_from_definition as _rust_file_references_symbol_from_definition,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
+    _rust_has_unresolved_local_use as _rust_has_unresolved_local_use,
+)
+from tensor_grep.cli.repo_map_lang_rust import (
     _rust_impl_method_candidates as _rust_impl_method_candidates,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
@@ -409,6 +412,9 @@ from tensor_grep.cli.repo_map_lang_rust import (
 )
 from tensor_grep.cli.repo_map_lang_rust import (
     _rust_use_bindings as _rust_use_bindings,
+)
+from tensor_grep.cli.repo_map_lang_rust import (
+    _rust_use_candidates as _rust_use_candidates,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
     _rust_uses_nested_test_target as _rust_uses_nested_test_target,

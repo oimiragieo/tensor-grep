@@ -22,6 +22,7 @@ from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_ca
 from tensor_grep.cli.repo_map_rust_modules import (
     _rust_code_only,
     _rust_declares_module,
+    _rust_file_facts,
     _rust_inline_at,
     _rust_is_crate_root,
     _rust_is_external_crate,
@@ -333,6 +334,36 @@ def _rust_module_candidates(
             _add_relative(start, None, guessed=True)
 
     return candidates
+
+
+def _rust_use_candidates(
+    importer_path: Path,
+    module_name: str,
+    repo_root: Path | str | None = None,
+    line: int = 0,
+) -> list[dict[str, Any]]:
+    """Files a `use` item names: the module itself, else the module declaring the item."""
+    path = module_name.split(" as ")[0].strip().removesuffix("::*").removesuffix("::self")
+    importer = _self._resolved_input_path(importer_path)
+    if line and path.split("::")[0] in {"self", "super"}:
+        code, scan = _rust_file_facts(importer)
+        offset = sum(len(text) + 1 for text in code.split("\n")[: line - 1])
+        path = _rust_path_from_file_module(path, list(_rust_inline_at(scan, offset)))
+    for current in (path, path.rpartition("::")[0]):
+        if current == "self":
+            return [{"path": str(importer), "provenance": [], "confidence": 1.0}]
+        found = _rust_module_candidates(importer, current, repo_root)
+        if found:
+            return found
+    return []
+
+
+def _rust_has_unresolved_local_use(path: Path, repo_root: Path | str | None = None) -> bool:
+    return any(
+        entry["module"].split("::")[0] in {"crate", "self", "super"}
+        and not _rust_use_candidates(path, entry["module"], repo_root, entry["line"])
+        for entry in _rust_imports_with_lines(path)
+    )
 
 
 def _rust_module_match_details(
@@ -1085,7 +1116,11 @@ def _rust_imports_with_lines(path: Path) -> list[dict[str, Any]]:
         # one introduced here (recall gaps must stay honest, not silently "fixed" here only).
         use_match = re.match(r"^\s*use\s+([^;]+);", line)
         if use_match:
-            entries.append({"module": use_match.group(1).strip(), "line": line_number})
+            # One entry per brace item: each may live in a different module.
+            entries.extend(
+                {"module": item, "line": line_number}
+                for item in _self._flatten_rust_use_items(use_match.group(1))
+            )
     return entries
 
 
