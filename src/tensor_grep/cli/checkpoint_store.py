@@ -1182,7 +1182,7 @@ def undo_checkpoint(
     path: str = ".",
     *,
     _resolved_scope: tuple[Path, str] | None = None,
-    only_rewritten: bool | frozenset[str] = False,
+    only_rewritten: bool | dict[str, bytes] = False,
 ) -> CheckpointUndoResult:
     root, mode = (
         _resolved_scope if _resolved_scope is not None else _detect_checkpoint_root(Path(path))

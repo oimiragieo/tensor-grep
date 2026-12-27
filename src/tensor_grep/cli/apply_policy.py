@@ -897,36 +897,40 @@ def _digest(path: Path) -> bytes | None:
         return None
 
 
+def _edit_digest(edit: dict[str, object], key: str) -> bytes | None:
+    value = edit.get(key)
+    try:
+        return bytes.fromhex(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
 def _applied_files(
     payload: dict[str, object], target_path: Path
 ) -> dict[Path, tuple[str, bytes | None]] | None:
-    """The files this apply wrote: the name the apply gave and the content each holds now.
+    """The files this apply rewrote: the name the apply gave, and the content it wrote.
 
-    ``None`` when the apply changed something and does not say which files.
+    ``None`` when the apply does not say which files it changed.
     """
     plan = payload.get("plan")
-    plan_edits = plan.get("edits") if isinstance(plan, dict) else None
-    names: list[object] = [
-        edit.get("file") or edit.get("path")
-        for edits in (payload.get("edits"), plan_edits)
-        if isinstance(edits, list)
-        for edit in edits
-        if isinstance(edit, dict)
-    ]
-    if not names:
-        total = plan.get("total_edits") if isinstance(plan, dict) else None
-        if payload.get("applied_edits", total) == 0:
-            return {}
+    listed = [payload.get("edits"), plan.get("edits") if isinstance(plan, dict) else None]
+    edits = [edit for edits in listed if isinstance(edits, list) for edit in edits]
+    if not any(isinstance(edits, list) for edits in listed):
         if not target_path.is_file():
             return None
-        names = [target_path]
+        edits = [{"file": target_path}]
     files: dict[Path, tuple[str, bytes | None]] = {}
-    for name in names:
+    for edit in edits:
+        name = (edit.get("file") or edit.get("path")) if isinstance(edit, dict) else None
         if not isinstance(name, (str, os.PathLike)):
             return None
+        written = _edit_digest(edit, "expected_file_sha256")
+        if written is not None and written == _edit_digest(edit, "planned_file_sha256"):
+            continue  # the rewrite left this file as it was
         # The form undo_checkpoint gives its targets: resolved folder, leaf as named.
         located = Path(name).parent.resolve() / Path(name).name
-        files[located] = (str(name), _digest(located))
+        # Without the apply's own digest, what is on disk before the first check has to do.
+        files.setdefault(located, (str(name), written or _digest(located)))
     return files
 
 
@@ -936,7 +940,7 @@ def _rollback_summary(
     path: str,
     applied: dict[Path, tuple[str, bytes | None]] | None,
 ) -> dict[str, object]:
-    """Put back the files this apply wrote, unless someone has changed them since.
+    """Put back the files this apply rewrote, unless someone has changed them since.
 
     Nothing else in the checkpoint is touched: a check can run for minutes, and whatever another
     program wrote meanwhile is not this apply's to undo.
@@ -958,34 +962,29 @@ def _rollback_summary(
         "restored_files": 0,
         "removed_paths": 0,
     }
+    if not applied:
+        return summary
+    # undo_checkpoint compares each file with its digest again just before it writes, and takes
+    # out of `ours` what no longer matches.
     ours = {
-        located: digest
+        os.path.normcase(str(located)): digest
         for located, (_name, digest) in applied.items()
-        if digest is not None and _digest(located) == digest
+        if digest is not None
     }
-    if ours:
-        try:
-            # `path`, as given to create_checkpoint: a file's folder can detect another mode.
-            undone = undo_checkpoint(
-                checkpoint_id,
-                path,
-                only_rewritten=frozenset(os.path.normcase(str(located)) for located in ours),
-            )
-        except (OSError, ValueError, RuntimeError) as exc:
-            return {
-                "performed": False,
-                "checkpoint_id": checkpoint_id,
-                "error": type(exc).__name__,
-            }
-        summary.update(restored_files=undone.restored_files, mode=undone.mode, root=undone.root)
-    # Left as it is: changed by someone since the apply, or still holding the applied content.
+    try:
+        # `path`, as given to create_checkpoint: a file's folder can detect another mode.
+        undone = undo_checkpoint(checkpoint_id, path, only_rewritten=ours)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return {"performed": False, "checkpoint_id": checkpoint_id, "error": type(exc).__name__}
+    summary.update(restored_files=undone.restored_files, mode=undone.mode, root=undone.root)
     conflicts = sorted(
         name
-        for located, (name, digest) in applied.items()
-        if located not in ours or _digest(located) == digest
+        for located, (name, _digest_) in applied.items()
+        if os.path.normcase(str(located)) not in ours
     )
     if conflicts:
         summary["conflicts"] = conflicts
+        summary["performed"] = bool(ours)
     return summary
 
 
@@ -1129,11 +1128,11 @@ def evaluate_apply_policy(
             # checkpoint_id -- reporting "rollback" in that case would tell an agent the
             # failed edit was reverted when it is still on disk (a phantom-rollback receipt).
             action_taken = (
-                "rollback_unavailable"
-                if not rollback_summary.get("performed")
-                else "rollback_incomplete"
+                "rollback_incomplete"
                 if rollback_summary.get("conflicts")
                 else "rollback"
+                if rollback_summary.get("performed")
+                else "rollback_unavailable"
             )
             exit_code = 1
         else:

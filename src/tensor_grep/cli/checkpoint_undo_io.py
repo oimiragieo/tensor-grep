@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import stat
 from collections.abc import Callable
@@ -984,19 +985,32 @@ def is_unchanged(saved: Path, target: Path) -> bool:
 
 
 def drop_unchanged(
-    staged: list[tuple[Path, Path, bool]], only: bool | frozenset[str]
+    staged: list[tuple[Path, Path, bool]], only: bool | dict[str, bytes]
 ) -> list[tuple[Path, Path, bool]]:
     """Leave alone what already matches, so that a file nobody changed cannot fail an undo.
 
-    ``False`` keeps everything. A set names the targets (``os.path.normcase``) to restore and
-    leaves the rest alone too; an empty set therefore restores nothing.
+    ``False`` keeps everything. A mapping names the targets (``os.path.normcase``) to restore,
+    each with the SHA-256 it must still have; every other file is left alone. A named target
+    with other content is left alone too and is REMOVED from the mapping, which tells the caller.
     """
     if only is False:
         return staged
-    named = only if isinstance(only, frozenset) else None
-    return [
-        pair
-        for pair in staged
-        if (named is None or os.path.normcase(str(pair[1])) in named)
-        and not is_unchanged(pair[0], pair[1])
-    ]
+    if isinstance(only, dict):
+        named = []
+        for pair in staged:
+            key = os.path.normcase(str(pair[1]))
+            if key in only and not _has_digest(pair[1], only[key]):
+                del only[key]
+            elif key in only:
+                named.append(pair)
+        for key in set(only) - {os.path.normcase(str(pair[1])) for pair in staged}:
+            del only[key]  # not in the checkpoint: nothing to restore it from
+        staged = named
+    return [pair for pair in staged if not is_unchanged(pair[0], pair[1])]
+
+
+def _has_digest(path: Path, digest: bytes) -> bool:
+    try:
+        return hashlib.sha256(path.read_bytes()).digest() == digest
+    except OSError:
+        return False

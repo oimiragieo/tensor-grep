@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from tensor_grep.cli import apply_policy, checkpoint_store
 from tensor_grep.cli.apply_policy import evaluate_apply_policy, load_apply_policy
 from tensor_grep.cli.checkpoint_store import create_checkpoint
 from tests.helpers.checkpoint_creation import requires_checkpoint_creation
@@ -149,3 +153,123 @@ def test_rollback_of_a_single_file_at_a_git_root(tmp_path: Path) -> None:
     assert source.read_bytes() == b"foo(1)\r\n"
     assert payload["rollback"]["performed"] is True
     assert payload["policy_result"]["action_taken"] == "rollback"
+
+
+def _sha(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+@requires_checkpoint_creation
+def test_rollback_keeps_a_save_made_right_after_the_apply(tmp_path: Path) -> None:
+    project, source, _notes = _project(tmp_path)
+    checkpoint = create_checkpoint(str(project))
+    source.write_bytes(b"an editor saved this\r\n")
+    applied = _applied(checkpoint, source)
+    applied["plan"]["edits"][0]["expected_file_sha256"] = _sha(b"bar(1)\r\n")
+
+    payload, exit_code = evaluate_apply_policy(
+        applied,
+        _rollback_policy(tmp_path),
+        path=str(project),
+        run_command_fn=lambda *_args: dict(FAILED),
+    )
+
+    assert exit_code == 1
+    assert source.read_bytes() == b"an editor saved this\r\n"
+    assert payload["rollback"]["conflicts"] == [str(source)]
+    assert payload["rollback"]["performed"] is False
+    assert payload["policy_result"]["action_taken"] == "rollback_incomplete"
+
+
+@requires_checkpoint_creation
+def test_rollback_compares_again_after_the_checkpoint_is_staged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, source, _notes = _project(tmp_path)
+    checkpoint = create_checkpoint(str(project))
+    source.write_bytes(b"bar(1)\r\n")
+    stage = checkpoint_store.stage_snapshot_entry
+
+    def stage_while_someone_saves(*args: object) -> object:
+        source.write_bytes(b"saved during the undo\r\n")
+        return stage(*args)
+
+    monkeypatch.setattr(checkpoint_store, "stage_snapshot_entry", stage_while_someone_saves)
+
+    payload, _exit_code = evaluate_apply_policy(
+        _applied(checkpoint, source),
+        _rollback_policy(tmp_path),
+        path=str(project),
+        run_command_fn=lambda *_args: dict(FAILED),
+    )
+
+    assert source.read_bytes() == b"saved during the undo\r\n"
+    assert payload["rollback"]["conflicts"] == [str(source)]
+
+
+@requires_checkpoint_creation
+def test_rollback_of_a_rewrite_that_changed_nothing_is_complete(tmp_path: Path) -> None:
+    project, source, _notes = _project(tmp_path)
+    checkpoint = create_checkpoint(str(project))
+    applied = _applied(checkpoint, source)
+    unchanged = _sha(source.read_bytes())
+    applied["plan"]["edits"][0].update(
+        planned_file_sha256=unchanged, expected_file_sha256=unchanged
+    )
+
+    payload, _exit_code = evaluate_apply_policy(
+        applied,
+        _rollback_policy(tmp_path),
+        path=str(project),
+        run_command_fn=lambda *_args: dict(FAILED),
+    )
+
+    assert "conflicts" not in payload["rollback"]
+    assert payload["policy_result"]["action_taken"] == "rollback"
+
+
+@requires_checkpoint_creation
+def test_rollback_that_cannot_run_names_the_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, source, _notes = _project(tmp_path)
+    checkpoint = create_checkpoint(str(project))
+    source.write_bytes(b"bar(1)\r\n")
+
+    def git_timed_out(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.TimeoutExpired("git", 5)
+
+    monkeypatch.setattr(apply_policy, "undo_checkpoint", git_timed_out)
+
+    payload, exit_code = evaluate_apply_policy(
+        _applied(checkpoint, source),
+        _rollback_policy(tmp_path),
+        path=str(project),
+        run_command_fn=lambda *_args: dict(FAILED),
+    )
+
+    assert exit_code == 1
+    assert payload["rollback"] == {
+        "performed": False,
+        "checkpoint_id": checkpoint.checkpoint_id,
+        "error": "TimeoutExpired",
+    }
+    assert payload["policy_result"]["action_taken"] == "rollback_unavailable"
+
+
+@requires_checkpoint_creation
+def test_rollback_without_a_list_of_rewritten_files_claims_nothing(tmp_path: Path) -> None:
+    project, source, _notes = _project(tmp_path)
+    checkpoint = create_checkpoint(str(project))
+    source.write_bytes(b"bar(1)\r\n")
+
+    payload, _exit_code = evaluate_apply_policy(
+        {"checkpoint": checkpoint.__dict__, "plan": {"total_edits": 1}, "applied_edits": 0},
+        _rollback_policy(tmp_path),
+        path=str(project),
+        run_command_fn=lambda *_args: dict(FAILED),
+    )
+
+    assert source.read_bytes() == b"bar(1)\r\n"
+    assert payload["rollback"]["performed"] is False
+    assert payload["policy_result"]["action_taken"] == "rollback_unavailable"
