@@ -294,11 +294,16 @@ def _rust_build_module_candidates(
     crate_entry = crate_roots[0] if crate_roots else None
     if parts[0] == "crate" and crate_roots:
         for crate_root_file in crate_roots:
-            _add_candidate(
-                _rust_module_tree_lookup(crate_root_file, parts[1:], normalized_root),
-                ["mod-declaration"] if parts[1:] else [],
-                0.95,
-            )
+            tree = _rust_module_tree_for_entry(crate_root_file, normalized_root)
+            if parts[1:]:
+                target = _rust_module_tree_lookup(crate_root_file, parts[1:], normalized_root)
+                _add_candidate(target, ["mod-declaration"], 0.95)
+            elif (
+                crate_root_file == normalized_importer or str(normalized_importer) in tree.values()
+            ):
+                _add_candidate(crate_root_file, [], 0.95)
+            else:  # no known root declares this file: it may belong to a custom target
+                _add_candidate(crate_root_file, ["partial-resolution"], 0.2)
     elif normalized_root is not None:
         workspace_entry = _rust_workspace_entry_for_crate(parts[0], normalized_root)
         if workspace_entry is not None:
@@ -368,14 +373,38 @@ def _rust_is_bin_root(path: Path) -> bool:
     return (parent.name, parent.parent.name) == ("bin", "src") and _rust_is_crate_root(path)
 
 
+def _rust_inline_modules_at(importer: Path, line: int) -> list[str]:
+    """Inline modules open at the start of ``line`` (1-based; 0 means the top level)."""
+    code, scan = _rust_file_facts(importer)
+    if not line:
+        return []
+    offset = sum(len(text) + 1 for text in code.split("\n")[: line - 1])
+    return list(_rust_inline_at(scan, offset))
+
+
+def _rust_own_module_path(importer_path: Path, module_name: str, line: int = 0) -> str:
+    """``self::`` before a path that starts at a `mod` declared beside the `use`.
+
+    rustc prefers that module to a crate of the same name; other files see the crate.
+    """
+    importer = _self._resolved_input_path(importer_path)
+    head = module_name.split("::")[0].split(" as ")[0].strip().removeprefix("r#")
+    declared = _rust_file_facts(importer)[1][0]
+    if head in _RUST_LOCAL_HEADS or all(name.split("::")[-1] != head for name in declared):
+        return module_name
+    if "::".join([*_rust_inline_modules_at(importer, line), head]) not in declared:
+        return module_name
+    return f"self::{module_name.strip()}"
+
+
 def _rust_is_local_use(
-    importer_path: Path, module_name: str, repo_root: Path | str | None = None
+    importer_path: Path, module_name: str, repo_root: Path | str | None = None, line: int = 0
 ) -> bool:
     """Whether a `use` path is proven to stay in local code: it cannot be a registry crate."""
-    head = module_name.split("::")[0].strip()
+    importer = _self._resolved_input_path(importer_path)
+    head = _rust_own_module_path(importer, module_name, line).split("::")[0].strip()
     if head in _RUST_LOCAL_HEADS:
         return True
-    importer = _self._resolved_input_path(importer_path)
     root = _self._normalized_repo_root(repo_root)
     if _rust_own_library_entry(importer, head, root) is not None:
         return True
@@ -411,7 +440,9 @@ def _rust_expand_local_uses(
     for entry in entries:
         module = str(entry.get("module", ""))
         items = _self._flatten_rust_use_items(module)
-        if items != [module] and all(_rust_is_local_use(path, item, repo_root) for item in items):
+        if items != [module] and all(
+            _rust_is_local_use(path, item, repo_root, entry["line"]) for item in items
+        ):
             expanded.extend({"module": item, "line": entry["line"]} for item in items)
         elif not entry.get("joined"):
             expanded.append(entry)
@@ -456,14 +487,13 @@ def _rust_use_candidates(
 ) -> list[dict[str, Any]]:
     """Files a `use` item names: the module itself, else the module declaring the item."""
     importer = _self._resolved_input_path(importer_path)
-    if not _rust_is_local_use(importer, module_name, repo_root):
+    module_name = _rust_own_module_path(importer, module_name, line)
+    if not _rust_is_local_use(importer, module_name, repo_root, line):
         return _rust_module_candidates(importer, module_name, repo_root)
     path = module_name.split(" as ")[0].strip().removesuffix("::*").removesuffix("::self")
     path = re.sub(r"\br#", "", path)
     if line and path.split("::")[0] in {"self", "super"}:
-        code, scan = _rust_file_facts(importer)
-        offset = sum(len(text) + 1 for text in code.split("\n")[: line - 1])
-        path = _rust_path_from_file_module(path, list(_rust_inline_at(scan, offset)))
+        path = _rust_path_from_file_module(path, _rust_inline_modules_at(importer, line))
     for current in (path, path.rpartition("::")[0]):
         if current == "self":
             return [{"path": str(importer), "provenance": [], "confidence": 1.0}]
@@ -479,7 +509,7 @@ def _rust_use_candidates(
 
 def _rust_has_unresolved_local_use(path: Path, repo_root: Path | str | None = None) -> bool:
     return any(
-        _rust_is_local_use(path, entry["module"], repo_root)
+        _rust_is_local_use(path, entry["module"], repo_root, entry["line"])
         and not _rust_use_candidates(path, entry["module"], repo_root, entry["line"])
         for entry in _rust_expand_local_uses(path, _rust_imports_with_lines(path), repo_root)
     )

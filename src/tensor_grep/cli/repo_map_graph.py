@@ -164,14 +164,15 @@ def confirm_edges(
             path_provenance = list(details.get("provenance", []))
             confidence = float(details.get("confidence", 0.0))
         elif language_id == "rust":
+            rust_path = owner._rust_own_module_path(candidate_importer, module, line)
             details = owner._rust_module_match_details(
-                candidate_importer, module, target_file, repo_root
+                candidate_importer, rust_path, target_file, repo_root
             )
             matched = bool(details.get("matched"))
             path_provenance = list(details.get("provenance", []))
             confidence = float(details.get("confidence", 0.0))
             if target_file != str(candidate_importer):
-                uses = owner._rust_use_candidates(candidate_importer, module, repo_root, line)
+                uses = owner._rust_use_candidates(candidate_importer, rust_path, repo_root, line)
                 if any("workspace-crate" in found["provenance"] for found in uses):
                     matched = False  # the crate, not a local module that shares its name
                 for found in uses:

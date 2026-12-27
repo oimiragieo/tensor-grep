@@ -90,8 +90,9 @@ def _import_alias_candidates_cached(import_name: str) -> frozenset[str]:
     parts = [part for part in normalized.split(".") if part]
     candidates = {lowered, normalized}
     candidates.update(parts)
+    # 32 names: longer than any real module path; a joined `use` group can hold thousands.
     for start in range(len(parts)):
-        for end in range(start + 2, len(parts) + 1):
+        for end in range(start + 2, min(len(parts), start + 32) + 1):
             candidates.add(".".join(parts[start:end]))
     return frozenset(candidate for candidate in candidates if candidate)
 

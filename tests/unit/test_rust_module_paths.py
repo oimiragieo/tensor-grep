@@ -17,6 +17,7 @@ from tensor_grep.cli import (
     session_store,
     symbols_cache,
 )
+from tensor_grep.cli.agent import context_pack
 from tensor_grep.cli.repo_map_cache import request_graph_memo
 from tensor_grep.cli.symbols_cache import collect_content_receipts
 
@@ -945,21 +946,87 @@ def test_the_symbol_cache_key_carries_the_extractor_version(
     "statement",
     ["use tracing::info;", "use tracing::*;", "use tracing::{self, info};", "use tracing;"],
 )
-def test_a_workspace_member_named_like_a_local_module_wins(tmp_path: Path, statement: str) -> None:
+def test_beside_a_module_of_that_name_a_sibling_file_sees_the_workspace_member(
+    tmp_path: Path, statement: str
+) -> None:
     files = {
         "Cargo.toml": '[workspace]\nmembers = ["app", "tracing"]\n',
         "app/Cargo.toml": '[package]\nname = "app"\n',
-        "app/src/lib.rs": f"mod tracing;\n{statement}\n",
+        "app/src/lib.rs": "mod tracing;\nmod user;\n",
         "app/src/tracing.rs": "pub fn other() {}\n",
+        "app/src/user.rs": f"{statement}\n",
         "tracing/Cargo.toml": '[package]\nname = "tracing"\n',
         "tracing/src/lib.rs": "pub fn info() {}\n",
     }
     root = _crate(tmp_path, files)
 
     local = repo_map.build_file_importers(root / "app" / "src" / "tracing.rs", root)
-    assert [edge for edge in local["importers"] if edge["line"] == 2] == []
+    assert str(root / "app" / "src" / "user.rs") not in local["importer_files"]
     member = repo_map.build_file_importers(root / "tracing" / "src" / "lib.rs", root)
-    assert member["importer_files"] == [str(root / "app" / "src" / "lib.rs")]
+    assert member["importer_files"] == [str(root / "app" / "src" / "user.rs")]
+
+
+@pytest.mark.parametrize("member", ["config", "other"])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "use config::Settings;",
+        "use config::*;",
+        "use config::{self, Settings};",
+        "use config as c;",
+    ],
+)
+def test_a_module_the_file_declares_wins_over_a_crate_of_that_name(
+    tmp_path: Path, statement: str, member: str
+) -> None:
+    files = {
+        "Cargo.toml": f'[workspace]\nmembers = ["app", "{member}"]\n',
+        "app/Cargo.toml": '[package]\nname = "app"\n',
+        "app/src/main.rs": f"mod config;\n{statement}\nfn main() {{}}\n",
+        "app/src/config.rs": "pub struct Settings;\n",
+        f"{member}/Cargo.toml": f'[package]\nname = "{member}"\n',
+        f"{member}/src/lib.rs": "pub struct Settings;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    crate = repo_map.build_file_importers(root / member / "src" / "lib.rs", root)
+    assert crate["importer_files"] == []
+    local = repo_map.build_file_importers(root / "app" / "src" / "config.rs", root)
+    assert [edge["confidence"] for edge in local["importers"] if edge["line"] == 2] == [1.0]
+
+
+def test_an_inline_module_does_not_see_the_module_its_parent_declares(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["app", "config"]\n',
+        "app/Cargo.toml": '[package]\nname = "app"\n',
+        "app/src/lib.rs": "mod config;\nmod tests {\n    use config::Settings;\n}\n",
+        "app/src/config.rs": "\n",
+        "config/Cargo.toml": '[package]\nname = "config"\n',
+        "config/src/lib.rs": "pub struct Settings;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    crate = repo_map.build_file_importers(root / "config" / "src" / "lib.rs", root)
+    assert [edge["line"] for edge in crate["importers"]] == [3]
+
+
+def test_crate_in_a_file_no_known_root_declares_is_only_a_guess(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n[[bin]]\nname = "s"\npath = "src/s/main.rs"\n',
+        "src/lib.rs": "pub struct Opt;\n",
+        "src/s/main.rs": "mod args;\nstruct Opt;\nfn main() {}\n",
+        "src/s/args.rs": "use crate::Opt;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "src" / "lib.rs", root)["importers"]
+    assert [edge["confidence"] for edge in importers] == [0.2]
+
+
+def test_import_aliases_of_a_huge_group_stay_bounded() -> None:
+    group = "crate::{" + ", ".join(f"item{index}" for index in range(2000)) + "}"
+
+    assert len(context_pack._import_alias_candidates(group)) < 2000 * 33
 
 
 def test_crate_in_a_module_only_main_declares_is_the_binary(tmp_path: Path) -> None:

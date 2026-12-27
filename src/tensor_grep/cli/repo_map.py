@@ -377,6 +377,9 @@ from tensor_grep.cli.repo_map_lang_rust import (
     _rust_names_library as _rust_names_library,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
+    _rust_own_module_path as _rust_own_module_path,
+)
+from tensor_grep.cli.repo_map_lang_rust import (
     _rust_parser_symbol_sources as _rust_parser_symbol_sources,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
