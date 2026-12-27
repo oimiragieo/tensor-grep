@@ -1077,6 +1077,7 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
                 &effective_config,
                 &matcher,
                 all_files,
+                inputs.roots.is_empty().then(|| as_text(&effective_config)),
                 &mut emitted_stream_output,
             )?;
             file_stats.walk_errors += walk_errors;
@@ -1093,6 +1094,7 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
                 &effective_config,
                 &matcher,
                 inputs.files,
+                Some(as_text(&effective_config)),
                 &mut emitted_stream_output,
             )?;
             merge_search_stats(&mut stats, file_stats);
@@ -1113,8 +1115,13 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
                     &inputs.roots,
                     &inputs.explicit_file_identities,
                 )?;
-                let mut walk_stats =
-                    run_native_search_files(&effective_config, &matcher, walked.files)?;
+                let mut walk_stats = run_native_search_files_with_stream_state(
+                    &effective_config,
+                    &matcher,
+                    walked.files,
+                    None,
+                    &mut false,
+                )?;
                 walk_stats.walk_errors += walked.walk_errors;
                 walk_stats
             };
@@ -1402,19 +1409,11 @@ fn run_native_search_stdin<R: io::Read>(
     Ok(stats)
 }
 
-fn run_native_search_files(
-    config: &NativeSearchConfig,
-    matcher: &RegexMatcher,
-    files: Vec<PathBuf>,
-) -> Result<SearchStats> {
-    let mut emitted_stream_output = false;
-    run_native_search_files_with_stream_state(config, matcher, files, &mut emitted_stream_output)
-}
-
 fn run_native_search_files_with_stream_state(
     config: &NativeSearchConfig,
     matcher: &RegexMatcher,
     files: Vec<PathBuf>,
+    named_as_text: Option<NativeSearchConfig>,
     emitted_stream_output: &mut bool,
 ) -> Result<SearchStats> {
     let mut stats = SearchStats::default();
@@ -1426,6 +1425,7 @@ fn run_native_search_files_with_stream_state(
         && (config.before_context > 0 || config.after_context > 0);
 
     for file_path in files {
+        let config = named_file_config(config, named_as_text.as_ref(), &file_path);
         let file_result = if buffer_standard_context_output {
             let buffer = Arc::new(Mutex::new(Vec::new()));
             let mut buffered_config = config.clone();

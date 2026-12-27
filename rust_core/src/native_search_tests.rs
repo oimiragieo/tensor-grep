@@ -233,18 +233,18 @@ fn ndjson_discards_late_binary_lines_and_keeps_text_file_matches() {
     let dir = tempfile::tempdir().expect("fixture directory must be created");
     let text_path = dir.path().join("text.txt");
     let binary_path = dir.path().join("late-binary.dat");
-    std::fs::write(&text_path, b"needle in text\n").expect("text fixture must be written");
+    std::fs::write(text_path, b"needle in text\n").expect("text fixture must be written");
     let mut binary = vec![b'a'; 70_000];
     binary[..6].copy_from_slice(b"needle");
     binary[6] = b'\n';
     binary[69_999] = 0;
-    std::fs::write(&binary_path, binary).expect("binary fixture must be written");
+    std::fs::write(binary_path, binary).expect("binary fixture must be written");
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let config = NativeSearchConfig {
         pattern: "needle".to_string(),
         fixed_strings: true,
         mmap: false,
-        paths: vec![text_path, binary_path],
+        paths: vec![dir.path().to_path_buf()],
         ndjson: true,
         output_target: NativeOutputTarget::Buffer(Arc::clone(&buffer)),
         ..NativeSearchConfig::default()
