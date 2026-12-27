@@ -276,7 +276,7 @@ fn a_deep_file_is_searched_under_a_low_open_file_limit() {
     let output = std::process::Command::new("sh")
         .args(["-c", r#"ulimit -n 256 && exec "$0" "$@""#])
         .arg(env!("CARGO_BIN_EXE_tg"))
-        .args(["search", "--json", "-j", "1", "needle"])
+        .args(["search", "--json", "needle"])
         .arg(dir.path())
         .output()
         .unwrap();
@@ -284,7 +284,9 @@ fn a_deep_file_is_searched_under_a_low_open_file_limit() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("deep needle"),
+        output.status.success()
+            && stdout.contains("deep needle")
+            && stdout.contains("NativeCpuBackend"),
         "{}\n{stdout}\n{stderr}",
         output.status
     );
