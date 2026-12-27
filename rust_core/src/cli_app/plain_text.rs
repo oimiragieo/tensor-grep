@@ -555,6 +555,27 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
         let token = &tokens[index];
         match token.as_str() {
             "-i" | "--ignore-case" => args.ignore_case = true,
+            "-c" | "--count" => args.count = true,
+            "--count-matches" => args.count_matches = true,
+            "--json" => args.json = true,
+            "--no-json" => args.no_json = true,
+            "--no-text"
+            | "--no-binary"
+            | "--ignore"
+            | "--no-ignore"
+            | "--ignore-dot"
+            | "--no-ignore-dot"
+            | "--ignore-exclude"
+            | "--no-ignore-exclude"
+            | "--ignore-files"
+            | "--no-ignore-files"
+            | "--ignore-global"
+            | "--no-ignore-global"
+            | "--ignore-parent"
+            | "--no-ignore-parent"
+            | "--ignore-vcs" => {
+                tensor_grep_rs::flag_overrides::apply_overriding_flag(&mut args, token);
+            }
             "-F" | "--fixed-strings" => {
                 args.fixed_strings = true;
                 args.no_fixed_strings = false;
@@ -571,9 +592,6 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
                 args.invert_match = false;
                 args.no_invert_match = true;
             }
-            "-c" | "--count" => args.count = true,
-            "--count-matches" => args.count_matches = true,
-            "--json" => args.json = true,
             "-n" | "--line-number" => {
                 args.line_number = true;
                 args.no_line_number = false;
@@ -602,19 +620,6 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
                 args.multiline_dotall = false;
                 args.no_multiline_dotall = true;
             }
-            "--ignore" => {
-                args.ignore = true;
-                args.no_ignore = false;
-            }
-            "--no-ignore" => {
-                args.ignore = false;
-                args.no_ignore = true;
-            }
-            "--no-ignore-dot" => args.no_ignore_dot = true,
-            "--no-ignore-exclude" => args.no_ignore_exclude = true,
-            "--no-ignore-files" => args.no_ignore_files = true,
-            "--no-ignore-global" => args.no_ignore_global = true,
-            "--no-ignore-parent" => args.no_ignore_parent = true,
             "--require-git" => args.require_git = true,
             "--no-config" => args.no_config = true,
             "--passthru" => args.passthru = true,
@@ -642,20 +647,12 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
             "--no-pre" => args.no_pre = true,
             "--no-search-zip" => args.no_search_zip = true,
             "--unicode" => args.unicode = true,
-            "--no-text" => args.no_text = true,
-            "--no-binary" => args.no_binary = true,
             "--no-follow" => args.no_follow = true,
             "--no-glob-case-insensitive" => args.no_glob_case_insensitive = true,
             "--no-ignore-file-case-insensitive" => {
                 args.no_ignore_file_case_insensitive = true;
             }
-            "--ignore-dot" => args.ignore_dot = true,
-            "--ignore-exclude" => args.ignore_exclude = true,
-            "--ignore-files" => args.ignore_files = true,
-            "--ignore-global" => args.ignore_global = true,
             "--ignore-messages" => args.ignore_messages = true,
-            "--ignore-parent" => args.ignore_parent = true,
-            "--ignore-vcs" => args.ignore_vcs = true,
             "--no-one-file-system" => args.no_one_file_system = true,
             "--no-block-buffered" => args.no_block_buffered = true,
             "--no-byte-offset" => args.no_byte_offset = true,
@@ -672,7 +669,6 @@ pub(crate) fn parse_early_ripgrep_args_with_metadata(
             "--no-line-buffered" => args.no_line_buffered = true,
             "--no-max-columns-preview" => args.no_max_columns_preview = true,
             "--no-trim" => args.no_trim = true,
-            "--no-json" => args.no_json = true,
             "--no-stats" => args.no_stats = true,
             "--messages" => args.messages = true,
             "-C" | "--context" => {

@@ -1,6 +1,7 @@
 use anyhow::{bail, Context};
 use std::env;
 use std::ffi::OsString;
+use tensor_grep_rs::flag_overrides::apply_overriding_flag;
 use tensor_grep_rs::rg_passthrough::{execute_ripgrep_search, RipgrepSearchArgs};
 
 fn main() -> anyhow::Result<()> {
@@ -132,6 +133,31 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
         let token = &tokens[index];
         match token.as_str() {
             "-i" | "--ignore-case" => args.ignore_case = true,
+            "-c" | "--count" => args.count = true,
+            "--count-matches" => args.count_matches = true,
+            "-S" | "--smart-case" => args.smart_case = true,
+            "--no-json" => args.no_json = true,
+            "--files-with-matches" | "-l" => args.files_with_matches = true,
+            "--files-without-match" => args.files_without_match = true,
+            "-a"
+            | "--text"
+            | "--no-text"
+            | "--no-binary"
+            | "--ignore"
+            | "--no-ignore"
+            | "--ignore-dot"
+            | "--no-ignore-dot"
+            | "--ignore-exclude"
+            | "--no-ignore-exclude"
+            | "--ignore-files"
+            | "--no-ignore-files"
+            | "--ignore-global"
+            | "--no-ignore-global"
+            | "--ignore-parent"
+            | "--no-ignore-parent"
+            | "--ignore-vcs" => {
+                apply_overriding_flag(&mut args, token);
+            }
             "-F" | "--fixed-strings" => {
                 args.fixed_strings = true;
                 args.no_fixed_strings = false;
@@ -148,8 +174,6 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
                 args.invert_match = false;
                 args.no_invert_match = true;
             }
-            "-c" | "--count" => args.count = true,
-            "--count-matches" => args.count_matches = true,
             "-n" | "--line-number" => {
                 args.line_number = true;
                 args.no_line_number = false;
@@ -181,20 +205,6 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
                 args.multiline_dotall = false;
                 args.no_multiline_dotall = true;
             }
-            "-S" | "--smart-case" => args.smart_case = true,
-            "--ignore" => {
-                args.ignore = true;
-                args.no_ignore = false;
-            }
-            "--no-ignore" => {
-                args.ignore = false;
-                args.no_ignore = true;
-            }
-            "--no-ignore-dot" => args.no_ignore_dot = true,
-            "--no-ignore-exclude" => args.no_ignore_exclude = true,
-            "--no-ignore-files" => args.no_ignore_files = true,
-            "--no-ignore-global" => args.no_ignore_global = true,
-            "--no-ignore-parent" => args.no_ignore_parent = true,
             "--require-git" => args.require_git = true,
             "--no-config" => args.no_config = true,
             "--passthru" => args.passthru = true,
@@ -222,20 +232,15 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
             "--no-pre" => args.no_pre = true,
             "--no-search-zip" => args.no_search_zip = true,
             "--unicode" => args.unicode = true,
-            "--no-text" => args.no_text = true,
-            "--no-binary" => args.no_binary = true,
-            "--no-follow" => args.no_follow = true,
+            "--no-follow" => {
+                args.no_follow = true;
+                args.follow = false;
+            }
             "--no-glob-case-insensitive" => args.no_glob_case_insensitive = true,
             "--no-ignore-file-case-insensitive" => {
                 args.no_ignore_file_case_insensitive = true;
             }
-            "--ignore-dot" => args.ignore_dot = true,
-            "--ignore-exclude" => args.ignore_exclude = true,
-            "--ignore-files" => args.ignore_files = true,
-            "--ignore-global" => args.ignore_global = true,
             "--ignore-messages" => args.ignore_messages = true,
-            "--ignore-parent" => args.ignore_parent = true,
-            "--ignore-vcs" => args.ignore_vcs = true,
             "--no-one-file-system" => args.no_one_file_system = true,
             "--no-block-buffered" => args.no_block_buffered = true,
             "--no-byte-offset" => args.no_byte_offset = true,
@@ -248,7 +253,6 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
             "--no-line-buffered" => args.no_line_buffered = true,
             "--no-max-columns-preview" => args.no_max_columns_preview = true,
             "--no-trim" => args.no_trim = true,
-            "--no-json" => args.no_json = true,
             "--no-stats" => args.no_stats = true,
             "--messages" => args.messages = true,
             "--vimgrep" => args.vimgrep = true,
@@ -260,10 +264,10 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
                 args.hidden = true;
                 args.no_hidden = false;
             }
-            "--follow" | "-L" => args.follow = true,
-            "--text" | "-a" => args.text = true,
-            "--files-with-matches" | "-l" => args.files_with_matches = true,
-            "--files-without-match" => args.files_without_match = true,
+            "--follow" | "-L" => {
+                args.follow = true;
+                args.no_follow = false;
+            }
             "--path-separator" => {
                 index += 1;
                 args.path_separator = Some(
@@ -415,6 +419,20 @@ mod tests {
             "--auto-hybrid-regex",
             "--pcre2-unicode",
             "--no-pcre2-unicode",
+            "--no-ignore-dot",
+            "--ignore-dot",
+            "--no-ignore-exclude",
+            "--ignore-exclude",
+            "--no-ignore-files",
+            "--ignore-files",
+            "--no-ignore-global",
+            "--ignore-global",
+            "--no-ignore-parent",
+            "--ignore-parent",
+            "--no-text",
+            "-a",
+            "--no-follow",
+            "-L",
             "pat",
             ".",
         ]))
@@ -426,5 +444,63 @@ mod tests {
         assert!(!a.multiline_dotall && a.no_multiline_dotall);
         assert!(a.auto_hybrid_regex && !a.no_auto_hybrid_regex);
         assert!(!a.pcre2_unicode && a.no_pcre2_unicode);
+        assert!(a.ignore_dot && !a.no_ignore_dot);
+        assert!(a.ignore_exclude && !a.no_ignore_exclude);
+        assert!(a.ignore_files && !a.no_ignore_files);
+        assert!(a.ignore_global && !a.no_ignore_global);
+        assert!(a.ignore_parent && !a.no_ignore_parent);
+        assert!(a.text && !a.no_text);
+        assert!(a.follow && !a.no_follow);
+
+        let b = parse_args(os(&[
+            "tg-search-fast",
+            "--ignore-dot",
+            "--no-ignore-dot",
+            "--ignore-exclude",
+            "--no-ignore-exclude",
+            "--ignore-files",
+            "--no-ignore-files",
+            "--ignore-global",
+            "--no-ignore-global",
+            "--ignore-parent",
+            "--no-ignore-parent",
+            "--text",
+            "--no-text",
+            "--follow",
+            "--no-follow",
+            "pat",
+            ".",
+        ]))
+        .unwrap();
+        assert!(!b.ignore_dot && b.no_ignore_dot);
+        assert!(!b.ignore_exclude && b.no_ignore_exclude);
+        assert!(!b.ignore_files && b.no_ignore_files);
+        assert!(!b.ignore_global && b.no_ignore_global);
+        assert!(!b.ignore_parent && b.no_ignore_parent);
+        assert!(!b.text && b.no_text);
+        assert!(!b.follow && b.no_follow);
+    }
+
+    fn parse_flags(flags: &[&str]) -> tensor_grep_rs::rg_passthrough::RipgrepSearchArgs {
+        let mut tokens = os(flags);
+        tokens.extend(os(&["pat", "."]));
+        parse_args(tokens).unwrap()
+    }
+
+    #[test]
+    fn f06_tg_search_fast_later_ignore_and_text_flags_win() {
+        let a = parse_flags(&["--no-ignore", "--ignore-dot"]);
+        assert!(!a.no_ignore && !a.no_ignore_dot && a.no_ignore_vcs && a.no_ignore_parent);
+        let a = parse_flags(&["--no-ignore-dot", "--ignore"]);
+        assert!(a.ignore && !a.no_ignore_dot);
+        let a = parse_flags(&["--no-ignore-files", "--ignore"]);
+        assert!(
+            a.no_ignore_files,
+            "rg keeps --no-ignore-files across --ignore"
+        );
+        let a = parse_flags(&["-a", "--no-binary"]);
+        assert!(!a.text && a.no_binary);
+        let a = parse_flags(&["--no-binary", "-a"]);
+        assert!(a.text && !a.no_binary);
     }
 }

@@ -49,6 +49,7 @@ pub mod editor_plane;
 #[cfg(feature = "native-embeddings")]
 pub mod embeddings;
 pub mod exit_codes;
+pub mod flag_overrides;
 pub mod frontdoor_hops;
 pub mod gpu_bitparallel;
 #[cfg(feature = "cuda")]

@@ -1053,7 +1053,8 @@ def search_command(
         type_not=type_not,
         type_add=type_add,
         type_clear=type_clear,
-        unrestricted=unrestricted,
+        # `resolved` holds what up to three `-u` mean; rg itself refuses a fourth.
+        unrestricted=unrestricted if raw_search_args is None or unrestricted > 3 else 0,
         after_context=after_context,
         before_context=before_context,
         block_buffered=resolved.block_buffered,

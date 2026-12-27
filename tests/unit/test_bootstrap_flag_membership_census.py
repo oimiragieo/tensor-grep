@@ -137,6 +137,8 @@ _PARSED_SITES = {
     "explicit_rg_format",
     "explicit_json_format",
     "strip_noop_rg_format",
+    "parse_search_flags",
+    "resolve_ignore_pairs",
 }
 _V_SITES = {
     "_short_value_pos",
