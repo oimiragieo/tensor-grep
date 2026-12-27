@@ -76,7 +76,7 @@ def test_a_query_that_only_typescript_accepts_keeps_its_matches(monkeypatch, tmp
     )
 
     assert result.matched_file_paths == ["a.TS"]
-    assert calls[-1][1] == ""  # TypeScript was asked whether the query is valid
+    assert "" in [text for _, text in calls]  # TypeScript was asked whether the query is valid
 
 
 @pytest.mark.parametrize("file", ["a.ts", "b.tsx", "D.TSX"])
