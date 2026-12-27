@@ -229,6 +229,18 @@ def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def _limit_work(connection: sqlite3.Connection, deadline: float | None) -> None:
+    """Interrupt SQLite after 0.25 s of work, or at the caller's own deadline."""
+    # CPU time, not wall time: a busy machine must not make a healthy cache look corrupt.
+    end = time.thread_time() + 0.25
+    connection.set_progress_handler(
+        lambda: int(
+            time.thread_time() >= end or (deadline is not None and time.monotonic() >= deadline)
+        ),
+        1000,
+    )
+
+
 def _database(
     root: Path, path: Path, *, rebuild: bool = False, deadline: float | None = None
 ) -> sqlite3.Connection:
@@ -237,10 +249,7 @@ def _database(
     connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 65536)
     connection.setlimit(sqlite3.SQLITE_LIMIT_TRIGGER_DEPTH, 0)
     connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
-    end = time.monotonic() + 0.25
-    if deadline is not None:
-        end = min(end, deadline)
-    connection.set_progress_handler(lambda: int(time.monotonic() >= end), 1000)
+    _limit_work(connection, deadline)
     try:
         if not rebuild and path.exists():
             connection.deserialize(read_confined(root, path, _DATABASE_LIMIT))
@@ -632,10 +641,7 @@ class SymbolGeneration:
                         self.root, self.path, rebuild=True, deadline=self.deadline
                     )
                 try:
-                    end = time.monotonic() + 0.25
-                    if self.deadline is not None:
-                        end = min(end, self.deadline)
-                    connection.set_progress_handler(lambda: int(time.monotonic() >= end), 1000)
+                    _limit_work(connection, self.deadline)
                     # Skip rewriting an unchanged warm DB so its SHA-256 fingerprint stays
                     # aligned with manifest_v1.json across read-only warm `map` runs.
                     if (

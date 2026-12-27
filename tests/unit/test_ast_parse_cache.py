@@ -14,11 +14,15 @@ under concurrent daemon-style access.
 """
 
 import ast
+import sqlite3
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from tensor_grep.cli import symbols_cache
 from tensor_grep.cli.repo_map import _cached_ast_parse, _python_imports_and_symbols
 
 
@@ -193,3 +197,33 @@ def test_concurrent_parses_are_thread_safe() -> None:
     info = _cached_ast_parse.cache_info()
     assert info.hits + info.misses == thread_count * calls_per_thread
     assert info.evictions == 0  # tiny sources, default 64 MiB budget -> nothing evicted
+
+
+def test_a_slow_machine_does_not_discard_a_healthy_symbol_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "metadata.sqlite3"
+    built = symbols_cache._database(tmp_path, path, rebuild=True)
+    # SQLite calls the limit once per 1000 steps, so the check needs rows to walk.
+    built.executemany(
+        "INSERT INTO entries VALUES(?,'{}','r',1)", [(f"key{i}",) for i in range(3000)]
+    )
+    built.commit()
+    path.write_bytes(built.serialize())
+    built.close()
+    real_read = symbols_cache.read_confined
+    lost = [0.0]
+
+    def stalled_read(*args: object) -> bytes:
+        lost[0] += 5.0  # the process lost the CPU for five seconds
+        return real_read(*args)
+
+    clock = SimpleNamespace(
+        monotonic=lambda: time.monotonic() + lost[0], thread_time=time.thread_time
+    )
+    monkeypatch.setattr(symbols_cache, "read_confined", stalled_read)
+    monkeypatch.setattr(symbols_cache, "time", clock)
+    symbols_cache._database(tmp_path, path).close()
+    # A caller's own deadline still counts wall time.
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        symbols_cache._database(tmp_path, path, deadline=clock.monotonic() + 1.0)
