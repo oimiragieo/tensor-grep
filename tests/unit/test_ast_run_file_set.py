@@ -91,9 +91,9 @@ def test_a_named_file_with_a_suffix_ast_grep_does_not_read(python_only, tmp_path
     _assert_same_files(capsys, {"window.pyw"}, path="window.pyw")
 
 
-def test_globs_still_narrow_the_search(python_only, tmp_path, capsys):
-    _write(tmp_path, "a.py", "sub/b.py", "sub/W.PY")
+def test_globs_narrow_the_search_and_re_include_an_ignored_file(python_only, tmp_path, capsys):
+    _write(tmp_path, "a.py", "gen.py", "sub/b.py")
+    _write(tmp_path, ".ignore", text="gen.py\n")
 
-    found = _files(capsys, "matches", ".", "foo($A)", lang="python", globs=["sub/**", "!**/b.py"])
-
-    assert found == {"sub/W.PY"}
+    for globs, expected in ((["sub/**"], {"sub/b.py"}), (["gen.py"], {"gen.py"})):
+        assert _files(capsys, "matches", ".", "foo($A)", lang="python", globs=globs) == expected

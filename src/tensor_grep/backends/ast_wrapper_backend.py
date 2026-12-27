@@ -56,25 +56,8 @@ _AST_GREP_SUFFIXES = {
     "tsx": {".tsx"},
     "rust": {".rs"},
 }
-# What the rewrite plan also parses when such a file is named directly.
+# What the rewrite plan also parses when such a file is named directly (`.tsx` as tsx).
 _PLAN_ONLY_SUFFIXES = {"python": {".pyw"}, "typescript": {".tsx"}}
-
-
-def _narrow_by_globs(files: list[str], root: str, config: SearchConfig | None) -> list[str]:
-    """Apply `--globs` here: ast-grep ignores it for a file named on its command line."""
-    if not config or not config.glob:
-        return files
-    from tensor_grep.io.directory_scanner import DirectoryScanner, _walk_extra_candidates
-
-    scanner = DirectoryScanner(config)
-    base, cwd = Path(root), Path.cwd()
-    kept = []
-    for name in files:
-        relative = Path(name).relative_to(base)
-        extra = _walk_extra_candidates(base, Path(name), relative, cwd)
-        if scanner._should_include_file(Path(name), relative, extra_candidates=extra):
-            kept.append(name)
-    return kept
 
 
 def _stdout_is_json_payload(stdout: str) -> bool:
@@ -96,7 +79,8 @@ _MAX_COMMAND_LINE_CHARS = 24_000
 
 def _utf16_command_line_units(cmd: list[str]) -> int:
     # Include +1 for the terminating UTF-16 NUL code unit required by CreateProcessW.
-    return len(subprocess.list2cmdline(cmd).encode("utf-16-le")) // 2 + 1
+    # surrogatepass: a POSIX file name that is not UTF-8 holds lone surrogates.
+    return len(subprocess.list2cmdline(cmd).encode("utf-16-le", "surrogatepass")) // 2 + 1
 
 
 def _batch_file_paths(
@@ -119,7 +103,7 @@ def _batch_file_paths(
 
     for path in file_paths:
         # +1 accounts for the separating space inserted by list2cmdline.
-        arg_units = len(subprocess.list2cmdline([path]).encode("utf-16-le")) // 2 + 1
+        arg_units = _utf16_command_line_units([path])
         if base_units + arg_units > max_command_chars:
             raise BackendExecutionError(
                 "ast-grep command with a single file path exceeds the "
@@ -734,12 +718,13 @@ class AstGrepWrapperBackend(ComputeBackend):
 
     def _select_files(
         self, paths: list[str], config: SearchConfig | None
-    ) -> tuple[list[str], list[str]]:
-        """Split ``paths`` into what ast-grep reads by name and what it must be handed on stdin.
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Split ``paths`` into files read by name, by name as tsx, and through stdin.
 
         A directory becomes the files the rewrite plan reads there, so both see one file set.
-        Without a native language, or with an extension that predates ``ast_source_files``,
-        the paths are returned as given and ast-grep walks them itself.
+        Without a native language, with an extension that predates ``ast_source_files``, or with
+        ``--globs`` (which cannot be combined with a rewrite, and which may re-include ignored
+        files), the paths are returned as given and ast-grep walks them itself.
         """
         lang = self._effective_lang(config)
         try:
@@ -747,19 +732,28 @@ class AstGrepWrapperBackend(ComputeBackend):
 
             list_files = rust_core.ast_source_files
         except (ImportError, AttributeError):
-            return paths, []
-        if lang not in _AST_GREP_SUFFIXES:
-            return paths, []
+            return paths, [], []
+        if lang not in _AST_GREP_SUFFIXES or (config and config.glob):
+            return paths, [], []
 
         known = _AST_GREP_SUFFIXES[lang]
+        parsed = known | _PLAN_ONLY_SUFFIXES.get(lang, set())
         named: list[str] = []
+        tsx: list[str] = []
         piped: list[str] = []
+
+        def place(file: str, *, listed: bool) -> None:
+            suffix = Path(file).suffix
+            if suffix not in known and suffix == ".tsx" and suffix in parsed:
+                tsx.append(file)
+            elif suffix not in known and (listed or suffix.lower() in parsed):
+                piped.append(file)
+            else:
+                named.append(file)
+
         for path in paths:
             if not os.path.isdir(path):
-                suffix = Path(path).suffix
-                parsed = known | _PLAN_ONLY_SUFFIXES.get(lang, set())
-                odd = suffix not in known and suffix.lower() in parsed
-                (piped if odd else named).append(path)
+                place(path, listed=False)
                 continue
             try:
                 found = list_files([path], lang)
@@ -767,10 +761,9 @@ class AstGrepWrapperBackend(ComputeBackend):
                 # The plan cannot run on this tree; ast-grep reports what it could not read.
                 named.append(path)
                 continue
-            for file in _narrow_by_globs(found, path, config):
-                file = file.removeprefix(f".{os.sep}").removeprefix("./")
-                (named if Path(file).suffix in known else piped).append(file)
-        return named, piped
+            for file in found:
+                place(file.removeprefix(f".{os.sep}").removeprefix("./"), listed=True)
+        return named, tsx, piped
 
     def _search_piped(
         self, file_path: str, pattern: str, config: SearchConfig | None
@@ -846,29 +839,26 @@ class AstGrepWrapperBackend(ComputeBackend):
                         self._parse_result(result.stdout, partial=partial), config
                     )
 
-            named, piped = self._select_files(file_paths, config)
-            base_cmd, context = self._build_command(pattern, [], config=config)
-            with context:
-                # With no paths at all ast-grep would search the current directory.
-                batches = _batch_file_paths(base_cmd, named) if named else []
-                if len(batches) == 1 and not piped:
-                    cmd = [*base_cmd, *batches[0]]
-                    result = self._run_ast_grep_command(cmd, input_text=None)
-                    self._record_pattern_problem(pattern, result, self._effective_lang(config))
-                    partial = self._raise_for_nonzero(result)
-                    return self._cap_to_max_count(
-                        self._parse_result(result.stdout, partial=partial), config
-                    )
-
-                batch_results: list[SearchResult] = []
-                for batch in batches:
-                    cmd = [*base_cmd, *batch]
-                    result = self._run_ast_grep_command(cmd, input_text=None)
-                    self._record_pattern_problem(pattern, result, self._effective_lang(config))
-                    partial = self._raise_for_nonzero(result)
-                    batch_results.append(self._parse_result(result.stdout, partial=partial))
-                batch_results += [self._search_piped(path, pattern, config) for path in piped]
-                return self._cap_to_max_count(self._merge_results(batch_results), config)
+            named, tsx, piped = self._select_files(file_paths, config)
+            batch_results: list[SearchResult] = []
+            # The plan parses `.tsx` as tsx also under `--lang typescript`.
+            tsx_config = replace(config or SearchConfig(), lang="tsx")
+            for files, run_config in ((named, config), (tsx, tsx_config)):
+                if not files:  # with no paths at all ast-grep would search the current directory
+                    continue
+                base_cmd, context = self._build_command(pattern, [], config=run_config)
+                with context:
+                    for batch in _batch_file_paths(base_cmd, files):
+                        result = self._run_ast_grep_command([*base_cmd, *batch], input_text=None)
+                        self._record_pattern_problem(
+                            pattern, result, self._effective_lang(run_config)
+                        )
+                        partial = self._raise_for_nonzero(result)
+                        batch_results.append(self._parse_result(result.stdout, partial=partial))
+            batch_results += [self._search_piped(path, pattern, config) for path in piped]
+            if len(batch_results) == 1 and not piped:
+                return self._cap_to_max_count(batch_results[0], config)
+            return self._cap_to_max_count(self._merge_results(batch_results), config)
         except BackendExecutionError:
             raise
         except Exception as e:

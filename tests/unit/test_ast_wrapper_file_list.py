@@ -6,7 +6,9 @@ import subprocess
 import pytest
 
 from tensor_grep import rust_core
+from tensor_grep.backends import ast_wrapper_backend
 from tensor_grep.backends.ast_wrapper_backend import AstGrepWrapperBackend
+from tensor_grep.cli.ast_scan import _AST_GREP_LANGUAGE_SUFFIXES
 from tensor_grep.core.config import SearchConfig
 
 MATCH = {"file": "STDIN", "text": "foo(1)", "range": {"start": {"line": 0, "column": 0}}}
@@ -46,13 +48,36 @@ def test_a_folder_with_nothing_to_read_runs_nothing(monkeypatch, tmp_path):
     assert (calls, result.total_matches) == ([], 0)
 
 
-def test_tsx_is_piped_as_tsx_under_typescript(monkeypatch, tmp_path):
+def test_tsx_files_share_one_tsx_run_under_typescript(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "c.tsx").write_text("foo(1)\n", encoding="utf-8")
+    (tmp_path / "D.TSX").write_text("foo(1)\n", encoding="utf-8")
 
-    _, calls = _search(monkeypatch, ["c.tsx"], ["."], lang="typescript")
+    listed = ["a.ts", "b.tsx", "c.tsx", "D.TSX"]
+    _, calls = _search(monkeypatch, listed, ["."], lang="typescript")
 
-    assert [cmd[-3:] for cmd, _ in calls] == [["--lang", "tsx", "--stdin"]]
+    assert [cmd[cmd.index("--lang") + 1 :] for cmd, _ in calls] == [
+        ["typescript", "--", "a.ts"],
+        ["tsx", "--", "b.tsx", "c.tsx"],
+        ["tsx", "--stdin"],
+    ]
+
+
+def test_globs_leave_the_file_choice_to_ast_grep(monkeypatch, tmp_path):
+    """ast-grep's globs re-include ignored and hidden files, which the plan's list lacks."""
+    _, calls = _search(monkeypatch, ["a.py"], [str(tmp_path)], glob=["gen.py"])
+
+    assert [cmd[-2:] for cmd, _ in calls] == [["--", str(tmp_path)]]
+
+
+def test_a_file_name_that_is_not_utf8_is_batched():
+    name = "caf\udce9.py"
+
+    assert ast_wrapper_backend._batch_file_paths(["sg"], [name]) == [[name]]
+
+
+def test_suffix_table_equals_the_scan_table():
+    for lang, suffixes in ast_wrapper_backend._AST_GREP_SUFFIXES.items():
+        assert suffixes == _AST_GREP_LANGUAGE_SUFFIXES[lang]
 
 
 @pytest.mark.parametrize("config", [{"lang": None}, {"lang": "go"}])
