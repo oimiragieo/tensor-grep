@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import IO, Any
 from uuid import uuid4
@@ -40,17 +41,11 @@ _TRUSTED_SYSTEM_OWNERS = frozenset({
 })
 
 
-def open_no_follow(
-    path: str,
-    *,
-    directory: bool = False,
-    share: int = _FILE_SHARE_READ,
-    raise_missing: bool = False,
-    access: int = _GENERIC_READ | _READ_CONTROL,
-) -> Any | None:
-    """Open without following reparse points; optionally raise for a missing leaf only."""
-    if sys.platform != "win32":
-        return None
+# These run several times per file read. Building the ctypes types and prototypes once per loader
+# keeps them out of the hot path; keying on the loader keeps a patched ``ctypes.WinDLL`` effective.
+@lru_cache(maxsize=4)
+def _open_api(win_dll: Any) -> Any:
+    """``kernel32`` prepared for `open_no_follow`, with its file-information structure."""
     import ctypes
     from ctypes import wintypes
 
@@ -68,7 +63,7 @@ def open_no_follow(
             ("nFileIndexLow", wintypes.DWORD),
         ]
 
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = win_dll("kernel32", use_last_error=True)
     k32.CreateFileW.argtypes = [
         wintypes.LPCWSTR,
         wintypes.DWORD,
@@ -82,6 +77,99 @@ def open_no_follow(
     k32.GetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.POINTER(_FileInfo)]
     k32.GetFileInformationByHandle.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    return k32, _FileInfo
+
+
+@lru_cache(maxsize=4)
+def _link_count_api(win_dll: Any) -> Any:
+    """``kernel32`` prepared for `link_count`, with its file-information structure."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _Info(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    k32 = win_dll("kernel32", use_last_error=True)
+    k32.GetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Info)]
+    k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    return k32, _Info
+
+
+@lru_cache(maxsize=4)
+def _file_id_api(win_dll: Any) -> Any:
+    """``kernel32`` prepared for `file_id_info`, with its identity structure."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _FileIdInfo(ctypes.Structure):
+        _fields_ = [
+            ("volume_serial", ctypes.c_ulonglong),
+            ("file_id", ctypes.c_ubyte * 16),
+        ]
+
+    k32 = win_dll("kernel32", use_last_error=True)
+    k32.GetFileInformationByHandleEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    k32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    return k32, _FileIdInfo
+
+
+@lru_cache(maxsize=4)
+def _final_path_api(win_dll: Any) -> Any:
+    """``kernel32`` prepared for `final_path`."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = win_dll("kernel32", use_last_error=True)
+    k32.GetFinalPathNameByHandleW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    return k32
+
+
+@lru_cache(maxsize=4)
+def _close_api(win_dll: Any) -> Any:
+    """``kernel32`` prepared for `close_handle`."""
+    import ctypes
+
+    k32 = win_dll("kernel32", use_last_error=True)
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    return k32
+
+
+def open_no_follow(
+    path: str,
+    *,
+    directory: bool = False,
+    share: int = _FILE_SHARE_READ,
+    raise_missing: bool = False,
+    access: int = _GENERIC_READ | _READ_CONTROL,
+) -> Any | None:
+    """Open without following reparse points; optionally raise for a missing leaf only."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    k32, _FileInfo = _open_api(ctypes.WinDLL)
     flags = _FILE_FLAG_OPEN_REPARSE_POINT | (_FILE_FLAG_BACKUP_SEMANTICS if directory else 0)
     handle = k32.CreateFileW(
         path,
@@ -114,25 +202,8 @@ def link_count(handle: Any) -> int | None:
     if sys.platform != "win32":
         return None
     import ctypes
-    from ctypes import wintypes
 
-    class _Info(ctypes.Structure):
-        _fields_ = [
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", wintypes.FILETIME),
-            ("ftLastAccessTime", wintypes.FILETIME),
-            ("ftLastWriteTime", wintypes.FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
-        ]
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.GetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Info)]
-    k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    k32, _Info = _link_count_api(ctypes.WinDLL)
     info = _Info()
     if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
         return None
@@ -144,22 +215,8 @@ def file_id_info(handle: Any) -> tuple[int, int] | None:
     if sys.platform != "win32":
         return None
     import ctypes
-    from ctypes import wintypes
 
-    class _FileIdInfo(ctypes.Structure):
-        _fields_ = [
-            ("volume_serial", ctypes.c_ulonglong),
-            ("file_id", ctypes.c_ubyte * 16),
-        ]
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.GetFileInformationByHandleEx.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-    ]
-    k32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    k32, _FileIdInfo = _file_id_api(ctypes.WinDLL)
     info = _FileIdInfo()
     if not k32.GetFileInformationByHandleEx(
         handle,
@@ -176,16 +233,8 @@ def final_path(handle: Any) -> str | None:
     if sys.platform != "win32":
         return None
     import ctypes
-    from ctypes import wintypes
 
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.GetFinalPathNameByHandleW.argtypes = [
-        ctypes.c_void_p,
-        wintypes.LPWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-    ]
-    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k32 = _final_path_api(ctypes.WinDLL)
     buf = ctypes.create_unicode_buffer(32768)
     length = k32.GetFinalPathNameByHandleW(handle, buf, 32768, 0)
     if length == 0 or length >= 32768:
@@ -198,9 +247,7 @@ def close_handle(handle: Any) -> None:
         return
     import ctypes
 
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CloseHandle.argtypes = [ctypes.c_void_p]
-    k32.CloseHandle(handle)
+    _close_api(ctypes.WinDLL).CloseHandle(handle)
 
 
 def read_all(handle: Any, *, limit: int = _MAX_READ_BYTES) -> bytes | None:
