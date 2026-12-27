@@ -312,8 +312,6 @@ def test_HotPathPrimitives_BuildBindingsOncePerLoader(
         loads.append(name)
         return real_loader(name, **kwargs)
 
-    monkeypatch.setattr(ctypes, "WinDLL", counting_loader)
-
     def use_every_primitive() -> None:
         handle = winsec.open_no_follow(str(source))
         assert handle is not None
@@ -322,9 +320,11 @@ def test_HotPathPrimitives_BuildBindingsOncePerLoader(
         assert winsec.final_path(handle) is not None
         winsec.close_handle(handle)
 
+    use_every_primitive()  # caches the real bindings, which must not hide the patched loader
+    monkeypatch.setattr(ctypes, "WinDLL", counting_loader)
     use_every_primitive()
     after_first = len(loads)
     use_every_primitive()
 
-    assert after_first > 0  # the patched loader is honoured even though real bindings are cached
+    assert after_first == 5  # one per primitive
     assert len(loads) == after_first
