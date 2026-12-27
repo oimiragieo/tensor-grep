@@ -288,6 +288,10 @@ def _rust_build_module_candidates(
         })
 
     crate_entry = _rust_crate_entry_for_path(normalized_importer)
+    # In a binary root `crate` is that binary, even with a library beside it.
+    bin_root = _rust_is_bin_root(normalized_importer)
+    if bin_root:
+        crate_entry = normalized_importer
     if parts[0] == "crate" and crate_entry is not None:
         _add_candidate(
             _rust_module_tree_lookup(crate_entry, parts[1:], normalized_root),
@@ -334,7 +338,8 @@ def _rust_build_module_candidates(
         )
         if crate_root is not None:
             start = _self._resolved_input_path(crate_root)
-        if parts[1:]:
+        # A `src/bin` target does not own the files under `src/`.
+        if parts[1:] and not (bin_root and normalized_importer.parent != start):
             base = _self._resolved_input_path(start.joinpath(*parts[1:]))
             for path in _rust_module_files(base):
                 _add_candidate(path, [], 1.0)
@@ -353,6 +358,44 @@ def _rust_build_module_candidates(
     return candidates
 
 
+def _rust_is_bin_root(path: Path) -> bool:
+    parent = path.parent
+    if path.name == "main.rs":
+        folder = (parent.parent.name, parent.parent.parent.name)
+        if parent.name == "src" or folder == ("bin", "src"):
+            return True
+    return (parent.name, parent.parent.name) == ("bin", "src") and _rust_is_crate_root(path)
+
+
+def _rust_is_local_use(
+    importer_path: Path, module_name: str, repo_root: Path | str | None = None
+) -> bool:
+    """Whether a `use` path is proven to stay in local code: it cannot be a registry crate."""
+    head = module_name.split("::")[0].strip()
+    if head in _RUST_LOCAL_HEADS:
+        return True
+    importer = _self._resolved_input_path(importer_path)
+    root = _self._normalized_repo_root(repo_root)
+    if _rust_own_library_entry(importer, head, root) is not None:
+        return True
+    roots = [root] if root else [p for p in importer.parents if _rust_is_file(p / "Cargo.toml")]
+    return any(_rust_workspace_entry_for_crate(head, current) is not None for current in roots)
+
+
+def _rust_join_use_lines(lines: list[str]) -> list[str]:
+    """``lines``, with a multi-line brace `use` joined onto its first line."""
+    joined = list(lines)
+    for index, line in enumerate(lines):
+        if not re.match(r"\s*use\s[^;]*\{[^;]*$", line.split("//")[0]):
+            continue
+        for end in range(index + 1, len(lines)):
+            if ";" in lines[end].split("//")[0]:
+                parts = lines[index : end + 1]
+                joined[index] = " ".join(part.split("//")[0].rstrip() for part in parts)
+                break
+    return joined
+
+
 def _rust_use_candidates(
     importer_path: Path,
     module_name: str,
@@ -361,7 +404,7 @@ def _rust_use_candidates(
 ) -> list[dict[str, Any]]:
     """Files a `use` item names: the module itself, else the module declaring the item."""
     importer = _self._resolved_input_path(importer_path)
-    if module_name.split("::")[0].strip() not in _RUST_LOCAL_HEADS:
+    if not _rust_is_local_use(importer, module_name, repo_root):
         return _rust_module_candidates(importer, module_name, repo_root)
     path = module_name.split(" as ")[0].strip().removesuffix("::*").removesuffix("::self")
     path = re.sub(r"\br#", "", path)
@@ -380,7 +423,7 @@ def _rust_use_candidates(
 
 def _rust_has_unresolved_local_use(path: Path, repo_root: Path | str | None = None) -> bool:
     return any(
-        entry["module"].split("::")[0] in _RUST_LOCAL_HEADS
+        _rust_is_local_use(path, entry["module"], repo_root)
         and not _rust_use_candidates(path, entry["module"], repo_root, entry["line"])
         for entry in _rust_imports_with_lines(path)
     )
@@ -1130,16 +1173,17 @@ def _rust_imports_with_lines(path: Path) -> list[dict[str, Any]]:
         return []
 
     entries: list[dict[str, Any]] = []
-    for line_number, line in enumerate(lines, start=1):
-        # Same single-line `use ... ;` regex as `_regex_imports_and_symbols` -- a brace-group
-        # `use` spanning multiple lines is a pre-existing extraction gap there too, not a new
-        # one introduced here (recall gaps must stay honest, not silently "fixed" here only).
+    # Same regex and line joining as `_regex_imports_and_symbols`.
+    for line_number, line in enumerate(_rust_join_use_lines(lines), start=1):
         use_match = re.match(r"^\s*use\s+([^;]+);", line)
         if use_match:
             # One entry per brace item: each may live in a different module.
             expression = use_match.group(1).strip()
             items = _self._flatten_rust_use_items(expression)
-            if any(item.split("::")[0].strip() not in _RUST_LOCAL_HEADS for item in items):
+            if not all(_rust_is_local_use(path, item) for item in items):
+                # A multi-line group that may name an external crate stays unlisted.
+                if line != lines[line_number - 1]:
+                    continue
                 items = [expression]
             entries.extend({"module": item, "line": line_number} for item in items)
     return entries

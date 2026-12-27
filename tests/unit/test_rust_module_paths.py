@@ -838,3 +838,65 @@ def test_importers_resolves_each_import_path_once(
     repo_map.build_file_importers(root / "src" / "billing.rs", root)
 
     assert built and len(built) == len(set(built))
+
+
+_OWN_PACKAGE = {
+    "Cargo.toml": '[package]\nname = "my-app"\n',
+    "src/lib.rs": "pub mod billing;\n",
+    "src/billing.rs": "pub fn create() {}\n",
+}
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "use my_app::billing::create;",
+        "use my_app::billing::create as mk;",
+        "use my_app::billing::{create, other};",
+        "use my_app::billing::{\n    create, // one\n    other,\n};",
+    ],
+)
+def test_the_packages_own_name_reaches_the_item_from_its_targets(
+    tmp_path: Path, statement: str
+) -> None:
+    targets = {"src/main.rs": f"{statement}\n", "tests/it.rs": f"{statement}\n"}
+    root = _crate(tmp_path, {**_OWN_PACKAGE, **targets})
+
+    importers = repo_map.build_file_importers(root / "src" / "billing.rs", root)
+    assert importers["importer_files"] == sorted(str(root / name) for name in targets)
+
+
+def test_a_workspace_member_name_reaches_the_item(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["app", "dep"]\n',
+        "app/Cargo.toml": '[package]\nname = "app"\n',
+        "app/src/lib.rs": "use dep::billing::{\n    create,\n};\n",
+        "dep/Cargo.toml": '[package]\nname = "dep"\n',
+        "dep/src/lib.rs": "pub mod billing;\n",
+        "dep/src/billing.rs": "pub fn create() {}\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "dep" / "src" / "billing.rs", root)
+    assert importers["importer_files"] == [str(root / "app" / "src" / "lib.rs")]
+
+
+def test_a_multi_line_brace_import_is_extracted(tmp_path: Path) -> None:
+    client = "use crate::billing::{\n    create,\n    other,\n};\n"
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/client.rs": client})
+
+    importers = repo_map.build_file_importers(root / "src" / "billing.rs", root)
+    assert importers["importer_files"] == [str(root / "src" / "client.rs")]
+
+
+@pytest.mark.parametrize("bin_root", ["src/main.rs", "src/bin/tool.rs", "src/bin/tool/main.rs"])
+def test_crate_in_a_bin_root_is_not_the_library(tmp_path: Path, bin_root: str) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "pub fn create() {}\n",
+        bin_root: "use crate::create;\nfn create() {}\n",
+    }
+    root = _crate(tmp_path, files)
+
+    assert repo_map.build_file_importers(root / "src" / "lib.rs", root)["importer_files"] == []
+    assert repo_map.build_file_imports(root / bin_root)["resolved_files"] == []

@@ -344,6 +344,9 @@ from tensor_grep.cli.repo_map_lang_rust import (
     _rust_imports_with_lines as _rust_imports_with_lines,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
+    _rust_join_use_lines as _rust_join_use_lines,
+)
+from tensor_grep.cli.repo_map_lang_rust import (
     _rust_mod_declarations as _rust_mod_declarations,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
