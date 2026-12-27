@@ -1,6 +1,8 @@
 use std::fs::{self, File};
 use std::io;
-use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use grep_matcher::Matcher;
@@ -185,48 +187,8 @@ fn absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
 fn open_parent_directory_nofollow(parent: &Path) -> anyhow::Result<AnchoredDirectory> {
     #[cfg(unix)]
     {
-        let target = AnchoredDirectory::expand_system_link(parent);
-
-        // Walk every component with retained descriptors and pop on `..` so a
-        // concurrent parent rename cannot redirect `openat(current_fd, "..")`.
-        let mut stack: Vec<AnchoredDirectory> = Vec::new();
-        for component in target.components() {
-            match component {
-                Component::RootDir => {
-                    stack.clear();
-                    stack.push(AnchoredDirectory::open(Path::new("/"))?);
-                }
-                Component::Normal(name) => {
-                    let current = stack.last().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "refusing non-rooted search parent path {}",
-                            parent.display()
-                        )
-                    })?;
-                    stack.push(current.open_child(name)?);
-                }
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if stack.len() > 1 {
-                        stack.pop();
-                    } else if stack.is_empty() {
-                        anyhow::bail!(
-                            "refusing non-rooted search parent path {}",
-                            parent.display()
-                        );
-                    }
-                }
-                Component::Prefix(_) => {
-                    anyhow::bail!(
-                        "refusing unexpected prefix in Unix search path {}",
-                        parent.display()
-                    );
-                }
-            }
-        }
-        stack.pop().ok_or_else(|| {
-            anyhow::anyhow!("refusing search parent without root {}", parent.display())
-        })
+        AnchoredDirectory::open(parent)
+            .with_context(|| format!("failed to open search folder {}", parent.display()))
     }
     #[cfg(windows)]
     {
@@ -261,10 +223,10 @@ fn open_parent_directory_nofollow(parent: &Path) -> anyhow::Result<AnchoredDirec
         for component in components {
             match component {
                 Component::Normal(name) => {
-                    directory = directory.open_child(name)?;
+                    directory = directory.into_child(name)?;
                 }
                 Component::CurDir => {}
-                Component::ParentDir => directory = directory.open_parent()?,
+                Component::ParentDir => directory = directory.into_parent()?,
                 Component::Prefix(_) | Component::RootDir => {
                     anyhow::bail!(
                         "refusing unexpected root component in search path {}",

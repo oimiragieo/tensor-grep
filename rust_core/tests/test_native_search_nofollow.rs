@@ -259,3 +259,35 @@ fn backend_cpu_search_follows_an_explicit_leaf_root() {
     );
     assert_eq!(fs::read_to_string(sentinel).unwrap(), "attacker needle\n");
 }
+
+/// Opening a file in a deep folder must not hold a number of descriptors that grows with the
+/// square of the depth: 40 levels once needed more than 800 for a single file.
+#[cfg(unix)]
+#[test]
+fn a_deep_file_is_searched_under_a_low_open_file_limit() {
+    let dir = tempdir().unwrap();
+    let mut deep = dir.path().to_path_buf();
+    for level in 0..40 {
+        deep.push(format!("d{level}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    write_fixture(&deep.join("leaf.txt"), "deep needle\n");
+
+    let output = std::process::Command::new("sh")
+        .args(["-c", r#"ulimit -n 256 && exec "$0" "$@""#])
+        .arg(env!("CARGO_BIN_EXE_tg"))
+        .args(["search", "--json", "needle"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && stdout.contains("deep needle")
+            && stdout.contains("NativeCpuBackend"),
+        "{}\n{stdout}\n{stderr}",
+        output.status
+    );
+}
