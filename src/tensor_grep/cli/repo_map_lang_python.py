@@ -294,6 +294,14 @@ def _python_file_imports_symbol_from_definition(
 ) -> bool:
     from tensor_grep.cli.repo_map_fast_cache import python_file_imports_symbol_fast
 
+    # A match needs the definition's module name as the last part of an import path. Skip the parse
+    # when an ASCII source never spells it; the parser normalises non-ASCII identifiers, so a
+    # source that contains any is always parsed.
+    definition_parts = _self._definition_module_parts(definition_path)
+    if not definition_parts or (
+        source.isascii() and definition_parts[-1].lower() not in source.lower()
+    ):
+        return False
     return python_file_imports_symbol_fast(
         source,
         symbol,

@@ -201,6 +201,11 @@ def graph_suffixes() -> frozenset[str]:
     return frozenset(_SPEC_BY_SUFFIX.keys())
 
 
+def decode_source_text(content: bytes) -> str:
+    """Decode source bytes the way every extractor sees them: BOM-stripped, newlines normalised."""
+    return content.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def read_source_text(path: Path) -> str:
     """Shared source reader: BOM-stripped; never raises UnicodeDecodeError (only OSError).
 
@@ -214,14 +219,8 @@ def read_source_text(path: Path) -> str:
     snapshot = _SOURCE_SNAPSHOT.get()
     if snapshot is not None and snapshot[0] == str(path):
         record_content_receipt_digest(path, snapshot[2])
-        return (
-            snapshot[1]
-            .decode("utf-8-sig", errors="replace")
-            .replace("\r\n", "\n")
-            .replace("\r", "\n")
-        )
-    content = read_content_bytes(path)
-    return content.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        return decode_source_text(snapshot[1])
+    return decode_source_text(read_content_bytes(path))
 
 
 def split_source_lines(text: str) -> list[str]:

@@ -25,7 +25,11 @@ from tensor_grep.cli import lang_registry
 from tensor_grep.cli.js_ts_scope_gap import js_ts_scope_gap
 from tensor_grep.cli.repo_map_cache import _MTIME_CACHE_CLEAR_REGISTRY
 from tensor_grep.cli.repo_map_input_provenance import resolved_input_path
-from tensor_grep.cli.symbols_cache import content_receipts_active, read_content_bytes
+from tensor_grep.cli.symbols_cache import (
+    content_receipts_active,
+    python_text_known_to_parse,
+    read_content_bytes,
+)
 
 _SAMPLE_LIMIT = 5
 _REPLACEMENT_CHAR = chr(0xFFFD)
@@ -338,7 +342,7 @@ def _classify_uncached(
         except OSError:
             record("unreadable", language, current)
             continue
-        if current.suffix.lower() == ".py":
+        if current.suffix.lower() == ".py" and not python_text_known_to_parse(text):
             try:
                 _rm._cached_ast_parse(text)
             except SyntaxError as exc:
