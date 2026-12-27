@@ -6,7 +6,7 @@ use super::{
 use anyhow::{Context, Result};
 use memmap2::MmapOptions;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -146,15 +146,17 @@ pub(crate) fn compute_tree_fingerprint(canonical_root: &Path, no_ignore: bool) -
 
 fn extract_trigrams_from_bytes(bytes: &[u8]) -> FileTrigramHits {
     let mut trigrams = Vec::new();
+    let mut seen = HashSet::new();
     for (line_num, line) in (1_u32..).zip(bytes.split(|&b| b == b'\n')) {
-        if line.len() >= TRIGRAM_LEN {
-            let lower: Vec<u8> = line.iter().map(|b| b.to_ascii_lowercase()).collect();
-            let mut seen = std::collections::HashSet::new();
-            for window in lower.windows(TRIGRAM_LEN) {
-                let tri: [u8; 3] = [window[0], window[1], window[2]];
-                if seen.insert(tri) {
-                    trigrams.push((tri, line_num));
-                }
+        // Reuse a small set; clearing one that a long line made large costs its whole size.
+        if seen.capacity() > 1024 {
+            seen = HashSet::new();
+        }
+        seen.clear();
+        for window in line.windows(TRIGRAM_LEN) {
+            let tri = [window[0], window[1], window[2]].map(|b| b.to_ascii_lowercase());
+            if seen.insert(tri) {
+                trigrams.push((tri, line_num));
             }
         }
     }
@@ -242,4 +244,22 @@ pub(super) fn extract_file_trigrams_with(
         size,
         mtime_ns,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_line_lists_its_lowercase_trigrams_once_in_order() {
+        let hits = extract_trigrams_from_bytes(b"baBAba\n\nxy\nABa\xff\n");
+
+        let expected: FileTrigramHits = vec![
+            (*b"bab", 1),
+            (*b"aba", 1),
+            (*b"aba", 4),
+            ([b'b', b'a', 0xff], 4),
+        ];
+        assert_eq!(hits, expected);
+    }
 }
