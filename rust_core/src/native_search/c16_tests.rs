@@ -231,3 +231,59 @@ fn c17_f01_windows_symlink_root_matches_cwd_anchored_glob() {
         );
     }
 }
+
+#[test]
+fn a_named_file_with_a_late_nul_keeps_all_its_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late_nul.txt");
+    // 400 KiB with 40 matches. The NUL is past the 64 KiB prefix: in a line without a match and
+    // near the start of the second of two chunks, then in a matching line.
+    for nul_line in ["filler \0 nul", "needle \0 nul"] {
+        let body: String = (0..4000)
+            .map(|i| match i {
+                2050 => format!("{nul_line:<99}\n"),
+                i if i % 100 == 0 => format!("{:<99}\n", format!("needle {i}")),
+                _ => format!("{:<99}\n", "padding"),
+            })
+            .collect();
+        fs::write(&path, body).unwrap();
+        let expected = 40 + usize::from(nul_line.starts_with("needle"));
+        let search = |target: &Path, count: bool, threshold: usize| {
+            let stats = run_native_search(NativeSearchConfig {
+                pattern: "needle".to_string(),
+                paths: vec![target.to_path_buf()],
+                collect_structured_matches: !count,
+                count,
+                chunk_parallelism_threads: Some(2),
+                large_file_chunk_threshold_bytes: threshold,
+                output_target: NativeOutputTarget::Buffer(Arc::default()),
+                ..NativeSearchConfig::default()
+            })
+            .unwrap();
+            (stats.total_matches, stats.binary_match_files)
+        };
+        for threshold in [1, usize::MAX] {
+            for count in [false, true] {
+                assert_eq!(
+                    search(&path, count, threshold),
+                    (expected, 0),
+                    "{nul_line:?} count={count} threshold={threshold}"
+                );
+            }
+        }
+        // In a line without a match, whether the NUL is seen depends on the platform's reader.
+        if nul_line.starts_with("needle") {
+            assert_eq!(search(dir.path(), false, usize::MAX), (0, 1), "in a folder");
+        }
+    }
+
+    fs::write(&path, "\0\nneedle\n").unwrap();
+    let stats = run_native_search(NativeSearchConfig {
+        pattern: "needle".to_string(),
+        paths: vec![path],
+        collect_structured_matches: true,
+        ..NativeSearchConfig::default()
+    })
+    .unwrap();
+    assert_eq!((stats.total_matches, stats.binary_match_files), (0, 1));
+}

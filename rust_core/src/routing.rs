@@ -85,7 +85,7 @@ pub struct SearchRoutingConfig {
 /// Deliberately EXCLUDED, with the reason (each keeps spawning `rg`, i.e. zero behavior change):
 /// - `-N`/`--no-line-number`: listed in `SEARCH_PYTHON_PASSTHROUGH_FLAGS`, so it is claimed by the
 ///   Python sidecar before routing is reached; admitting it here would be dead policy at best.
-/// - `-c`/`--count`: `run_native_search_files` calls `emit_count_output_from_matches` for EVERY
+/// - `-c`/`--count`: `run_native_search_files_with_stream_state` calls `emit_count_output_from_matches` for EVERY
 ///   searched file, including zero-match files; `rg -c` prints only files with >0 matches.
 /// - `-v`, `-o`, `-r`/`--replace`, `--column`, `--vimgrep`, `--passthru`, `-l`,
 ///   `--files-without-match`, `--count-matches`: alternate render shapes whose byte-level
@@ -213,7 +213,7 @@ pub struct PlainTextNativeRequest {
 ///    independent divergences appear the moment it does:
 ///    (a) `rg` silently skips binary files discovered by a directory walk (verified: a matching
 ///    `binary.bin` under a walked root produced no output at all from ripgrep 15.1.0), while
-///    `run_native_search_files` calls `emit_binary_match_warning` for any matching binary
+///    `run_native_search_files_with_stream_state` calls `emit_binary_match_warning` for any matching binary
 ///    file it reaches -- an extra line `rg` never prints, and one no flag can suppress
 ///    because it is a property of the DATA, not the request; and
 ///    (b) both engines walk in parallel, so file emission ORDER is unstable across the two

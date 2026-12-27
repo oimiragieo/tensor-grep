@@ -534,6 +534,29 @@ pub(super) fn search_file_streaming_ndjson_sequential(
     search_file_ndjson_with_searcher(config, matcher, path, &mut searcher)
 }
 
+pub(super) fn as_text(config: &NativeSearchConfig) -> NativeSearchConfig {
+    NativeSearchConfig {
+        text: true,
+        ..config.clone()
+    }
+}
+
+/// Like ripgrep, search a file named on the command line to its end, past a late NUL byte. A
+/// file that starts out binary, or that was found in a folder, stays out of the line results.
+pub(super) fn named_file_config<'a>(
+    config: &'a NativeSearchConfig,
+    as_text: Option<&'a NativeSearchConfig>,
+    path: &Path,
+) -> &'a NativeSearchConfig {
+    let structured =
+        config.json || config.ndjson || config.count || config.collect_structured_matches;
+    match as_text {
+        // An unreadable file gets its usual error from the search itself.
+        Some(text) if structured && matches!(first_binary_nul_offset(path), Ok(None)) => text,
+        _ => config,
+    }
+}
+
 pub(super) fn search_file(
     config: &NativeSearchConfig,
     matcher: &RegexMatcher,
