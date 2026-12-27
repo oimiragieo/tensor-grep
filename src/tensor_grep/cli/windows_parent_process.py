@@ -162,12 +162,17 @@ def _open_native_parent_handle(stable_path: Path) -> int | None:
         if not kernel.QueryFullProcessImageNameW(direct_parent, 0, image, ctypes.byref(image_size)):
             raise RuntimeError("cannot verify the running native launcher's image")
         advertised = os.environ.get("TG_NATIVE_TG_BINARY")
-        sidecar = os.environ.get("TG_SIDECAR_PYTHON")
+        parent = _canonical_windows_path(image.value)
+        # A venv's python.exe starts the real Python, so it can be our parent instead of tg.exe.
+        # A directly started tg.exe names only itself; Python knows its venv launcher.
+        launchers = [os.environ.get("TG_SIDECAR_PYTHON")]
+        if advertised is not None and _canonical_windows_path(advertised) != parent:
+            launchers.append(sys.executable)
 
         if (
-            sidecar is not None
-            and _canonical_windows_path(sidecar) == _canonical_windows_path(image.value)
-        ) or Path(image.value).name.casefold() == "uv.exe":
+            parent in {_canonical_windows_path(path) for path in launchers if path}
+            or Path(image.value).name.casefold() == "uv.exe"
+        ):
             intermediate_created = direct_parent_created
             direct_parent_pid = _windows_parent_pid_for_handle(
                 kernel, direct_parent_pid, direct_parent
