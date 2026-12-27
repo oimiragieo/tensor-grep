@@ -728,10 +728,8 @@ class AstGrepWrapperBackend(ComputeBackend):
         """
         lang = self._effective_lang(config)
         try:
-            from tensor_grep import rust_core
-
-            list_files = rust_core.ast_source_files
-        except (ImportError, AttributeError):
+            from tensor_grep.rust_core import ast_source_files
+        except ImportError:
             return paths, [], []
         if lang not in _AST_GREP_SUFFIXES or (config and config.glob):
             return paths, [], []
@@ -756,7 +754,7 @@ class AstGrepWrapperBackend(ComputeBackend):
                 place(path, listed=False)
                 continue
             try:
-                found = list_files([path], lang)
+                found = ast_source_files([path], lang)
             except RuntimeError:
                 # The plan cannot run on this tree; ast-grep reports what it could not read.
                 named.append(path)
@@ -773,7 +771,8 @@ class AstGrepWrapperBackend(ComputeBackend):
         shortcut: one ast-grep process per such file; batch them if `*.PY` trees make it slow.
         """
         lang = self._effective_lang(config)
-        if lang == "typescript" and file_path.lower().endswith(".tsx"):
+        as_tsx = lang == "typescript" and file_path.lower().endswith(".tsx")
+        if as_tsx:
             config = replace(config or SearchConfig(), lang="tsx")  # as the plan parses it
         try:
             source = Path(file_path).read_bytes().decode("utf-8")
@@ -792,6 +791,8 @@ class AstGrepWrapperBackend(ComputeBackend):
         with context:
             # The command ends with "--", after which the paths would follow.
             result = self._run_ast_grep_command([*cmd[:-1], "--stdin"], input_text=source)
+            if as_tsx and result.returncode == 8:
+                return SearchResult(matches=[], total_files=0, total_matches=0)  # as by name
             self._record_pattern_problem(pattern, result, self._effective_lang(config))
             partial = self._raise_for_nonzero(result)
             parsed = self._parse_result(result.stdout, partial=partial)
@@ -850,6 +851,8 @@ class AstGrepWrapperBackend(ComputeBackend):
                 with context:
                     for batch in _batch_file_paths(base_cmd, files):
                         result = self._run_ast_grep_command([*base_cmd, *batch], input_text=None)
+                        if run_config is tsx_config and result.returncode == 8:
+                            break  # a TypeScript-only query, such as `<any>$A`, matches no tsx
                         self._record_pattern_problem(
                             pattern, result, self._effective_lang(run_config)
                         )

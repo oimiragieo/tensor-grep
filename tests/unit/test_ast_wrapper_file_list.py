@@ -8,17 +8,20 @@ import pytest
 from tensor_grep import rust_core
 from tensor_grep.backends import ast_wrapper_backend
 from tensor_grep.backends.ast_wrapper_backend import AstGrepWrapperBackend
+from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.cli.ast_scan import _AST_GREP_LANGUAGE_SUFFIXES
 from tensor_grep.core.config import SearchConfig
 
 MATCH = {"file": "STDIN", "text": "foo(1)", "range": {"start": {"line": 0, "column": 0}}}
 
 
-def _search(monkeypatch, listed, paths, **config):
+def _search(monkeypatch, listed, paths, rejected_lang=None, **config):
     calls = []
 
     def run(cmd, *, input_text=None):
         calls.append((cmd[1:], input_text))
+        if cmd[cmd.index("--lang") + 1] == rejected_lang:
+            return subprocess.CompletedProcess(cmd, 8, stdout="", stderr="Cannot parse query")
         stdout = json.dumps([MATCH] if input_text is not None else [])
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
@@ -60,6 +63,26 @@ def test_tsx_files_share_one_tsx_run_under_typescript(monkeypatch, tmp_path):
         ["tsx", "--", "b.tsx", "c.tsx"],
         ["tsx", "--stdin"],
     ]
+
+
+@pytest.mark.parametrize("tsx_file", ["b.tsx", "D.TSX"])
+def test_a_query_that_only_typescript_accepts_keeps_its_matches(monkeypatch, tmp_path, tsx_file):
+    monkeypatch.chdir(tmp_path)
+    for name in ("a.TS", tsx_file):
+        (tmp_path / name).write_text("foo(1)\n", encoding="utf-8")
+
+    result, calls = _search(
+        monkeypatch, ["a.TS", tsx_file], ["."], rejected_lang="tsx", lang="typescript"
+    )
+
+    assert (len(calls), result.matched_file_paths) == (2, ["a.TS"])
+
+
+def test_a_query_that_typescript_rejects_is_still_an_error(monkeypatch, tmp_path):
+    with pytest.raises(BackendExecutionError, match="exit 8"):
+        _search(
+            monkeypatch, ["a.ts"], [str(tmp_path)], rejected_lang="typescript", lang="typescript"
+        )
 
 
 def test_globs_leave_the_file_choice_to_ast_grep(monkeypatch, tmp_path):

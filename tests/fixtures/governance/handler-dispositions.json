@@ -1341,7 +1341,7 @@
   },
   {
     "module": "backends/ast_wrapper_backend.py",
-    "lineno": 864,
+    "lineno": 867,
     "enclosing_symbol": "search_many",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -1351,7 +1351,7 @@
   },
   {
     "module": "backends/ast_wrapper_backend.py",
-    "lineno": 898,
+    "lineno": 901,
     "enclosing_symbol": "search",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

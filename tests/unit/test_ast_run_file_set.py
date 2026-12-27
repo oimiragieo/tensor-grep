@@ -97,3 +97,16 @@ def test_globs_narrow_the_search_and_re_include_an_ignored_file(python_only, tmp
 
     for globs, expected in ((["sub/**"], {"sub/b.py"}), (["gen.py"], {"gen.py"})):
         assert _files(capsys, "matches", ".", "foo($A)", lang="python", globs=globs) == expected
+
+
+@pytest.mark.parametrize(
+    ("pattern", "selector"), [("<any>$A", "type_assertion"), ("foo(\n<any>$A\n)", None)]
+)
+def test_a_typescript_only_query_survives_a_tsx_file(
+    python_only, tmp_path, capsys, pattern, selector
+):
+    _write(tmp_path, "a.ts", text="foo(<any>b);\n")
+    _write(tmp_path, "c.tsx")
+
+    found = _files(capsys, "matches", ".", pattern, lang="typescript", selector=selector)
+    assert found == {"a.ts"}
