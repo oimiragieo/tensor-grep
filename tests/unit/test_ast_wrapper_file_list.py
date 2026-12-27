@@ -20,7 +20,7 @@ def _search(monkeypatch, listed, paths, rejected_lang=None, **config):
 
     def run(cmd, *, input_text=None):
         calls.append((cmd[1:], input_text))
-        if cmd[cmd.index("--lang") + 1] == rejected_lang:
+        if rejected_lang in cmd:
             return subprocess.CompletedProcess(cmd, 8, stdout="", stderr="Cannot parse query")
         stdout = json.dumps([MATCH] if input_text is not None else [])
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
