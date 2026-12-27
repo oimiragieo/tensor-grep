@@ -287,7 +287,7 @@ def _rust_build_module_candidates(
             "confidence": float(confidence),
         })
 
-    crate_entry = _rust_crate_entry_for_path(normalized_importer)
+    crate_entry = _rust_crate_root_for(normalized_importer, normalized_root)
     # In a binary root `crate` is that binary, even with a library beside it.
     bin_root = _rust_is_bin_root(normalized_importer)
     if bin_root:
@@ -378,22 +378,65 @@ def _rust_is_local_use(
     root = _self._normalized_repo_root(repo_root)
     if _rust_own_library_entry(importer, head, root) is not None:
         return True
-    roots = [root] if root else [p for p in importer.parents if _rust_is_file(p / "Cargo.toml")]
-    return any(_rust_workspace_entry_for_crate(head, current) is not None for current in roots)
+    return root is not None and _rust_workspace_entry_for_crate(head, root) is not None
 
 
 def _rust_join_use_lines(lines: list[str]) -> list[str]:
     """``lines``, with a multi-line brace `use` joined onto its first line."""
     joined = list(lines)
-    for index, line in enumerate(lines):
-        if not re.match(r"\s*use\s[^;]*\{[^;]*$", line.split("//")[0]):
-            continue
-        for end in range(index + 1, len(lines)):
-            if ";" in lines[end].split("//")[0]:
-                parts = lines[index : end + 1]
-                joined[index] = " ".join(part.split("//")[0].rstrip() for part in parts)
-                break
+    index = 0
+    while index < len(lines):
+        if re.match(r"\s*use\s[^;]*\{[^;]*$", lines[index].split("//")[0]):
+            for end in range(index + 1, len(lines)):
+                if ";" in lines[end].split("//")[0]:
+                    parts = lines[index : end + 1]
+                    joined[index] = " ".join(part.split("//")[0].rstrip() for part in parts)
+                    index = end
+                    break
+            else:
+                break  # no `;` left, so no later group can close either
+        index += 1
     return joined
+
+
+def _rust_expand_local_uses(
+    path: Path, entries: list[dict[str, Any]], repo_root: Path | str | None = None
+) -> list[dict[str, Any]]:
+    """Split a group of proven-local names; drop any other multi-line group."""
+    if path.suffix.lower() not in _self._RUST_SUFFIXES:
+        return entries
+    expanded: list[dict[str, Any]] = []
+    for entry in entries:
+        module = str(entry.get("module", ""))
+        items = _self._flatten_rust_use_items(module)
+        if items != [module] and all(_rust_is_local_use(path, item, repo_root) for item in items):
+            expanded.extend({"module": item, "line": entry["line"]} for item in items)
+        elif not entry.get("joined"):
+            expanded.append(entry)
+    return expanded
+
+
+def _rust_names_library(module_name: str, library: Path, repo_root: Path | str | None) -> bool:
+    """Whether a `use` path starts with the crate name of the library rooted at ``library``."""
+    head = module_name.split("::")[0].strip()
+    if _rust_own_library_entry(library, head, repo_root) == library:
+        return True
+    return _rust_workspace_entry_for_crate(head, repo_root) == library
+
+
+def _rust_crate_root_for(importer: Path, repo_root: Path | None) -> Path | None:
+    """What `crate` names in ``importer``: main.rs for the modules only it declares."""
+    entry = _rust_crate_entry_for_path(importer)
+    if entry is None or entry.name != "lib.rs" or importer == entry:
+        return entry
+    main = entry.with_name("main.rs")
+    if not _rust_is_file(main):
+        return entry
+    in_main, in_lib = (
+        str(importer) in _rust_module_tree_for_entry(root, repo_root).values()
+        for root in (main, entry)
+    )
+    return main if in_main and not in_lib else entry
 
 
 def _rust_use_candidates(
@@ -416,6 +459,8 @@ def _rust_use_candidates(
         if current == "self":
             return [{"path": str(importer), "provenance": [], "confidence": 1.0}]
         found = _rust_module_candidates(importer, current, repo_root)
+        if current != path and path.split("::")[0] not in _RUST_LOCAL_HEADS:
+            found = [c for c in found if "workspace-crate" in c["provenance"]]
         if found:
             return found
     return []
@@ -425,7 +470,7 @@ def _rust_has_unresolved_local_use(path: Path, repo_root: Path | str | None = No
     return any(
         _rust_is_local_use(path, entry["module"], repo_root)
         and not _rust_use_candidates(path, entry["module"], repo_root, entry["line"])
-        for entry in _rust_imports_with_lines(path)
+        for entry in _rust_expand_local_uses(path, _rust_imports_with_lines(path), repo_root)
     )
 
 
@@ -1180,12 +1225,13 @@ def _rust_imports_with_lines(path: Path) -> list[dict[str, Any]]:
             # One entry per brace item: each may live in a different module.
             expression = use_match.group(1).strip()
             items = _self._flatten_rust_use_items(expression)
-            if not all(_rust_is_local_use(path, item) for item in items):
-                # A multi-line group that may name an external crate stays unlisted.
-                if line != lines[line_number - 1]:
-                    continue
-                items = [expression]
-            entries.extend({"module": item, "line": line_number} for item in items)
+            if all(item.split("::")[0].strip() in _RUST_LOCAL_HEADS for item in items):
+                entries.extend({"module": item, "line": line_number} for item in items)
+                continue
+            entry: dict[str, Any] = {"module": expression, "line": line_number}
+            if line != lines[line_number - 1]:
+                entry["joined"] = True
+            entries.append(entry)
     return entries
 
 

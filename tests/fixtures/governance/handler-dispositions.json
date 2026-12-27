@@ -11,7 +11,7 @@
   },
   {
     "module": "cli/repo_map_lang_rust.py",
-    "lineno": 875,
+    "lineno": 920,
     "enclosing_symbol": "_walk",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -3151,7 +3151,7 @@
   },
   {
     "module": "cli/repo_map_graph.py",
-    "lineno": 261,
+    "lineno": 306,
     "enclosing_symbol": "_compute_candidate_evidence",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

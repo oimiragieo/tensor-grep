@@ -323,6 +323,9 @@ from tensor_grep.cli.repo_map_lang_rust import (
     _rust_crate_entry_for_path as _rust_crate_entry_for_path,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
+    _rust_expand_local_uses as _rust_expand_local_uses,
+)
+from tensor_grep.cli.repo_map_lang_rust import (
     _rust_file_imports_symbol_from_definition as _rust_file_imports_symbol_from_definition,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
@@ -369,6 +372,9 @@ from tensor_grep.cli.repo_map_lang_rust import (
 )
 from tensor_grep.cli.repo_map_lang_rust import (
     _rust_module_tree_lookup as _rust_module_tree_lookup,
+)
+from tensor_grep.cli.repo_map_lang_rust import (
+    _rust_names_library as _rust_names_library,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
     _rust_parser_symbol_sources as _rust_parser_symbol_sources,
@@ -836,10 +842,8 @@ _TEST_SHADOW_PENALTY = 2
 
 # Directory-index reverse-importers fix (tg importers correctness gap, express@4.21.1 dogfood):
 # the "magic" directory-index/package-init stems `_definition_module_parts` (:3200) already
-# strips for BARE/absolute specifier matching. Rust `mod.rs` is deliberately EXCLUDED for two
-# reasons: SCOPE (the reported gap is JS/TS `index` + the symmetric Python `__init__`) AND
-# PRECISION -- adding "mod" would extend the accepted bare-specifier false-positive surface
-# documented on `_reverse_importer_extra_aliases` (below) to Rust as well.
+# strips for BARE/absolute specifier matching. `mod` is Rust's `mod.rs`; the confirm step
+# decides whether a candidate really imports it.
 _DIRECTORY_INDEX_STEMS = frozenset({"index", "__init__", "mod"})
 
 

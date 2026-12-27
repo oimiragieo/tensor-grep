@@ -392,8 +392,9 @@ def test_daemon_cache_gate_and_builder_share_one_deadline(tmp_path: Path, monkey
 
     monkeypatch.setattr(session_store, "monotonic", lambda: clock["now"])
     monkeypatch.setattr(session_daemon, "monotonic", lambda: clock["now"])
-    monkeypatch.setattr(session_store, "_ensure_session_not_stale", verify)
+    # Daemon first: patched after the store, its lazy export would "restore" to the fake.
     monkeypatch.setattr(session_daemon, "_ensure_session_not_stale", verify)
+    monkeypatch.setattr(session_store, "_ensure_session_not_stale", verify)
     monkeypatch.setattr(session_store, "build_context_render_from_map", render)
     server = SimpleNamespace(
         _response_cache_lock=threading.Lock(),

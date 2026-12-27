@@ -9,7 +9,13 @@ from typing import Any
 
 import pytest
 
-from tensor_grep.cli import repo_map, repo_map_lang_rust, session_resume_service, session_store
+from tensor_grep.cli import (
+    repo_map,
+    repo_map_lang_rust,
+    session_resume_service,
+    session_store,
+    symbols_cache,
+)
 from tensor_grep.cli.repo_map_cache import request_graph_memo
 from tensor_grep.cli.symbols_cache import collect_content_receipts
 
@@ -900,3 +906,112 @@ def test_crate_in_a_bin_root_is_not_the_library(tmp_path: Path, bin_root: str) -
 
     assert repo_map.build_file_importers(root / "src" / "lib.rs", root)["importer_files"] == []
     assert repo_map.build_file_imports(root / bin_root)["resolved_files"] == []
+
+
+def test_the_symbol_cache_key_carries_the_extractor_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def key() -> str:
+        return symbols_cache.entry_key_for_digest(
+            tmp_path,
+            tmp_path / "a.rs",
+            "0" * 64,
+            scope=tmp_path,
+            max_bytes=1,
+            ignore_policy=[],
+        )
+
+    before = key()
+    monkeypatch.setattr(symbols_cache, "_EXTRACTOR_VERSION", -1)
+    assert key() != before
+
+
+def test_a_workspace_member_named_like_a_local_module_wins_the_item_fallback(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["app", "tracing"]\n',
+        "app/Cargo.toml": '[package]\nname = "app"\n',
+        "app/src/lib.rs": "mod tracing;\nuse tracing::info;\n",
+        "app/src/tracing.rs": "pub fn other() {}\n",
+        "tracing/Cargo.toml": '[package]\nname = "tracing"\n',
+        "tracing/src/lib.rs": "pub fn info() {}\n",
+    }
+    root = _crate(tmp_path, files)
+
+    local = repo_map.build_file_importers(root / "app" / "src" / "tracing.rs", root)
+    assert [edge for edge in local["importers"] if edge["line"] == 2] == []
+
+
+def test_crate_in_a_module_only_main_declares_is_the_binary(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "pub fn f() {}\n",
+        "src/main.rs": "mod cli;\nstruct Args;\nfn main() {}\n",
+        "src/cli.rs": "use crate::Args;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    assert repo_map.build_file_importers(root / "src" / "lib.rs", root)["importer_files"] == []
+    importers = repo_map.build_file_importers(root / "src" / "main.rs", root)
+    assert importers["importer_files"] == [str(root / "src" / "cli.rs")]
+
+
+def test_joining_use_lines_stays_linear_in_the_input() -> None:
+    lines = ["use a {"] * 4000 + ["};"]
+
+    joined = repo_map._rust_join_use_lines(lines)
+
+    assert sum(map(len, joined)) <= 3 * sum(map(len, lines))
+    assert repo_map._rust_join_use_lines(["use a {"] * 4000) == ["use a {"] * 4000
+
+
+def test_unresolved_imports_read_no_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _crate(tmp_path, {**_OWN_PACKAGE, "src/main.rs": "use my_app::{billing};\n"})
+
+    def refuse(*_args: Any) -> None:
+        raise AssertionError("read a manifest")
+
+    monkeypatch.setattr(repo_map_lang_rust, "_rust_own_library_entry", refuse)
+    monkeypatch.setattr(repo_map_lang_rust, "_rust_workspace_entry_for_crate", refuse)
+    source = (root / "src" / "main.rs").read_bytes()
+
+    payload = repo_map.build_file_imports(
+        root / "src" / "main.rs",
+        _source_bytes=source,
+        _source_root=root,
+        _resolve_import_targets=False,
+    )
+    assert [entry["module"] for entry in payload["imports"]] == ["my_app::{billing}"]
+
+
+def test_a_library_finds_the_module_imports_made_by_crate_name(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "server"\n',
+        "src/lib.rs": "pub fn run() {}\n",
+        "src/main.rs": "use server::run;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "src" / "lib.rs", root)
+    assert importers["importer_files"] == [str(root / "src" / "main.rs")]
+
+
+def test_one_imports_query_reads_the_manifest_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = "".join(f"use my_app::billing::item{index};\n" for index in range(20))
+    root = _crate(tmp_path, {**_OWN_PACKAGE, "src/main.rs": client})
+    read: list[str] = []
+    real = repo_map._read_text_with_receipt
+
+    def counting(path: Path, *args: Any, **kwargs: Any) -> Any:
+        read.append(Path(path).name)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(repo_map, "_read_text_with_receipt", counting)
+    repo_map.build_file_imports(root / "src" / "main.rs")
+
+    assert read.count("Cargo.toml") <= 2

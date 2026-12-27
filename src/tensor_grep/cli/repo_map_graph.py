@@ -143,6 +143,7 @@ def confirm_edges(
         if _expired(owner, deadline_monotonic, deadline_hit):
             return []
         raw_entries = owner._imports_with_lines_for_path(candidate_importer)
+    raw_entries = owner._rust_expand_local_uses(candidate_importer, raw_entries, repo_root)
 
     edges: list[dict[str, Any]] = []
     seen_lines: set[int] = set()
@@ -299,6 +300,7 @@ def _compute_candidate_evidence(
         if _expired(owner, deadline_monotonic, deadline_hit):
             return {"status": "uncertain", "reason": "deadline", "raw": []}
         raw_entries = owner._imports_with_lines_for_path(path)
+        raw_entries = owner._rust_expand_local_uses(path, raw_entries, repo_root)
     except (OSError, UnicodeError, SyntaxError, ValueError):
         return {"status": "uncertain", "reason": "unreadable-or-malformed", "raw": []}
     except Exception:

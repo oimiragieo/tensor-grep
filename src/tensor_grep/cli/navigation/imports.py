@@ -214,6 +214,8 @@ def _resolve_raw_import_entry(
     return result
 
 
+# One memo per file, so each manifest is parsed once.
+@request_graph_memo()
 def build_file_imports(
     file_path: str | _repo_map.Path,
     *,
@@ -326,7 +328,9 @@ def build_file_imports(
                     current["dynamic_unresolved"] = bool(raw_entry.get("dynamic_unresolved", False))
                 imports.append(current)
         else:
-            for raw_entry in raw_entries:
+            for raw_entry in _repo_map._rust_expand_local_uses(
+                resolved_file, raw_entries, repo_root
+            ):
                 imports.append(
                     _repo_map._resolve_raw_import_entry(
                         resolved_file, raw_entry, repo_root, str(language_id)
@@ -561,6 +565,17 @@ def build_file_importers_from_map(
     prefiltered = _repo_map._tier_reverse_importer_candidates(
         reverse_map.get(target_file, set()), target_file
     )
+
+    if resolved_file.suffix.lower() == ".rs":
+        # A library is imported by its crate name, which its file name does not carry.
+        named = {
+            current
+            for current, names in imports_by_file.items()
+            if current.endswith(".rs")
+            and current != target_file
+            and any(_repo_map._rust_names_library(n, resolved_file, repo_root) for n in names)
+        }
+        prefiltered += sorted(named.difference(prefiltered))
 
     ceiling_hit = len(prefiltered) > _repo_map.CALLER_SCAN_FILE_CEILING
     bounded_candidates = prefiltered[: _repo_map.CALLER_SCAN_FILE_CEILING]

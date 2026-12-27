@@ -360,6 +360,8 @@ def _run_imports_pass(
     resolve_cache: dict[
         tuple[str, str, str, str, int, tuple[str, ...], bool, bool, int], dict[str, Any]
     ] = {}
+    from tensor_grep.cli.repo_map import _rust_expand_local_uses
+
     imports_deadline_hit = False
     imports_unsupported_files_hit = False
     imports_parse_errors_hit = False
@@ -418,7 +420,9 @@ def _run_imports_pass(
                 unreadable_hit.record(exc)
             continue
         repo_root = infer_project_root(file_path)
-        raw_entries = imports_with_lines_for_path(file_path)
+        raw_entries = _rust_expand_local_uses(
+            file_path, imports_with_lines_for_path(file_path), repo_root
+        )
         file_deadline_hit = False
         for raw_entry in raw_entries:
             if clock() >= deadline_monotonic:
