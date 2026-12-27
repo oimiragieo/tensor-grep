@@ -1407,3 +1407,23 @@ fn test_tg_search_index_prints_the_same_paths_as_a_plain_search() {
         assert_eq!(search(&["--index"], "TrigramIndex"), plain, "repeat");
     }
 }
+
+#[test]
+fn test_tg_search_index_text_has_no_dot_prefix_without_a_path() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "one needle\n").unwrap();
+    for (flags, expected) in [
+        (vec!["--index", "needle"], "a.txt:one needle"),
+        (vec!["--index", "needle"], "a.txt:one needle"),
+        (vec!["--index", "--count", "needle"], "a.txt:1"),
+    ] {
+        let output = tg()
+            .current_dir(dir.path())
+            .arg("search")
+            .args(&flags)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.trim_end(), expected, "{flags:?}");
+    }
+}
