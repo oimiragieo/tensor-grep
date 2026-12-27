@@ -29,7 +29,7 @@ def _crate(root: Path, files: dict[str, str]) -> Path:
     return root.resolve()
 
 
-def test_mod_declarations_cover_visibility_attributes_and_inline_nesting() -> None:
+def test_mod_declarations_cover_visibility_attributes_and_inline_nesting(tmp_path: Path) -> None:
     source = """\
 pub(crate) mod a;
 pub(super) mod b;
@@ -58,7 +58,9 @@ mod inline {
 #[path = "elsewhere.rs"]
 mod moved;
 """
-    assert repo_map._rust_mod_declarations(source) == [
+    path = tmp_path / "lib.rs"
+    path.write_text(source, encoding="utf-8")
+    assert repo_map._rust_file_facts(path)[1][0] == [
         *"abcdef",
         "inline::child",
         "inline::deeper::leaf",

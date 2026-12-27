@@ -24,7 +24,6 @@ from tensor_grep.cli.repo_map_rust_modules import (
     _rust_code_only,
     _rust_declared_names,
     _rust_declares_module,
-    _rust_file_facts,
     _rust_inline_at,
     _rust_is_crate_root,
     _rust_is_external_crate,
@@ -37,7 +36,7 @@ from tensor_grep.cli.repo_map_rust_modules import (
     _RustModuleScan,
 )
 from tensor_grep.cli.repo_map_rust_modules import (
-    _rust_mod_declarations as _rust_mod_declarations,
+    _rust_file_facts as _rust_file_facts,
 )
 from tensor_grep.cli.repo_map_rust_modules import (
     _rust_module_base_dir as _rust_module_base_dir,

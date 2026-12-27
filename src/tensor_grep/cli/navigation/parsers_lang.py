@@ -208,13 +208,8 @@ def _build_rust_module_tree(
         return {}
     visited.add(current_key)
 
-    try:
-        source = _repo_map._read_text_with_receipt(normalized_entry)
-    except (OSError, UnicodeDecodeError):
-        return {}
-
     module_tree: dict[str, str] = {}
-    for module_name in _repo_map._rust_mod_declarations(source):
+    for module_name in _repo_map._rust_file_facts(normalized_entry)[1][0]:
         module_file = _repo_map._rust_module_file_for_declaration(normalized_entry, module_name)
         if module_file is None:
             continue

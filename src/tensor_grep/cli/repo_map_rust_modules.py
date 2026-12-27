@@ -70,7 +70,8 @@ def _rust_code_only(source: str) -> str:
     return _RUST_NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), source)
 
 
-# (file-backed module declarations, brace offsets, inline modules open after each brace)
+# (file-backed module declarations, `a::b` when `mod b;` sits inside inline `mod a {}`;
+# brace offsets; inline modules open after each brace)
 _RustModuleScan = tuple[list[str], list[int], list[tuple[str, ...]]]
 
 
@@ -99,11 +100,6 @@ def _rust_inline_at(scan: _RustModuleScan, offset: int) -> tuple[str, ...]:
     """Inline modules open at ``offset``."""
     index = bisect_right(scan[1], offset)
     return scan[2][index - 1] if index else ()
-
-
-def _rust_mod_declarations(source: str) -> list[str]:
-    """Modules that live in their own file, `a::b` when `mod b;` sits inside inline `mod a {}`."""
-    return _rust_scan_modules(_rust_code_only(source))[0]
 
 
 @_mtime_aware_cache(maxsize=1024)
