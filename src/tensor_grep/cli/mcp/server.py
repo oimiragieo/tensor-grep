@@ -230,6 +230,10 @@ _JSONRPC_MESSAGE_ADAPTER: pydantic.TypeAdapter[types.JSONRPCMessage] = pydantic.
     types.JSONRPCMessage
 )
 
+# After stdin EOF, how long to wait for replies: longer than `tg_batch`'s limit of 120 s. It caps only
+# async waits: a synchronous tool runs in a thread the SDK cannot cancel and holds the process.
+_MCP_EOF_DRAIN_SECONDS = 130.0
+
 
 async def _read_bounded_line(stdin: anyio.AsyncFile[bytes], limit: int) -> bytes:
     """``readline()``, but never buffer more than `limit` bytes for a single line.
@@ -333,6 +337,9 @@ async def _stdio_server_accepting_content_length(
     )
     write_stream, write_stream_reader = anyio.create_memory_object_stream[SessionMessage](0)
 
+    # The SDK cancels running handlers once the read stream closes, so EOF must wait for these.
+    unanswered: set[str] = set()  # str: the SDK treats ids 7 and "7" as the same request
+
     async def stdin_reader() -> None:
         try:
             async with read_stream_writer:
@@ -347,7 +354,21 @@ async def _stdio_server_accepting_content_length(
                     except Exception as exc:  # pragma: no cover
                         await read_stream_writer.send(exc)
                         continue
+                    # A subscription is only answered when it ends, so EOF must not wait for it.
+                    if (
+                        isinstance(message, types.JSONRPCRequest)
+                        and message.method != "subscriptions/listen"
+                    ):
+                        unanswered.add(str(message.id))
+                    elif (
+                        isinstance(message, types.JSONRPCNotification)
+                        and message.method == "notifications/cancelled"
+                    ):  # a cancelled request is never answered
+                        unanswered.discard(str((message.params or {}).get("requestId")))
                     await read_stream_writer.send(SessionMessage(message))
+                with anyio.move_on_after(_MCP_EOF_DRAIN_SECONDS):
+                    while unanswered:
+                        await anyio.sleep(0.01)
         except anyio.ClosedResourceError:  # pragma: no cover
             await anyio.lowlevel.checkpoint()
 
@@ -360,8 +381,13 @@ async def _stdio_server_accepting_content_length(
                     )
                     await stdout.write(payload + "\n")
                     await stdout.flush()
+                    message = session_message.message
+                    if isinstance(message, types.JSONRPCResponse | types.JSONRPCError):
+                        unanswered.discard(str(message.id))
         except anyio.ClosedResourceError:  # pragma: no cover
             await anyio.lowlevel.checkpoint()
+        finally:
+            unanswered.clear()  # nothing more can be written, so stop waiting
 
     async with anyio.create_task_group() as task_group:
         task_group.start_soon(stdin_reader)
