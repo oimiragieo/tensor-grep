@@ -690,6 +690,19 @@ mod windows_impl {
         child_with_handle(parent, name, FILE_OPEN, false, false, false)
     }
 
+    pub fn into_child_directory(
+        mut directory: AnchoredDirectory,
+        name: &OsStr,
+    ) -> anyhow::Result<AnchoredDirectory> {
+        let parent = directory.handles.last().unwrap().as_raw_handle();
+        let (handle, _) =
+            open_directory_relative(&directory, name, FILE_OPEN, false, false, parent, false)?;
+        directory.handles.push(handle);
+        directory.path.push(name);
+        directory.owned_name = None;
+        Ok(directory)
+    }
+
     pub fn open_regular_child_file(
         parent: &AnchoredDirectory,
         name: &OsStr,
@@ -1300,8 +1313,9 @@ mod windows_impl {
 
 #[cfg(windows)]
 pub(super) use windows_impl::{
-    child_for_removal, clone, create_child, open_child_directory, open_or_create_child,
-    open_regular_child_file, read_link_child, remove_owned_tree, validate_current,
+    child_for_removal, clone, create_child, into_child_directory, open_child_directory,
+    open_or_create_child, open_regular_child_file, read_link_child, remove_owned_tree,
+    validate_current,
 };
 
 #[cfg(not(any(unix, windows)))]

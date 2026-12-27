@@ -1172,18 +1172,23 @@ impl AnchoredDirectory {
         anchored_directory::clone(self)
     }
 
-    #[cfg(any(unix, windows))]
     #[cfg(windows)]
-    pub(crate) fn open_parent(&self) -> anyhow::Result<Self> {
+    pub(crate) fn into_parent(mut self) -> anyhow::Result<Self> {
         anyhow::ensure!(
             self.handles.len() > 1,
             "cannot ascend above filesystem root"
         );
-        let mut parent = self.try_clone()?;
-        parent.handles.pop();
-        parent.path.pop();
-        parent.owned_name = None;
-        Ok(parent)
+        self.handles.pop();
+        self.path.pop();
+        self.owned_name = None;
+        Ok(self)
+    }
+
+    /// `open_child` that moves the retained handles instead of duplicating each one.
+    #[cfg(windows)]
+    pub(crate) fn into_child(self, name: &OsStr) -> anyhow::Result<Self> {
+        require_child_name(name)?;
+        anchored_directory::into_child_directory(self, name)
     }
 
     /// Opens one child directory without following a symlink or reparse point.
