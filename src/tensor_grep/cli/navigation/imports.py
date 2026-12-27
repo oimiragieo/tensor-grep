@@ -110,7 +110,7 @@ def _resolve_raw_import_entry(
         )
         resolved = str(resolved_candidate["path"]) if resolved_candidate else None
         external = resolved is None and not _repo_map._rust_is_local_use(
-            importer_path, module, repo_root, line
+            importer_path, module.removeprefix("::"), repo_root, line
         )
         provenance = list(resolved_candidate["provenance"]) if resolved_candidate else []
         confidence = float(resolved_candidate["confidence"]) if resolved_candidate else 0.0

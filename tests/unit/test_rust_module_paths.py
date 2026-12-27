@@ -1030,7 +1030,9 @@ def test_crate_in_a_file_no_known_root_declares_is_only_a_guess(tmp_path: Path) 
         ("mod config { pub struct Settings; }", 0.2),
         ("use crate::a::config;", 0.2),
         ("use crate::a::{b, config};", 0.2),
+        ("use sdk::config;", 0.2),
         ("use crate::config::Other;", 0.92),
+        ("fn f() { <X as config::T>::g() }", 0.92),
         ("use super::*;", 0.92),
     ],
 )

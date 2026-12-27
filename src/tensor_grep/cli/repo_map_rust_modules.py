@@ -173,13 +173,16 @@ def _rust_case_matches_disk(path: Path) -> bool:
 
 
 def _rust_binds_name(importer: Path, name: str) -> bool:
-    """Whether ``importer`` has a module `name` or imports a local item under that name."""
-    name = re.escape(name)
+    """Whether ``importer`` has a module `name` or imports something under that name."""
+    word = re.escape(name)
     pattern = (
-        rf"\bmod\s+(?:r\#)?{name}\b|\bas\s+{name}\b"
-        rf"|\buse\s+(?:crate|self|super)\b[^;]*\b{name}\s*(?:[;,}}]|::\s*\{{\s*self\b)"
+        rf"\bmod\s+(?:r\#)?{word}\b|\bas\s+{word}\b(?!\s*::)"
+        rf"|\buse\s[^;]*::[^;]*\b{word}\s*(?:[;,}}]|::\s*\{{\s*self\b)"
     )
-    return re.search(pattern, _rust_file_facts(importer)[0]) is not None
+    return _remembered(
+        ("rust_binds", str(importer), name),
+        lambda: re.search(pattern, _rust_file_facts(importer)[0]) is not None,
+    )
 
 
 def _rust_declared_names(directory: Path) -> dict[str, set[str]]:
