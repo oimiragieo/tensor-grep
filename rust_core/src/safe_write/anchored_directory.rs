@@ -690,17 +690,29 @@ mod windows_impl {
         child_with_handle(parent, name, FILE_OPEN, false, false, false)
     }
 
-    pub fn into_child_directory(
-        mut directory: AnchoredDirectory,
-        name: &OsStr,
-    ) -> anyhow::Result<AnchoredDirectory> {
-        let parent = directory.handles.last().unwrap().as_raw_handle();
-        let (handle, _) =
-            open_directory_relative(&directory, name, FILE_OPEN, false, false, parent, false)?;
-        directory.handles.push(handle);
-        directory.path.push(name);
-        directory.owned_name = None;
-        Ok(directory)
+    impl AnchoredDirectory {
+        /// `open_child` that moves the retained handles instead of duplicating each one.
+        pub(crate) fn into_child(mut self, name: &OsStr) -> anyhow::Result<Self> {
+            super::super::require_child_name(name)?;
+            let parent = self.handles.last().unwrap().as_raw_handle();
+            let (handle, _) =
+                open_directory_relative(&self, name, FILE_OPEN, false, false, parent, false)?;
+            self.handles.push(handle);
+            self.path.push(name);
+            self.owned_name = None;
+            Ok(self)
+        }
+
+        pub(crate) fn into_parent(mut self) -> anyhow::Result<Self> {
+            anyhow::ensure!(
+                self.handles.len() > 1,
+                "cannot ascend above filesystem root"
+            );
+            self.handles.pop();
+            self.path.pop();
+            self.owned_name = None;
+            Ok(self)
+        }
     }
 
     pub fn open_regular_child_file(
@@ -1313,9 +1325,8 @@ mod windows_impl {
 
 #[cfg(windows)]
 pub(super) use windows_impl::{
-    child_for_removal, clone, create_child, into_child_directory, open_child_directory,
-    open_or_create_child, open_regular_child_file, read_link_child, remove_owned_tree,
-    validate_current,
+    child_for_removal, clone, create_child, open_child_directory, open_or_create_child,
+    open_regular_child_file, read_link_child, remove_owned_tree, validate_current,
 };
 
 #[cfg(not(any(unix, windows)))]
