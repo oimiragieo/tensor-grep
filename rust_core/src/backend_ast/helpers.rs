@@ -624,7 +624,7 @@ pub fn resolve_language(lang: &str) -> Result<SupportLang> {
     }
 }
 
-pub(super) fn collect_source_files(path: &Path, lang: SupportLang) -> Result<Vec<PathBuf>> {
+pub(crate) fn collect_source_files(path: &Path, lang: SupportLang) -> Result<Vec<PathBuf>> {
     // An MCP file-root rewrite has one retained AnchoredTarget. Never let a replacement
     // directory at the same spelling fall through into a recursive WalkBuilder traversal.
     if crate::safe_write::mcp_primary_target_for(path).is_some() {

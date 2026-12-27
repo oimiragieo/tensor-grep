@@ -10,6 +10,12 @@ from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.result import SearchResult
 
 
+@pytest.fixture(autouse=True)
+def _ast_grep_walks_the_paths(monkeypatch):
+    """These tests are about the ast-grep command for the paths as given, not the file list."""
+    monkeypatch.delattr("tensor_grep.rust_core.ast_source_files", raising=False)
+
+
 def test_raise_for_nonzero_raises_on_truncated_json_from_killed_subprocess():
     """Audit HIGH: a killed/OOM'd sg subprocess emits TRUNCATED JSON that still starts
     with '[' with empty stderr. The old waiver (``stdout.startswith('[')``) masked that as
