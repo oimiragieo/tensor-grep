@@ -1373,3 +1373,57 @@ fn test_tg_search_explicit_index_ascii_pattern_matches_unicode_casefold_equivale
         );
     }
 }
+
+#[test]
+fn test_tg_search_index_prints_the_same_paths_as_a_plain_search() {
+    for query_root in [".", "./sub", "sub", "a.txt", "./a.txt"] {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("a.txt"), "one needle\n").unwrap();
+        fs::write(dir.path().join("sub").join("b.txt"), "needle b\n").unwrap();
+        let search = |flags: &[&str], backend: &str| {
+            let output = tg()
+                .current_dir(dir.path())
+                .arg("search")
+                .args(flags)
+                .args(["--json", "needle", query_root])
+                .output()
+                .unwrap();
+            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(json["routing_backend"], backend, "{query_root} {flags:?}");
+            let mut files: Vec<String> = json["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["file"].as_str().unwrap().to_owned())
+                .collect();
+            files.sort();
+            files
+        };
+
+        let plain = search(&[], "NativeCpuBackend");
+        assert!(!plain.is_empty());
+        assert_eq!(search(&["--index"], "TrigramIndex"), plain, "first");
+        assert_eq!(search(&["--index"], "TrigramIndex"), plain, "repeat");
+    }
+}
+
+#[test]
+fn test_tg_search_index_text_has_no_dot_prefix_without_a_path() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "one needle\n").unwrap();
+    for (flags, expected) in [
+        (vec!["--index", "needle"], "a.txt:one needle"),
+        (vec!["--index", "needle"], "a.txt:one needle"),
+        (vec!["--index", "--count", "needle"], "a.txt:1"),
+    ] {
+        let output = tg()
+            .current_dir(dir.path())
+            .arg("search")
+            .args(&flags)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.trim_end(), expected, "{flags:?}");
+    }
+}

@@ -1203,6 +1203,12 @@ pub(crate) fn run_index_query(
     }
 
     let include_pattern_metadata = request.patterns.len() > 1;
+    // Like ripgrep, text output has no `./` when no path was given.
+    let spelling = if request.path_was_implicit && !args.json && !args.ndjson {
+        Path::new("")
+    } else {
+        Path::new(request.primary_path())
+    };
     let mut matches = Vec::new();
     let mut binary_matches = BTreeMap::<PathBuf, (String, u64)>::new();
     for (pattern_id, pattern) in request.patterns.iter().enumerate() {
@@ -1223,7 +1229,7 @@ pub(crate) fn run_index_query(
             index.search_with_binary_matches(pattern, ignore_case, fixed_strings)?;
         for (path, offset) in binary {
             let display = index
-                .display_path(Path::new(request.primary_path()), &path)
+                .display_path(spelling, &path)
                 .to_string_lossy()
                 .into_owned();
             binary_matches.entry(path).or_insert((display, offset));
@@ -1240,7 +1246,7 @@ pub(crate) fn run_index_query(
             // relative / differently-spelled query sees its own path space (tree/a.txt),
             // matching what the native/rg routes emit for the same invocation.
             let file = index
-                .display_path(Path::new(request.primary_path()), &result.file)
+                .display_path(spelling, &result.file)
                 .to_string_lossy()
                 .into_owned();
             SearchMatchJson {

@@ -1,7 +1,8 @@
 use crate::index::{
-    canonical_root_of, compute_tree_fingerprint, deref_entry_path, index_walker, metadata_mtime_ns,
-    relativize_entry, select_regex_prefilter_literals, validate_entry_rel_path, FileEntry,
-    IndexQueryResult, PostingEntry, TrigramIndex, MAX_INDEXED_FILE_BYTES,
+    canonical_root_of, compute_tree_fingerprint, deref_entry_path, display_entry_path,
+    index_walker, metadata_mtime_ns, relativize_entry, select_regex_prefilter_literals,
+    validate_entry_rel_path, FileEntry, IndexQueryResult, PostingEntry, TrigramIndex,
+    MAX_INDEXED_FILE_BYTES,
 };
 use crate::index_cache::open_confined_regular_file;
 use anyhow::{Context, Result};
@@ -383,16 +384,7 @@ impl MmapIndex {
     }
 
     pub fn display_path(&self, query_spelling: &Path, canonical_file: &Path) -> PathBuf {
-        let Ok(rel) = canonical_file.strip_prefix(&self.canonical_root) else {
-            return canonical_file.to_path_buf();
-        };
-        if rel.as_os_str().is_empty() {
-            return query_spelling.to_path_buf();
-        }
-        if query_spelling == Path::new(".") {
-            return rel.to_path_buf();
-        }
-        deref_entry_path(query_spelling, rel)
+        display_entry_path(&self.canonical_root, query_spelling, canonical_file)
     }
 
     pub fn root_servability_reason(&self, query_root: &Path) -> Option<String> {

@@ -273,6 +273,14 @@ pub(crate) fn deref_entry_path(root: &Path, rel: &Path) -> PathBuf {
     }
 }
 
+/// A result path in the spelling of the query, as a search without an index prints it.
+pub(crate) fn display_entry_path(root: &Path, query_spelling: &Path, file: &Path) -> PathBuf {
+    match file.strip_prefix(root) {
+        Ok(rel) => deref_entry_path(query_spelling, rel),
+        Err(_) => file.to_path_buf(),
+    }
+}
+
 pub(crate) fn validate_entry_rel_path(rel: &Path) -> Result<()> {
     use std::path::Component;
     if !rel.is_relative() {
@@ -952,14 +960,10 @@ impl TrigramIndex {
     /// path. This re-projects a canonical result path back through the QUERY's original
     /// (non-canonical) spelling for EMISSION ONLY -- `query_spelling.join(rel)` -- so a
     /// relative or differently-spelled query sees its own path space while every READ
-    /// stays confined to the verified canonical root. A path that does not project (e.g.
-    /// the file-rooted empty-relative case) is emitted as canonical. Dereference and
-    /// display are deliberately separate contracts: `deref_path` for I/O, this for output.
+    /// stays confined to the verified canonical root. Dereference and display are
+    /// deliberately separate contracts: `deref_path` for I/O, this for output.
     pub fn display_path(&self, query_spelling: &Path, canonical_file: &Path) -> PathBuf {
-        match canonical_file.strip_prefix(&self.canonical_root) {
-            Ok(rel) if !rel.as_os_str().is_empty() => query_spelling.join(rel),
-            _ => canonical_file.to_path_buf(),
-        }
+        display_entry_path(&self.canonical_root, query_spelling, canonical_file)
     }
 
     /// M17 F4 (audit-m17 gate): an index without a verified canonical root must not be
