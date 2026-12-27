@@ -992,7 +992,8 @@ def test_a_module_the_file_declares_wins_over_a_crate_of_that_name(
     crate = repo_map.build_file_importers(root / member / "src" / "lib.rs", root)
     assert crate["importer_files"] == []
     local = repo_map.build_file_importers(root / "app" / "src" / "config.rs", root)
-    assert [edge["confidence"] for edge in local["importers"] if edge["line"] == 2] == [1.0]
+    confidence = [e["resolution_confidence"] for e in local["importers"] if e["line"] == 2]
+    assert confidence == [1.0]
 
 
 def test_an_inline_module_does_not_see_the_module_its_parent_declares(tmp_path: Path) -> None:
@@ -1020,7 +1021,66 @@ def test_crate_in_a_file_no_known_root_declares_is_only_a_guess(tmp_path: Path) 
     root = _crate(tmp_path, files)
 
     importers = repo_map.build_file_importers(root / "src" / "lib.rs", root)["importers"]
-    assert [edge["confidence"] for edge in importers] == [0.2]
+    assert [edge["resolution_confidence"] for edge in importers] == [0.2]
+
+
+@pytest.mark.parametrize(
+    ("beside", "confidence"),
+    [
+        ("mod config { pub struct Settings; }", 0.2),
+        ("use crate::a::config;", 0.2),
+        ("use crate::a::{b, config};", 0.2),
+        ("use crate::config::Other;", 0.92),
+        ("use super::*;", 0.92),
+    ],
+)
+def test_a_local_name_like_the_crate_makes_the_crate_a_guess(
+    tmp_path: Path, beside: str, confidence: float
+) -> None:
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["app", "config"]\n',
+        "app/Cargo.toml": '[package]\nname = "app"\n',
+        "app/src/lib.rs": "mod user;\n",
+        "app/src/user.rs": f"{beside}\nuse config::Settings;\n",
+        "config/Cargo.toml": '[package]\nname = "config"\n',
+        "config/src/lib.rs": "pub struct Settings;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "config" / "src" / "lib.rs", root)
+    assert [e["resolution_confidence"] for e in importers["importers"]] == [confidence]
+
+
+@pytest.mark.parametrize("module", ["invoice.rs", "invoice/mod.rs"])
+def test_a_type_is_not_the_module_file_that_differs_only_in_case(
+    tmp_path: Path, module: str
+) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "mod billing;\nmod user;\n",
+        "src/billing/mod.rs": "mod invoice;\npub use invoice::Invoice;\n",
+        f"src/billing/{module}": "pub struct Invoice;\n",
+        "src/user.rs": "use crate::billing::Invoice;\n",
+    }
+    root = _crate(tmp_path, files)
+    user = str(root / "src" / "user.rs")
+
+    found = repo_map.build_file_importers(root / "src" / "billing" / module, root)
+    assert user not in found["importer_files"]
+    found = repo_map.build_file_importers(root / "src" / "billing" / "mod.rs", root)
+    assert user in found["importer_files"]
+
+
+def test_a_use_of_a_module_at_a_custom_path_is_unresolved_not_external(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": '#[path = "elsewhere.rs"]\nmod imp;\nuse imp::S;\n',
+        "src/elsewhere.rs": "pub struct S;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    imports = repo_map.build_file_imports(root / "src" / "lib.rs")["imports"]
+    assert [e["external"] for e in imports if e["module"] == "imp::S"] == [False]
 
 
 def test_import_aliases_of_a_huge_group_stay_bounded() -> None:

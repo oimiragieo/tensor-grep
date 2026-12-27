@@ -350,6 +350,9 @@ from tensor_grep.cli.repo_map_lang_rust import (
     _rust_imports_with_lines as _rust_imports_with_lines,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
+    _rust_is_local_use as _rust_is_local_use,
+)
+from tensor_grep.cli.repo_map_lang_rust import (
     _rust_join_use_lines as _rust_join_use_lines,
 )
 from tensor_grep.cli.repo_map_lang_rust import (

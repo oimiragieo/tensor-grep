@@ -21,6 +21,8 @@ from tensor_grep.cli import lang_registry
 from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_cache
 from tensor_grep.cli.repo_map_rust_modules import (
     _remembered,
+    _rust_binds_name,
+    _rust_case_matches_disk,
     _rust_code_only,
     _rust_declared_names,
     _rust_declares_module,
@@ -274,7 +276,7 @@ def _rust_build_module_candidates(
     candidates: list[dict[str, Any]] = []
 
     def _add_candidate(path: Path | None, provenance: list[str], confidence: float) -> None:
-        if path is None or not _rust_is_file(path):
+        if path is None or not _rust_is_file(path) or not _rust_case_matches_disk(path):
             return
         resolved_path = str(_self._resolved_input_path(path))
         if "partial-resolution" in provenance and resolved_path == str(normalized_importer):
@@ -346,8 +348,7 @@ def _rust_build_module_candidates(
             start = _self._resolved_input_path(crate_root)
         # A `src/bin` target does not own the files under `src/`.
         if parts[1:] and (crate_entry is None or crate_entry.parent == start):
-            base = _self._resolved_input_path(start.joinpath(*parts[1:]))
-            for path in _rust_module_files(base):
+            for path in _rust_module_files(start.joinpath(*parts[1:])):
                 _add_candidate(path, [], 1.0)
     elif not _rust_is_external_crate(normalized_importer, parts[0], crate_entry):
         limit = crate_entry.parent if crate_entry is not None else None
@@ -501,6 +502,10 @@ def _rust_use_candidates(
         if path.split("::")[0] not in _RUST_LOCAL_HEADS:
             # A crate of that name wins over a local module of the same name.
             crates = [c for c in found if "workspace-crate" in c["provenance"]]
+            if crates and _rust_binds_name(importer, path.split("::")[0]):
+                # An inline module or a local import has that name too, and rustc prefers it.
+                guess = {"provenance": ["workspace-crate", "partial-resolution"], "confidence": 0.2}
+                crates = [{**c, **guess} for c in crates]
             found = crates if crates or current != path else found
         if found:
             return found

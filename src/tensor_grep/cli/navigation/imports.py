@@ -108,14 +108,10 @@ def _resolve_raw_import_entry(
             ),
             None,
         )
-        parts = [part.strip() for part in module.split("::") if part.strip()]
-        first = parts[0] if parts else ""
-        is_workspace_crate = first not in {"crate", "self", "super"} and (
-            _repo_map._rust_workspace_entry_for_crate(first, repo_root) is not None
-        )
-        is_local_syntax = first in {"crate", "self", "super"} or is_workspace_crate
         resolved = str(resolved_candidate["path"]) if resolved_candidate else None
-        external = resolved is None and not is_local_syntax
+        external = resolved is None and not _repo_map._rust_is_local_use(
+            importer_path, module, repo_root, line
+        )
         provenance = list(resolved_candidate["provenance"]) if resolved_candidate else []
         confidence = float(resolved_candidate["confidence"]) if resolved_candidate else 0.0
     elif language_id == "python":

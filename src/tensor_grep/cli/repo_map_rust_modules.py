@@ -154,6 +154,34 @@ def _rust_is_file(path: Path) -> bool:
     return bool(_self._is_file_with_receipt(path))
 
 
+def _rust_case_matches_disk(path: Path) -> bool:
+    """False if only letter case differs: the type `Invoice` is not the module `invoice.rs`."""
+    named = path.parent if path.name == "mod.rs" else path
+    signed = _rust_signed_sources()
+    if signed is not None:
+        real = signed.get(_path_key(path.parent), {}).get(_path_key(path), path)
+        return (real.parent if path.name == "mod.rs" else real).name == named.name
+
+    def build() -> frozenset[str]:
+        try:
+            return frozenset(os.listdir(named.parent))
+        except OSError:
+            return frozenset()
+
+    names = _remembered(("rust_names", str(named.parent)), build)
+    return named.name in names or named.name.lower() not in {name.lower() for name in names}
+
+
+def _rust_binds_name(importer: Path, name: str) -> bool:
+    """Whether ``importer`` has a module `name` or imports a local item under that name."""
+    name = re.escape(name)
+    pattern = (
+        rf"\bmod\s+(?:r\#)?{name}\b|\bas\s+{name}\b"
+        rf"|\buse\s+(?:crate|self|super)\b[^;]*\b{name}\s*(?:[;,}}]|::\s*\{{\s*self\b)"
+    )
+    return re.search(pattern, _rust_file_facts(importer)[0]) is not None
+
+
 def _rust_declared_names(directory: Path) -> dict[str, set[str]]:
     """Module name -> the files directly in ``directory`` that declare it."""
 
@@ -253,7 +281,7 @@ def _rust_relative_files(
     if rest and rest[0] == "self":
         rest = rest[1:]
     if rest:
-        return _rust_module_files(_self._resolved_input_path(origin.joinpath(*rest))), []
+        return _rust_module_files(origin.joinpath(*rest)), []
     # A bare `self` / `super` chain names a module itself, not something below `origin`.
     if parts[0] not in {"self", "super"}:
         return [], []
