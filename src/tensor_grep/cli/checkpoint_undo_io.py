@@ -983,6 +983,20 @@ def is_unchanged(saved: Path, target: Path) -> bool:
         return False
 
 
-def drop_unchanged(staged: list[tuple[Path, Path, bool]]) -> list[tuple[Path, Path, bool]]:
-    """Leave alone what already matches, so that a file nobody changed cannot fail an undo."""
-    return [pair for pair in staged if not is_unchanged(pair[0], pair[1])]
+def drop_unchanged(
+    staged: list[tuple[Path, Path, bool]], only: bool | frozenset[str]
+) -> list[tuple[Path, Path, bool]]:
+    """Leave alone what already matches, so that a file nobody changed cannot fail an undo.
+
+    ``False`` keeps everything. A set names the targets (``os.path.normcase``) to restore and
+    leaves the rest alone too; an empty set therefore restores nothing.
+    """
+    if only is False:
+        return staged
+    named = only if isinstance(only, frozenset) else None
+    return [
+        pair
+        for pair in staged
+        if (named is None or os.path.normcase(str(pair[1])) in named)
+        and not is_unchanged(pair[0], pair[1])
+    ]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -889,11 +890,57 @@ def _check_row(name: str, result: dict[str, object]) -> dict[str, object]:
     return payload
 
 
+def _digest(path: Path) -> bytes | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).digest()
+    except OSError:
+        return None
+
+
+def _applied_files(
+    payload: dict[str, object], target_path: Path
+) -> dict[Path, tuple[str, bytes | None]] | None:
+    """The files this apply wrote: the name the apply gave and the content each holds now.
+
+    ``None`` when the apply changed something and does not say which files.
+    """
+    plan = payload.get("plan")
+    plan_edits = plan.get("edits") if isinstance(plan, dict) else None
+    names: list[object] = [
+        edit.get("file") or edit.get("path")
+        for edits in (payload.get("edits"), plan_edits)
+        if isinstance(edits, list)
+        for edit in edits
+        if isinstance(edit, dict)
+    ]
+    if not names:
+        total = plan.get("total_edits") if isinstance(plan, dict) else None
+        if payload.get("applied_edits", total) == 0:
+            return {}
+        if not target_path.is_file():
+            return None
+        names = [target_path]
+    files: dict[Path, tuple[str, bytes | None]] = {}
+    for name in names:
+        if not isinstance(name, (str, os.PathLike)):
+            return None
+        # The form undo_checkpoint gives its targets: resolved folder, leaf as named.
+        located = Path(name).parent.resolve() / Path(name).name
+        files[located] = (str(name), _digest(located))
+    return files
+
+
 def _rollback_summary(
     *,
     payload: dict[str, object],
-    working_root: Path,
+    path: str,
+    applied: dict[Path, tuple[str, bytes | None]] | None,
 ) -> dict[str, object]:
+    """Put back the files this apply wrote, unless someone has changed them since.
+
+    Nothing else in the checkpoint is touched: a check can run for minutes, and whatever another
+    program wrote meanwhile is not this apply's to undo.
+    """
     checkpoint_payload = payload.get("checkpoint")
     checkpoint_id = None
     if isinstance(checkpoint_payload, dict):
@@ -902,16 +949,44 @@ def _rollback_summary(
             checkpoint_id = raw_checkpoint_id
     if checkpoint_id is None:
         return {"performed": False}
+    if applied is None:
+        return {"performed": False, "checkpoint_id": checkpoint_id}
 
-    undone = undo_checkpoint(checkpoint_id, str(working_root))
-    return {
+    summary: dict[str, object] = {
         "performed": True,
         "checkpoint_id": checkpoint_id,
-        "restored_files": undone.restored_files,
-        "removed_paths": undone.removed_paths,
-        "mode": undone.mode,
-        "root": undone.root,
+        "restored_files": 0,
+        "removed_paths": 0,
     }
+    ours = {
+        located: digest
+        for located, (_name, digest) in applied.items()
+        if digest is not None and _digest(located) == digest
+    }
+    if ours:
+        try:
+            # `path`, as given to create_checkpoint: a file's folder can detect another mode.
+            undone = undo_checkpoint(
+                checkpoint_id,
+                path,
+                only_rewritten=frozenset(os.path.normcase(str(located)) for located in ours),
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            return {
+                "performed": False,
+                "checkpoint_id": checkpoint_id,
+                "error": type(exc).__name__,
+            }
+        summary.update(restored_files=undone.restored_files, mode=undone.mode, root=undone.root)
+    # Left as it is: changed by someone since the apply, or still holding the applied content.
+    conflicts = sorted(
+        name
+        for located, (name, digest) in applied.items()
+        if located not in ours or _digest(located) == digest
+    )
+    if conflicts:
+        summary["conflicts"] = conflicts
+    return summary
 
 
 def evaluate_apply_policy(
@@ -925,6 +1000,8 @@ def evaluate_apply_policy(
     payload = dict(rewrite_payload)
     working_root = _policy_root(path, payload)
     target_path = _resolved_path(path)
+    # Before any check runs: a check, or anyone else, may change these files while it does.
+    applied = _applied_files(payload, target_path) if policy.on_failure == "rollback" else None
     run_command = run_command_fn or _run_policy_command
     scan_runner = scan_runner_fn or _run_ruleset_scan_policy
 
@@ -1045,14 +1122,18 @@ def evaluate_apply_policy(
             action_taken = "warn"
             exit_code = 0
         elif policy.on_failure == "rollback":
-            rollback_summary = _rollback_summary(payload=payload, working_root=working_root)
+            rollback_summary = _rollback_summary(payload=payload, path=path, applied=applied)
             payload["rollback"] = rollback_summary
             # H8: only report "rollback" when a checkpoint actually restored the working
             # tree. _rollback_summary returns {"performed": False} when there's no usable
             # checkpoint_id -- reporting "rollback" in that case would tell an agent the
             # failed edit was reverted when it is still on disk (a phantom-rollback receipt).
             action_taken = (
-                "rollback" if rollback_summary.get("performed") else "rollback_unavailable"
+                "rollback_unavailable"
+                if not rollback_summary.get("performed")
+                else "rollback_incomplete"
+                if rollback_summary.get("conflicts")
+                else "rollback"
             )
             exit_code = 1
         else:

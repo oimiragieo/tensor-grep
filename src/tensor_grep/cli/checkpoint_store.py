@@ -1182,7 +1182,7 @@ def undo_checkpoint(
     path: str = ".",
     *,
     _resolved_scope: tuple[Path, str] | None = None,
-    only_rewritten: bool = False,
+    only_rewritten: bool | frozenset[str] = False,
 ) -> CheckpointUndoResult:
     root, mode = (
         _resolved_scope if _resolved_scope is not None else _detect_checkpoint_root(Path(path))
@@ -1287,7 +1287,7 @@ def undo_checkpoint(
                 "No working-tree files were modified.",
                 missing_files=missing,
             )
-        staging_pairs = drop_unchanged(staging_pairs) if only_rewritten else staging_pairs
+        staging_pairs = drop_unchanged(staging_pairs, only_rewritten)
 
         # --- COMMIT PHASE (mutate working tree only after all copies succeed) ---
         #
@@ -1317,7 +1317,7 @@ def undo_checkpoint(
                 root / Path(rel_path)
                 for rel_path in sorted(set(current_entries) - expected_paths, reverse=True)
             ] + [resolved_targets[rel_path] for rel_path, exists in entries.items() if not exists]
-            for remove_path in [] if only_rewritten else removal_targets:
+            for remove_path in [] if only_rewritten is not False else removal_targets:
                 if os.path.lexists(remove_path):
                     # Task #297: fail CLOSED if rollback capture fails, rolling back already
                     # applied mutations so no file is permanently lost.
