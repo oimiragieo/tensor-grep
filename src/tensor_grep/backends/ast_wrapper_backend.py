@@ -763,6 +763,23 @@ class AstGrepWrapperBackend(ComputeBackend):
                 place(file.removeprefix(f".{os.sep}").removeprefix("./"), listed=True)
         return named, tsx, piped
 
+    def _only_tsx_rejects(
+        self, result: subprocess.CompletedProcess[str], pattern: str, config: SearchConfig | None
+    ) -> bool:
+        """Whether a tsx run rejected a query that TypeScript accepts, such as ``<any>$A``.
+
+        Such a query matches no `.tsx` file. One that TypeScript rejects too, or a broken project
+        configuration, also exits 8 and raises here.
+        """
+        if result.returncode != 8:
+            return False
+        cmd, context = self._build_command(pattern, [], config=config)
+        with context:
+            self._raise_for_nonzero(
+                self._run_ast_grep_command([*cmd[:-1], "--stdin"], input_text="")
+            )
+        return True
+
     def _search_piped(
         self, file_path: str, pattern: str, config: SearchConfig | None
     ) -> SearchResult:
@@ -772,8 +789,7 @@ class AstGrepWrapperBackend(ComputeBackend):
         """
         lang = self._effective_lang(config)
         as_tsx = lang == "typescript" and file_path.lower().endswith(".tsx")
-        if as_tsx:
-            config = replace(config or SearchConfig(), lang="tsx")  # as the plan parses it
+        run_config = replace(config or SearchConfig(), lang="tsx") if as_tsx else config
         try:
             source = Path(file_path).read_bytes().decode("utf-8")
         except UnicodeDecodeError:
@@ -787,13 +803,13 @@ class AstGrepWrapperBackend(ComputeBackend):
                 incomplete_reason="ast-grep skipped unreadable paths during the scan",
                 incomplete_reason_class="unreadable_path",
             )
-        cmd, context = self._build_command(pattern, [], config=config)
+        cmd, context = self._build_command(pattern, [], config=run_config)
         with context:
             # The command ends with "--", after which the paths would follow.
             result = self._run_ast_grep_command([*cmd[:-1], "--stdin"], input_text=source)
-            if as_tsx and result.returncode == 8:
-                return SearchResult(matches=[], total_files=0, total_matches=0)  # as by name
-            self._record_pattern_problem(pattern, result, self._effective_lang(config))
+            if as_tsx and self._only_tsx_rejects(result, pattern, config):
+                return SearchResult(matches=[], total_files=0, total_matches=0)
+            self._record_pattern_problem(pattern, result, self._effective_lang(run_config))
             partial = self._raise_for_nonzero(result)
             parsed = self._parse_result(result.stdout, partial=partial)
         parsed.matches = [replace(match, file=file_path) for match in parsed.matches]
@@ -851,8 +867,10 @@ class AstGrepWrapperBackend(ComputeBackend):
                 with context:
                     for batch in _batch_file_paths(base_cmd, files):
                         result = self._run_ast_grep_command([*base_cmd, *batch], input_text=None)
-                        if run_config is tsx_config and result.returncode == 8:
-                            break  # a TypeScript-only query, such as `<any>$A`, matches no tsx
+                        if run_config is tsx_config and self._only_tsx_rejects(
+                            result, pattern, config
+                        ):
+                            break
                         self._record_pattern_problem(
                             pattern, result, self._effective_lang(run_config)
                         )

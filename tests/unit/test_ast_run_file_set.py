@@ -5,8 +5,10 @@ import json
 import pytest
 
 from tensor_grep.backends.ast_wrapper_backend import AstGrepWrapperBackend
+from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.cli.ast_workflows import run_command
 from tensor_grep.cli.runtime_paths import resolve_native_tg_binary
+from tensor_grep.core.config import SearchConfig
 
 PYTHON_FILES = {"normal.py", "UPPER.PY", "Mixed.Py", "window.pyw"}
 
@@ -110,3 +112,17 @@ def test_a_typescript_only_query_survives_a_tsx_file(
 
     found = _files(capsys, "matches", ".", pattern, lang="typescript", selector=selector)
     assert found == {"a.ts"}
+
+
+@pytest.mark.parametrize(
+    ("selector", "project_config"), [("no_such_kind", "ruleDirs: []\n"), (None, "ruleDirs: [\n")]
+)
+def test_a_folder_of_only_tsx_files_does_not_hide_an_error(
+    python_only, tmp_path, selector, project_config
+):
+    _write(tmp_path, "c.tsx")
+    _write(tmp_path, "sgconfig.yml", text=project_config)
+
+    config = SearchConfig(ast=True, lang="typescript", ast_selector=selector)
+    with pytest.raises(BackendExecutionError, match="exit 8"):
+        AstGrepWrapperBackend().search_many(["."], "foo($A)", config)
