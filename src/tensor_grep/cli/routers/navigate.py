@@ -729,7 +729,7 @@ def callers(
             f"callers={len(current['callers'])} files={len(current['files'])} "
             f"import_consumers={len(current.get('import_graph_consumers', []))}"
         )
-        _echo_symbol_location_rows(current["callers"])
+        _echo_symbol_location_rows(current["callers"], mark_guesses=True)
 
     _emit_symbol_command_result(
         payload,

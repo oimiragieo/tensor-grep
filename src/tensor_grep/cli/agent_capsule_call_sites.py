@@ -18,6 +18,7 @@ from tensor_grep.cli.agent_capsule_targets import (
     _target_symbol_was_explicitly_requested as _target_symbol_was_explicitly_requested,
 )
 from tensor_grep.cli.incompleteness import is_positive_finite_deadline
+from tensor_grep.cli.repo_map_graph import is_uncertain_caller
 
 
 def _related_call_site_record(
@@ -51,6 +52,9 @@ def _related_call_site_record(
     text = str(caller.get("text") or "").strip()
     if text:
         record["text"] = text[:240]
+    if is_uncertain_caller(caller):
+        record["resolution_confidence"] = caller["resolution_confidence"]
+        record["reason"] = "possible caller of primary target (unconfirmed): check it"
     return record
 
 

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tensor_grep.cli.incompleteness import budget_remediable
+from tensor_grep.cli.repo_map_graph import render_caller_tree
 from tensor_grep.cli.repo_map_lang_js import (
     _js_ast_omitted_relative_lines as _js_ast_omitted_relative_lines,
 )
@@ -806,13 +807,9 @@ def _apply_blast_radius_output_limits(
             compact_level["files"] = depth_files
             limited_caller_tree.append(compact_level)
         limited["caller_tree"] = limited_caller_tree
-        rendered_lines = [f"Blast radius for {payload.get('symbol', '')}:"]
-        for current in limited_caller_tree:
-            rendered_lines.append(f"Depth {current.get('depth')}:")
-            rendered_lines.extend(
-                f"- {path}" for path in _self._list_of_strings(current.get("files"))
-            )
-        limited["rendered_caller_tree"] = "\n".join(rendered_lines)
+        limited["rendered_caller_tree"] = render_caller_tree(
+            payload.get("symbol", ""), limited_caller_tree, original_callers
+        )
     elif "files" in limited:
         limited["affected_files"] = _self._list_of_strings(limited.get("files"))
 

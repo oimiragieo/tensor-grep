@@ -625,13 +625,9 @@ def _build_prepare_blast_radius_floor(
         omitted: int,
         error: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
+        keys = ("file", "line", "symbol", "provenance")  # plus resolution_confidence on a guess
         top_callers = [
-            {
-                "file": record.get("file"),
-                "line": record.get("line"),
-                "symbol": record.get("symbol"),
-                "provenance": record.get("provenance"),
-            }
+            {k: record.get(k) for k in (*keys, *({"resolution_confidence"} & record.keys()))}
             for record in related
         ]
         floor: dict[str, Any] = {

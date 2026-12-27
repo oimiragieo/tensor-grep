@@ -7,6 +7,41 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+# An edge counts as confirmed only ABOVE this; a guess is recorded at or below it.
+CONFIRMED_EDGE_CONFIDENCE = 0.2
+
+
+def is_uncertain_caller(row: Any) -> bool:
+    """Whether a caller row's own resolution is only a guess (no confidence means resolved)."""
+    confidence = row.get("resolution_confidence")
+    return isinstance(confidence, (int, float)) and confidence <= CONFIRMED_EDGE_CONFIDENCE
+
+
+def guessed_caller_files(callers: Any) -> dict[str, bool]:
+    """Files with a guessed call, mapped to whether EVERY call in them is a guess."""
+    calls: dict[str, list[bool]] = {}
+    for row in callers:
+        calls.setdefault(str(row.get("file", "")), []).append(is_uncertain_caller(row))
+    return {file: all(marks) for file, marks in calls.items() if file and any(marks)}
+
+
+def render_caller_tree(symbol: Any, caller_tree: Any, callers: Any) -> str:
+    """The text tree, marking guesses. The output limit re-renders it, so both use this."""
+    guessed = guessed_caller_files(callers)
+    lines = [f"Blast radius for {symbol}:"]
+    for level in caller_tree:
+        lines.append(f"Depth {level.get('depth')}:")
+        for file in map(str, level.get("files", [])):
+            mark = ""
+            if file in guessed:
+                mark = (
+                    " (uncertain caller: check it)"
+                    if guessed[file]
+                    else " (some calls uncertain: check them)"
+                )
+            lines.append(f"- {file}{mark}")
+    return "\n".join(lines)
+
 
 def source_tokens(source_files: list[str]) -> set[str]:
     tokens: set[str] = set()
@@ -350,7 +385,9 @@ def test_import_evidence(
                     "confirmed",
                 }
                 destination = (
-                    confirmed if confidence > 0.2 and not partial and trusted_target else uncertain
+                    confirmed
+                    if confidence > CONFIRMED_EDGE_CONFIDENCE and not partial and trusted_target
+                    else uncertain
                 )
                 destination.setdefault(target, [])
                 if module not in destination[target]:
@@ -582,8 +619,9 @@ def _reverse_import_distances_impl(
                             edge_cache[pair] = edges
                         for edge in edges:
                             confidence = float(edge.get("resolution_confidence", 0.0))
-                            full = confidence > 0.2 and "partial-resolution" not in str(
-                                edge.get("path_provenance", "")
+                            full = (
+                                confidence > CONFIRMED_EDGE_CONFIDENCE
+                                and "partial-resolution" not in str(edge.get("path_provenance", ""))
                             )
                             if full and target in trusted_frontier:
                                 full_trusted = True

@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.cli.repo_map_graph import is_uncertain_caller
 from tensor_grep.cli.repo_map_test_paths import _is_test_file
 
 
@@ -139,7 +140,7 @@ def investigation_hops(
             continue
         provenance = _resolve_provenance(record)
         # Heuristics stay visible; unknown evidence cannot establish an edge.
-        if provenance in {None, "unknown", "heuristic", "stale"}:
+        if provenance in {None, "unknown", "heuristic", "stale"} or is_uncertain_caller(record):
             continue
         is_test = _is_test_file(Path(str(record["file"])))
         relation = "imports-declaration" if ref_kind == "import" else "calls-declaration"

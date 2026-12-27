@@ -32,6 +32,7 @@ from tensor_grep.cli.investigation_options import (
     _set_semantic_rank_fallback_reason as _set_semantic_rank_fallback_reason,
 )
 from tensor_grep.cli.prepare_service import _build_prepare_payload as _build_prepare_payload
+from tensor_grep.cli.repo_map_graph import is_uncertain_caller
 from tensor_grep.cli.runtime_paths import _native_tg_version as _native_tg_version
 from tensor_grep.cli.runtime_paths import _native_tg_version_matches as _native_tg_version_matches
 from tensor_grep.cli.runtime_paths import inspect_native_tg_binary as inspect_native_tg_binary
@@ -446,11 +447,12 @@ def _format_symbol_location_row(row: dict[str, Any]) -> str:
     return f"{location} {' '.join(details)}"
 
 
-def _echo_symbol_location_rows(rows: list[dict[str, Any]]) -> None:
+def _echo_symbol_location_rows(rows: list[dict[str, Any]], *, mark_guesses: bool = False) -> None:
     for row in rows:
         rendered = _format_symbol_location_row(row)
         if rendered:
-            typer.echo(rendered)
+            mark = " (uncertain)" if mark_guesses and is_uncertain_caller(row) else ""
+            typer.echo(rendered + mark)
 
 
 def _apply_defs_class_filter(payload: dict[str, Any], class_filter: str) -> None:
@@ -1131,11 +1133,14 @@ def _render_blast_radius_mermaid(payload: dict[str, Any]) -> str:
     root = str(payload.get("path") or ".")
     callers = cast(list[dict[str, Any]], payload.get("callers") or [])
     grouped: dict[str, list[int]] = {}
+    guesses: dict[str, list[bool]] = {}
     for caller in callers:
         raw = caller.get("file")
         if not raw:
             continue
-        entry = grouped.setdefault(_mermaid_relpath(str(raw), root), [])
+        rel_path = _mermaid_relpath(str(raw), root)
+        entry = grouped.setdefault(rel_path, [])
+        guesses.setdefault(rel_path, []).append(is_uncertain_caller(caller))
         line_no = caller.get("line")
         if isinstance(line_no, int):
             entry.append(line_no)
@@ -1210,12 +1215,13 @@ def _render_blast_radius_mermaid(payload: dict[str, Any]) -> str:
         node = f"n{idx}"
         lines.append(f'  {node}["{_mermaid_label(rel)}"]')
         call_lines = sorted(grouped[rel])
-        if len(call_lines) == 1:
-            lines.append(f"  {node} -->|L{call_lines[0]}| target")
-        elif call_lines:
-            lines.append(f"  {node} -->|{len(call_lines)} calls| target")
-        else:
-            lines.append(f"  {node} --> target")
+        label = f"L{call_lines[0]}" if len(call_lines) == 1 else ""
+        if len(call_lines) > 1:
+            label = f"{len(call_lines)} calls"
+        if guessed := sum(guesses[rel]):
+            suffix = "uncertain" if guessed == len(guesses[rel]) else f", {guessed} uncertain"
+            label = f"{label}{'' if suffix.startswith(',') else ' '}{suffix}".strip()
+        lines.append(f"  {node} -->|{label}| target" if label else f"  {node} --> target")
     if not grouped:
         # Deliberately still TRAILING, and not swept into the leading banner above: this is the
         # advisory half of the split. The scan COMPLETED and genuinely found nothing, so the line
