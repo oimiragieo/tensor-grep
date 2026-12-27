@@ -484,6 +484,7 @@ def atomic_write_bytes_confined(
     expected_parent_identity: tuple[int, int] | None = None,
     expected_file_identity: tuple[int, int] | None = None,
     after_publish: Callable[[], None] | None = None,
+    running_program: bool = False,
 ) -> tuple[int, int]:
     """Publish authorized bytes; a borrowed POSIX parent must already exist and stays open."""
     if parent_fd is not None and os.name != "posix":
@@ -533,6 +534,7 @@ def atomic_write_bytes_confined(
         ("temp_ready", temp_ready),
         ("expected_parent_identity", expected_parent_identity),
         ("expected_file_identity", expected_file_identity),
+        ("running_program", running_program or None),
     ):
         if value is not None:
             options[name] = value

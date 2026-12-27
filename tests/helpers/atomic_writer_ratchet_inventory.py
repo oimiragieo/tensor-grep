@@ -222,6 +222,11 @@ _SANCTIONED_SITES: dict[tuple[str, str, str], str] = {
         "C5-F1: Windows atomic symlink publication under a pin_confined_directory-verified "
         "parent, re-running parent/leaf identity precheck before each retry attempt."
     ),
+    ("io/windows_publication.py", "_rename_when_free", "os.rename"): (
+        "For `replace_running`: moves the EXISTING tg.exe aside (Windows cannot replace a running program) and, if the "
+        "new file cannot take its name, back again. The new bytes are published by "
+        "`rename_open` through their held handle, not by this call."
+    ),
 }
 
 _EXPECTED_HELPER_BACKED = {
@@ -402,6 +407,7 @@ _EXPECTED_SANCTIONED = {
         "publish_restored_symlink",
         "tensor_grep.cli._index_lock.replace_with_retry",
     ),
+    ("io/windows_publication.py", "_rename_when_free", "os.rename"),
 }
 
 _EXPECTED_VIOLATING = {
