@@ -1238,8 +1238,8 @@ impl AstBackend {
 
 mod helpers;
 mod rewrite;
-pub(crate) use helpers::file_matches_language;
 use helpers::*;
+pub(crate) use helpers::{collect_source_files, file_matches_language};
 pub use helpers::{
     load_search_source_status, load_search_source_status_with_limit, resolve_language,
     AstSourceLoad,

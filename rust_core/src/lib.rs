@@ -97,7 +97,7 @@ pub mod structural_index;
 pub mod trusted_program;
 pub mod win_job;
 
-use crate::backend_ast::AstBackend;
+use crate::backend_ast::{collect_source_files, resolve_language, AstBackend};
 use crate::backend_cpu::CpuBackend;
 use arrow_array::Array;
 use arrow_array::StringArray;
@@ -212,6 +212,18 @@ fn read_mmap_to_arrow_chunked(
 
 fn rewrite_error(err: impl std::fmt::Display) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(format!("AST rewrite failed: {err}"))
+}
+
+/// The files an AST rewrite plan reads under each path, so a search can read the same ones.
+#[pyfunction]
+fn ast_source_files(paths: Vec<PathBuf>, lang: &str) -> PyResult<Vec<OsString>> {
+    let language = resolve_language(lang).map_err(rewrite_error)?;
+    let mut files = Vec::new();
+    for path in paths {
+        let found = collect_source_files(&path, language).map_err(rewrite_error)?;
+        files.extend(found.into_iter().map(python_search_path));
+    }
+    Ok(files)
 }
 
 /// Return native AST rewrite plan JSON through the PyO3 wheel extension.
@@ -594,6 +606,7 @@ fn rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_open_search_file_handle, m)?)?;
     m.add_function(wrap_pyfunction!(read_mmap_to_arrow, m)?)?;
     m.add_function(wrap_pyfunction!(read_mmap_to_arrow_chunked, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_source_files, m)?)?;
     m.add_function(wrap_pyfunction!(ast_rewrite_plan_json, m)?)?;
     m.add_function(wrap_pyfunction!(ast_rewrite_apply_json, m)?)?;
     m.add_function(wrap_pyfunction!(_literal_pattern_hint, m)?)?;
