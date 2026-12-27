@@ -837,7 +837,7 @@ _TEST_SHADOW_PENALTY = 2
 # reasons: SCOPE (the reported gap is JS/TS `index` + the symmetric Python `__init__`) AND
 # PRECISION -- adding "mod" would extend the accepted bare-specifier false-positive surface
 # documented on `_reverse_importer_extra_aliases` (below) to Rust as well.
-_DIRECTORY_INDEX_STEMS = frozenset({"index", "__init__"})
+_DIRECTORY_INDEX_STEMS = frozenset({"index", "__init__", "mod"})
 
 
 # opt10 #3 (deep-dive): on the callers/impact/refs paths, _build_context_pack_from_map's

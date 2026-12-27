@@ -552,7 +552,9 @@ def attach_importer_coverage(
             "language": "rust",
             "reason": "a local `use` path could not be resolved to a file",
             "files_affected": len(unresolved_rust),
-            "files_sample": unresolved_rust[:_SAMPLE_LIMIT],
+            "files_sample": [
+                _sample_name(Path(name), root) for name in unresolved_rust[:_SAMPLE_LIMIT]
+            ],
             "remediation": "Search the sampled files for the module name (tg search).",
             "affects_completeness": "when_empty",
         })

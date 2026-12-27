@@ -358,7 +358,7 @@ def _run_imports_pass(
         clock = time.monotonic
 
     resolve_cache: dict[
-        tuple[str, str, str, str, int, tuple[str, ...], bool, bool], dict[str, Any]
+        tuple[str, str, str, str, int, tuple[str, ...], bool, bool, int], dict[str, Any]
     ] = {}
     imports_deadline_hit = False
     imports_unsupported_files_hit = False
@@ -438,6 +438,8 @@ def _run_imports_pass(
                 names_key,
                 bool(raw_entry.get("dynamic", False)),
                 bool(raw_entry.get("dynamic_unresolved", False)),
+                # Rust `super::` depends on the inline `mod` the line sits in.
+                int(raw_entry.get("line", 0) or 0) if spec.language_id == "rust" else 0,
             )
             cached = resolve_cache.get(cache_key)
             if cached is not None:

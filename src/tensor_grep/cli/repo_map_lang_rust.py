@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_cache
 from tensor_grep.cli.repo_map_rust_modules import (
+    _remembered,
     _rust_code_only,
     _rust_declares_module,
     _rust_file_facts,
@@ -243,7 +244,23 @@ def _rust_partial_candidate_paths(
     return inferred_candidates
 
 
+# A `use` path starting with one of these cannot name an external crate.
+_RUST_LOCAL_HEADS = frozenset({"crate", "self", "super"})
+
+
 def _rust_module_candidates(
+    importer_path: Path,
+    module_name: str,
+    repo_root: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """`_rust_build_module_candidates`, built once per graph request."""
+    return _remembered(
+        ("candidates", str(importer_path), module_name, str(repo_root)),
+        lambda: _rust_build_module_candidates(importer_path, module_name, repo_root),
+    )
+
+
+def _rust_build_module_candidates(
     importer_path: Path,
     module_name: str,
     repo_root: Path | str | None = None,
@@ -343,8 +360,11 @@ def _rust_use_candidates(
     line: int = 0,
 ) -> list[dict[str, Any]]:
     """Files a `use` item names: the module itself, else the module declaring the item."""
-    path = module_name.split(" as ")[0].strip().removesuffix("::*").removesuffix("::self")
     importer = _self._resolved_input_path(importer_path)
+    if module_name.split("::")[0].strip() not in _RUST_LOCAL_HEADS:
+        return _rust_module_candidates(importer, module_name, repo_root)
+    path = module_name.split(" as ")[0].strip().removesuffix("::*").removesuffix("::self")
+    path = re.sub(r"\br#", "", path)
     if line and path.split("::")[0] in {"self", "super"}:
         code, scan = _rust_file_facts(importer)
         offset = sum(len(text) + 1 for text in code.split("\n")[: line - 1])
@@ -360,7 +380,7 @@ def _rust_use_candidates(
 
 def _rust_has_unresolved_local_use(path: Path, repo_root: Path | str | None = None) -> bool:
     return any(
-        entry["module"].split("::")[0] in {"crate", "self", "super"}
+        entry["module"].split("::")[0] in _RUST_LOCAL_HEADS
         and not _rust_use_candidates(path, entry["module"], repo_root, entry["line"])
         for entry in _rust_imports_with_lines(path)
     )
@@ -1117,10 +1137,11 @@ def _rust_imports_with_lines(path: Path) -> list[dict[str, Any]]:
         use_match = re.match(r"^\s*use\s+([^;]+);", line)
         if use_match:
             # One entry per brace item: each may live in a different module.
-            entries.extend(
-                {"module": item, "line": line_number}
-                for item in _self._flatten_rust_use_items(use_match.group(1))
-            )
+            expression = use_match.group(1).strip()
+            items = _self._flatten_rust_use_items(expression)
+            if any(item.split("::")[0].strip() not in _RUST_LOCAL_HEADS for item in items):
+                items = [expression]
+            entries.extend({"module": item, "line": line_number} for item in items)
     return entries
 
 

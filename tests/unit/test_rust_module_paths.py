@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from tensor_grep.cli import repo_map, session_resume_service, session_store
+from tensor_grep.cli import repo_map, repo_map_lang_rust, session_resume_service, session_store
 from tensor_grep.cli.repo_map_cache import request_graph_memo
 from tensor_grep.cli.symbols_cache import collect_content_receipts
 
@@ -744,6 +744,97 @@ def test_an_unresolved_local_import_leaves_an_empty_importers_answer_incomplete(
     importers = repo_map.build_file_importers(root / "src" / "billing.rs", root)
     assert importers["importer_files"] == []
     assert importers["result_incomplete"] is True
-    assert [gap["files_sample"] for gap in importers["resolution_gaps"]] == [
-        [str(root / "src" / "client.rs")]
-    ]
+    assert [gap["files_sample"] for gap in importers["resolution_gaps"]] == [["src/client.rs"]]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "use tracing::info;",
+        "use tracing::{info, warn};",
+        "use tracing::{self};",
+        "use tracing::*;",
+        "use serde::Serialize;",
+    ],
+)
+def test_an_external_crate_import_is_not_an_item_of_a_local_file(
+    tmp_path: Path, statement: str
+) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n[dependencies]\ntracing = "1"\nserde = "1"\n',
+        "src/lib.rs": "mod tracing;\nmod svc;\n",
+        "src/tracing.rs": "pub fn info() {}\n",
+        "src/svc/mod.rs": "mod h;\n",
+        "src/svc/serde.rs": "pub struct Serialize;\n",
+        "src/svc/h.rs": f"{statement}\n",
+    }
+    root = _crate(tmp_path, files)
+
+    imports = repo_map.build_file_imports(root / "src" / "svc" / "h.rs")
+    assert imports["resolved_files"] == []
+    assert imports["external_modules"] and imports["unresolved"] == []
+    for target in ("src/tracing.rs", "src/svc/serde.rs"):
+        edges = repo_map.build_file_importers(root / target, root)["importers"]
+        # A glob keeps the older 0.2 name-suffix guess; it never becomes a resolved edge.
+        guess = [0.2] if statement == "use tracing::*;" and target == "src/tracing.rs" else []
+        assert [edge["resolution_confidence"] for edge in edges] == guess
+
+
+@pytest.mark.parametrize("statement", ["use crate::billing::create;", "use crate::billing;"])
+def test_a_mod_rs_target_finds_its_importers(tmp_path: Path, statement: str) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "pub mod billing;\nmod client;\n",
+        "src/billing/mod.rs": "pub fn create() {}\n",
+        "src/client.rs": f"{statement}\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "src" / "billing" / "mod.rs", root)
+    assert importers["importer_files"] == [str(root / "src" / "client.rs")]
+
+
+@pytest.mark.parametrize("crate_root", ["lib.rs", "main.rs"])
+def test_a_crate_root_target_finds_its_item_importers(tmp_path: Path, crate_root: str) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        f"src/{crate_root}": "mod client;\npub fn create() {}\n",
+        "src/client.rs": "use crate::create;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    importers = repo_map.build_file_importers(root / "src" / crate_root, root)
+    assert importers["importer_files"] == [str(root / "src" / "client.rs")]
+
+
+def test_a_raw_identifier_module_resolves(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "mod r#type;\nmod client;\n",
+        "src/type.rs": "pub fn f() {}\n",
+        "src/client.rs": "use crate::r#type::f;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    imports = repo_map.build_file_imports(root / "src" / "client.rs")
+    assert imports["resolved_files"] == [str(root / "src" / "type.rs")]
+    importers = repo_map.build_file_importers(root / "src" / "type.rs", root)
+    assert importers["importer_files"] == [str(root / "src" / "client.rs")]
+
+
+def test_importers_resolves_each_import_path_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = "use crate::billing::create;\nuse crate::billing::other;\n"
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/client.rs": client})
+    built: list[tuple[str, str]] = []
+    real = repo_map_lang_rust._rust_build_module_candidates
+
+    def counting(importer: Path, module: str, repo_root: Any = None) -> Any:
+        built.append((str(importer), module))
+        return real(importer, module, repo_root)
+
+    monkeypatch.setattr(repo_map_lang_rust, "_rust_build_module_candidates", counting)
+    repo_map.build_file_importers(root / "src" / "billing.rs", root)
+
+    assert built and len(built) == len(set(built))

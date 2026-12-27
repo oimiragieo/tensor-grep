@@ -7,6 +7,7 @@ from typing import Any
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_fast_cache as _fast_cache
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
+from tensor_grep.cli.repo_map_cache import request_graph_memo
 from tensor_grep.cli.symbols_cache import collect_content_receipts
 
 
@@ -476,6 +477,8 @@ def _tier_reverse_importer_candidates(
     return sorted(candidates, key=lambda candidate: (_tier(candidate), candidate))
 
 
+# One memo per query, so each import is resolved once.
+@request_graph_memo()
 def build_file_importers_from_map(
     repo_map: dict[str, Any],
     file_path: str | _repo_map.Path,

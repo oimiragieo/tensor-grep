@@ -67,6 +67,9 @@ def _reverse_importer_extra_aliases(path: str) -> frozenset[str]:
     test_build_file_importers_bare_specifier_matches_local_directory_index_package.
     """
     current = _repo_map.Path(path)
+    # A Rust crate root is imported as `crate`, not by its file name.
+    if current.suffix.lower() == ".rs" and current.stem in {"lib", "main"}:
+        return frozenset({"crate"})
     if current.stem.lower() not in _repo_map._DIRECTORY_INDEX_STEMS:
         return frozenset()
     parts = [part.lower() for part in current.with_suffix("").parts]
