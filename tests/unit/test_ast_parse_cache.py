@@ -15,6 +15,7 @@ under concurrent daemon-style access.
 
 import ast
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -22,8 +23,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from tensor_grep.cli import symbols_cache
+from tensor_grep.cli import repo_map, symbols_cache
+from tensor_grep.cli import repo_map_coverage_gaps as coverage_gaps
 from tensor_grep.cli.repo_map import _cached_ast_parse, _python_imports_and_symbols
+from tensor_grep.cli.repo_map_fast_cache import clear_python_import_summary_cache
 
 
 def test_identical_source_is_parsed_once_and_shared() -> None:
@@ -272,3 +275,66 @@ def test_a_deadline_during_publication_keeps_the_published_symbol_cache(
     kept = generation.path.read_bytes() == published  # a bool: no database dump on failure
     assert kept
     assert generation.cache_status == "not-persisted: interrupted"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected", "parsed"),
+    [
+        ("from files import x\n", True, True),
+        ("from . import files\n", True, True),
+        ("from ..files import *\n", True, True),
+        ("from \\\n pkg.files \\\n import x\n", True, True),
+        # The parser normalises this ligature to "files", so the text alone cannot rule it out.
+        ("from \ufb01les import x\n", True, True),
+        ("from files import y\n", False, True),
+        ("from other import x\n", False, False),
+    ],
+)
+def test_import_check_only_skips_the_parse_when_the_module_is_never_named(
+    monkeypatch: pytest.MonkeyPatch, source: str, expected: bool, parsed: bool
+) -> None:
+    clear_python_import_summary_cache()
+    seen: list[str] = []
+    monkeypatch.setattr(
+        repo_map, "_cached_ast_parse", lambda text: seen.append(text) or ast.parse(text)
+    )
+    result = repo_map._python_file_imports_symbol_from_definition(
+        Path("user.py"), source, "x", str(Path("pkg") / "files.py")
+    )
+    assert (result, bool(seen)) == (expected, parsed)
+
+
+def test_import_check_finds_a_symbol_defined_in_a_package() -> None:
+    clear_python_import_summary_cache()
+    package = str(Path("pkg") / "__init__.py")
+    assert repo_map._python_file_imports_symbol_from_definition(
+        Path("user.py"), "from pkg import x\n", "x", package
+    )
+
+
+def test_coverage_check_reuses_the_symbol_cache_parse_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good, bad, bare = tmp_path / "good.py", tmp_path / "bad.py", tmp_path / "bare.py"
+    good.write_bytes(b"\xef\xbb\xbfdef f():\r\n    pass\r\n")
+    bad.write_text("def ok():\n    pass\ndef broken(:\n", encoding="utf-8")
+    bare.write_text("1 + 1\n", encoding="utf-8")
+    symbols_cache._PARSED_PYTHON_TEXTS.clear()
+    repo_map.build_repo_map(tmp_path)
+    assert repo_map.build_repo_map(tmp_path)["symbol_cache"]["hits"] == 3
+    seen: list[str] = []
+    real_parse = repo_map._cached_ast_parse
+    monkeypatch.setattr(
+        repo_map, "_cached_ast_parse", lambda text: seen.append(text) or real_parse(text)
+    )
+    coverage_gaps._clear_source_coverage_cache()
+    buckets = coverage_gaps._classify([good, bad, bare], tmp_path)
+    # An empty product is what a file that failed to parse also caches, so it proves nothing.
+    assert sorted(seen) == sorted(repo_map.lang_registry.read_source_text(p) for p in (bad, bare))
+    assert [key[0] for key in buckets] == ["syntax-error"]
+
+    # With `-W error` a file can stop parsing although its cache entry is still valid.
+    symbols_cache._PARSED_PYTHON_TEXTS.clear()
+    monkeypatch.setattr(sys, "warnoptions", ["error"])
+    assert repo_map.build_repo_map(tmp_path)["symbol_cache"]["hits"] == 3
+    assert not symbols_cache._PARSED_PYTHON_TEXTS

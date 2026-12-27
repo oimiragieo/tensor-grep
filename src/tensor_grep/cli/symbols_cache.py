@@ -227,6 +227,22 @@ def read_content_bytes(path: str | Path) -> bytes:
     return content
 
 
+# Digests of Python texts whose authenticated cache entry proves that they parsed.
+_PARSED_PYTHON_TEXTS: set[bytes] = set()
+
+
+def python_text_known_to_parse(text: str) -> bool:
+    """Whether a cache hit in this process already proved that exactly ``text`` parses."""
+    return hashlib.sha256(text.encode("utf-8")).digest() in _PARSED_PYTHON_TEXTS
+
+
+def _record_parsed_python(content: bytes) -> None:
+    if len(_PARSED_PYTHON_TEXTS) >= _MAX_ENTRIES:
+        _PARSED_PYTHON_TEXTS.clear()
+    text = lang_registry.decode_source_text(content)
+    _PARSED_PYTHON_TEXTS.add(hashlib.sha256(text.encode("utf-8")).digest())
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
@@ -517,6 +533,15 @@ class SymbolGeneration:
                 else:
                     self.hits += 1
                     self.files[str(path)] = (digest, key)
+                    # The Python extractor returns an empty product for a file that does not parse,
+                    # and the key binds the content and the interpreter version, but not `-W error`,
+                    # which can turn a warning into a syntax error.
+                    if (
+                        path.suffix.lower() == ".py"
+                        and (result[0] or result[1])
+                        and not sys.warnoptions
+                    ):
+                        _record_parsed_python(content)
                     return result
             self.misses += 1
             with lang_registry.source_snapshot(path, content, digest):
