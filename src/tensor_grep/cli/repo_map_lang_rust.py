@@ -22,6 +22,7 @@ from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_ca
 from tensor_grep.cli.repo_map_rust_modules import (
     _remembered,
     _rust_code_only,
+    _rust_declared_names,
     _rust_declares_module,
     _rust_file_facts,
     _rust_inline_at,
@@ -287,17 +288,18 @@ def _rust_build_module_candidates(
             "confidence": float(confidence),
         })
 
-    crate_entry = _rust_crate_root_for(normalized_importer, normalized_root)
-    # In a binary root `crate` is that binary, even with a library beside it.
-    bin_root = _rust_is_bin_root(normalized_importer)
-    if bin_root:
-        crate_entry = normalized_importer
-    if parts[0] == "crate" and crate_entry is not None:
-        _add_candidate(
-            _rust_module_tree_lookup(crate_entry, parts[1:], normalized_root),
-            ["mod-declaration"] if parts[1:] else [],
-            0.95,
-        )
+    crate_roots = _remembered(
+        ("crate_roots", str(normalized_importer), str(normalized_root)),
+        lambda: _rust_crate_roots_for(normalized_importer, normalized_root),
+    )
+    crate_entry = crate_roots[0] if crate_roots else None
+    if parts[0] == "crate" and crate_roots:
+        for crate_root_file in crate_roots:
+            _add_candidate(
+                _rust_module_tree_lookup(crate_root_file, parts[1:], normalized_root),
+                ["mod-declaration"] if parts[1:] else [],
+                0.95,
+            )
     elif normalized_root is not None:
         workspace_entry = _rust_workspace_entry_for_crate(parts[0], normalized_root)
         if workspace_entry is not None:
@@ -339,7 +341,7 @@ def _rust_build_module_candidates(
         if crate_root is not None:
             start = _self._resolved_input_path(crate_root)
         # A `src/bin` target does not own the files under `src/`.
-        if parts[1:] and not (bin_root and normalized_importer.parent != start):
+        if parts[1:] and (crate_entry is None or crate_entry.parent == start):
             base = _self._resolved_input_path(start.joinpath(*parts[1:]))
             for path in _rust_module_files(base):
                 _add_candidate(path, [], 1.0)
@@ -386,7 +388,8 @@ def _rust_join_use_lines(lines: list[str]) -> list[str]:
     joined = list(lines)
     index = 0
     while index < len(lines):
-        if re.match(r"\s*use\s[^;]*\{[^;]*$", lines[index].split("//")[0]):
+        code = lines[index].split("//")[0]
+        if ";" not in code and re.match(r"\s*use\s.*\{", code):
             for end in range(index + 1, len(lines)):
                 if ";" in lines[end].split("//")[0]:
                     parts = lines[index : end + 1]
@@ -424,19 +427,26 @@ def _rust_names_library(module_name: str, library: Path, repo_root: Path | str |
     return _rust_workspace_entry_for_crate(head, repo_root) == library
 
 
-def _rust_crate_root_for(importer: Path, repo_root: Path | None) -> Path | None:
-    """What `crate` names in ``importer``: main.rs for the modules only it declares."""
+def _rust_crate_roots_for(importer: Path, repo_root: Path | None) -> list[Path]:
+    """What `crate` names in ``importer``: every root whose modules include it, library first."""
+    if _rust_is_bin_root(importer):
+        return [importer]
     entry = _rust_crate_entry_for_path(importer)
-    if entry is None or entry.name != "lib.rs" or importer == entry:
-        return entry
-    main = entry.with_name("main.rs")
-    if not _rust_is_file(main):
-        return entry
-    in_main, in_lib = (
-        str(importer) in _rust_module_tree_for_entry(root, repo_root).values()
-        for root in (main, entry)
-    )
-    return main if in_main and not in_lib else entry
+    if entry is None or importer == entry:
+        return [] if entry is None else [entry]
+    roots = [entry, entry.with_name("main.rs")]
+    bin_dir = entry.parent / "bin"
+    if importer.is_relative_to(bin_dir):
+        name = Path(importer.relative_to(bin_dir).parts[0]).stem
+        roots.append(bin_dir / name / "main.rs")
+        roots += [bin_dir / file for file in sorted(_rust_declared_names(bin_dir).get(name, ()))]
+    owners = [
+        root
+        for root in dict.fromkeys(roots)
+        if _rust_is_file(root)
+        and str(importer) in _rust_module_tree_for_entry(root, repo_root).values()
+    ]
+    return owners or [entry]
 
 
 def _rust_use_candidates(
@@ -459,8 +469,10 @@ def _rust_use_candidates(
         if current == "self":
             return [{"path": str(importer), "provenance": [], "confidence": 1.0}]
         found = _rust_module_candidates(importer, current, repo_root)
-        if current != path and path.split("::")[0] not in _RUST_LOCAL_HEADS:
-            found = [c for c in found if "workspace-crate" in c["provenance"]]
+        if path.split("::")[0] not in _RUST_LOCAL_HEADS:
+            # A crate of that name wins over a local module of the same name.
+            crates = [c for c in found if "workspace-crate" in c["provenance"]]
+            found = crates if crates or current != path else found
         if found:
             return found
     return []

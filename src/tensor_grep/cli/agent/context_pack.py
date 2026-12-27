@@ -68,7 +68,9 @@ def _reverse_importer_extra_aliases(path: str) -> frozenset[str]:
     """
     current = _repo_map.Path(path)
     # A Rust crate root is imported as `crate`, not by its file name.
-    if current.suffix.lower() == ".rs" and current.stem in {"lib", "main"}:
+    if current.suffix.lower() == ".rs" and (
+        current.stem in {"lib", "main"} or current.parent.name == "bin"
+    ):
         return frozenset({"crate"})
     if current.stem.lower() not in _repo_map._DIRECTORY_INDEX_STEMS:
         return frozenset()

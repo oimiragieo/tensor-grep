@@ -568,13 +568,17 @@ def build_file_importers_from_map(
 
     if resolved_file.suffix.lower() == ".rs":
         # A library is imported by its crate name, which its file name does not carry.
-        named = {
-            current
+        heads_by_file = {
+            current: {name.split("::")[0].strip() for name in names}
             for current, names in imports_by_file.items()
-            if current.endswith(".rs")
-            and current != target_file
-            and any(_repo_map._rust_names_library(n, resolved_file, repo_root) for n in names)
+            if current.endswith(".rs") and current != target_file
         }
+        library_names = {
+            head
+            for head in set().union(*heads_by_file.values())
+            if _repo_map._rust_names_library(head, resolved_file, repo_root)
+        }
+        named = {current for current, heads in heads_by_file.items() if heads & library_names}
         prefiltered += sorted(named.difference(prefiltered))
 
     ceiling_hit = len(prefiltered) > _repo_map.CALLER_SCAN_FILE_CEILING

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -921,18 +922,32 @@ def test_the_symbol_cache_key_carries_the_extractor_version(
             ignore_policy=[],
         )
 
-    before = key()
+    def options() -> dict[str, Any]:
+        generation = symbols_cache.SymbolGeneration(
+            tmp_path,
+            scope=tmp_path,
+            max_bytes=1,
+            ignore_policy=[],
+            deadline=None,
+            persist_cache=False,
+        )
+        return generation._options(tmp_path / "a.rs")
+
+    before = key(), options()
     monkeypatch.setattr(symbols_cache, "_EXTRACTOR_VERSION", -1)
-    assert key() != before
+    assert key() != before[0]
+    assert options() != before[1]
 
 
-def test_a_workspace_member_named_like_a_local_module_wins_the_item_fallback(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize(
+    "statement",
+    ["use tracing::info;", "use tracing::*;", "use tracing::{self, info};", "use tracing;"],
+)
+def test_a_workspace_member_named_like_a_local_module_wins(tmp_path: Path, statement: str) -> None:
     files = {
         "Cargo.toml": '[workspace]\nmembers = ["app", "tracing"]\n',
         "app/Cargo.toml": '[package]\nname = "app"\n',
-        "app/src/lib.rs": "mod tracing;\nuse tracing::info;\n",
+        "app/src/lib.rs": f"mod tracing;\n{statement}\n",
         "app/src/tracing.rs": "pub fn other() {}\n",
         "tracing/Cargo.toml": '[package]\nname = "tracing"\n',
         "tracing/src/lib.rs": "pub fn info() {}\n",
@@ -941,6 +956,8 @@ def test_a_workspace_member_named_like_a_local_module_wins_the_item_fallback(
 
     local = repo_map.build_file_importers(root / "app" / "src" / "tracing.rs", root)
     assert [edge for edge in local["importers"] if edge["line"] == 2] == []
+    member = repo_map.build_file_importers(root / "tracing" / "src" / "lib.rs", root)
+    assert member["importer_files"] == [str(root / "app" / "src" / "lib.rs")]
 
 
 def test_crate_in_a_module_only_main_declares_is_the_binary(tmp_path: Path) -> None:
@@ -955,6 +972,74 @@ def test_crate_in_a_module_only_main_declares_is_the_binary(tmp_path: Path) -> N
     assert repo_map.build_file_importers(root / "src" / "lib.rs", root)["importer_files"] == []
     importers = repo_map.build_file_importers(root / "src" / "main.rs", root)
     assert importers["importer_files"] == [str(root / "src" / "cli.rs")]
+
+
+@pytest.mark.parametrize("beside", ["src/lib.rs", "src/main.rs"])
+@pytest.mark.parametrize(
+    ("bin_root", "module"),
+    [("src/bin/tool/main.rs", "src/bin/tool/args.rs"), ("src/bin/tool.rs", "src/bin/args.rs")],
+)
+def test_crate_in_a_module_of_a_src_bin_target_is_that_target(
+    tmp_path: Path, bin_root: str, module: str, beside: str
+) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        beside: "struct Opt;\nmod cfg;\n",
+        "src/cfg.rs": "\n",
+        bin_root: "mod args;\nstruct Opt;\n",
+        module: "use crate::Opt;\nuse crate::cfg;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    for other in (beside, "src/cfg.rs"):
+        found = repo_map.build_file_importers(root / other, root)["importer_files"]
+        assert str(root / module) not in found
+    importers = repo_map.build_file_importers(root / bin_root, root)
+    assert importers["importer_files"] == [str(root / module)]
+
+
+def test_crate_in_a_module_both_roots_declare_is_either_root(tmp_path: Path) -> None:
+    files = {
+        "Cargo.toml": '[package]\nname = "x"\n',
+        "src/lib.rs": "mod shared;\nstruct A;\n",
+        "src/main.rs": "mod shared;\nstruct A;\nfn main() {}\n",
+        "src/shared.rs": "use crate::A;\n",
+    }
+    root = _crate(tmp_path, files)
+
+    for name in ("lib.rs", "main.rs"):
+        importers = repo_map.build_file_importers(root / "src" / name, root)
+        assert importers["importer_files"] == [str(root / "src" / "shared.rs")]
+
+
+def test_a_library_name_is_looked_up_once_per_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = "".join(f"use my_app::billing::item{index};\n" for index in range(20))
+    root = _crate(tmp_path, {**_OWN_PACKAGE, "src/main.rs": client})
+    looked_up: list[str] = []
+    real = repo_map._rust_names_library
+
+    def counting(name: str, *args: Any) -> bool:
+        looked_up.append(name)
+        return real(name, *args)
+
+    monkeypatch.setattr(repo_map, "_rust_names_library", counting)
+    importers = repo_map.build_file_importers(root / "src" / "billing.rs", root)
+
+    assert importers["importer_files"] == [str(root / "src" / "main.rs")]
+    assert looked_up.count("my_app") == len(looked_up) == 1
+
+
+def test_hostile_use_groups_neither_crash_nor_stall(tmp_path: Path) -> None:
+    nested = "use crate" + "::{b" * 1100 + "}" * 1100 + ";\n"
+    root = _crate(tmp_path, {**_ITEM_CRATE, "src/client.rs": nested})
+    assert repo_map.build_file_imports(root / "src" / "client.rs")["resolved_files"] == []
+
+    line = "use " + "{" * 65536 + ";"  # the former pattern needed about 20 s of CPU
+    started = time.process_time()
+    assert repo_map._rust_join_use_lines([line]) == [line]
+    assert time.process_time() - started < 2
 
 
 def test_joining_use_lines_stays_linear_in_the_input() -> None:
