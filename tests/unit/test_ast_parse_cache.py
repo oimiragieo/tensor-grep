@@ -15,6 +15,7 @@ under concurrent daemon-style access.
 
 import ast
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -303,6 +304,14 @@ def test_import_check_only_skips_the_parse_when_the_module_is_never_named(
     assert (result, bool(seen)) == (expected, parsed)
 
 
+def test_import_check_finds_a_symbol_defined_in_a_package() -> None:
+    clear_python_import_summary_cache()
+    package = str(Path("pkg") / "__init__.py")
+    assert repo_map._python_file_imports_symbol_from_definition(
+        Path("user.py"), "from pkg import x\n", "x", package
+    )
+
+
 def test_coverage_check_reuses_the_symbol_cache_parse_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -323,3 +332,9 @@ def test_coverage_check_reuses_the_symbol_cache_parse_proof(
     # An empty product is what a file that failed to parse also caches, so it proves nothing.
     assert sorted(seen) == sorted(repo_map.lang_registry.read_source_text(p) for p in (bad, bare))
     assert [key[0] for key in buckets] == ["syntax-error"]
+
+    # With `-W error` a file can stop parsing although its cache entry is still valid.
+    symbols_cache._PARSED_PYTHON_TEXTS.clear()
+    monkeypatch.setattr(sys, "warnoptions", ["error"])
+    assert repo_map.build_repo_map(tmp_path)["symbol_cache"]["hits"] == 3
+    assert not symbols_cache._PARSED_PYTHON_TEXTS

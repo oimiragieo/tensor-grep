@@ -534,8 +534,13 @@ class SymbolGeneration:
                     self.hits += 1
                     self.files[str(path)] = (digest, key)
                     # The Python extractor returns an empty product for a file that does not parse,
-                    # and the key binds the content and the interpreter version.
-                    if path.suffix.lower() == ".py" and (result[0] or result[1]):
+                    # and the key binds the content and the interpreter version, but not `-W error`,
+                    # which can turn a warning into a syntax error.
+                    if (
+                        path.suffix.lower() == ".py"
+                        and (result[0] or result[1])
+                        and not sys.warnoptions
+                    ):
                         _record_parsed_python(content)
                     return result
             self.misses += 1
