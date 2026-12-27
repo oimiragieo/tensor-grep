@@ -989,28 +989,29 @@ def drop_unchanged(
 ) -> list[tuple[Path, Path, bool]]:
     """Leave alone what already matches, so that a file nobody changed cannot fail an undo.
 
-    ``False`` keeps everything. A mapping names the targets (``os.path.normcase``) to restore,
-    each with the SHA-256 it must still have; every other file is left alone. A named target
-    with other content is left alone too and is REMOVED from the mapping, which tells the caller.
+    ``False`` keeps everything. A mapping names the targets (``os.path.normcase``) to restore;
+    every other file is left alone. A named target that the checkpoint does not hold is REMOVED
+    from the mapping, which tells the caller; ``still_ours`` removes the ones that changed.
     """
     if only is False:
         return staged
     if isinstance(only, dict):
-        named = []
-        for pair in staged:
-            key = os.path.normcase(str(pair[1]))
-            if key in only and not _has_digest(pair[1], only[key]):
-                del only[key]
-            elif key in only:
-                named.append(pair)
+        staged = [pair for pair in staged if os.path.normcase(str(pair[1])) in only]
         for key in set(only) - {os.path.normcase(str(pair[1])) for pair in staged}:
-            del only[key]  # not in the checkpoint: nothing to restore it from
-        staged = named
+            del only[key]
     return [pair for pair in staged if not is_unchanged(pair[0], pair[1])]
 
 
-def _has_digest(path: Path, digest: bytes) -> bool:
-    try:
-        return hashlib.sha256(path.read_bytes()).digest() == digest
-    except OSError:
-        return False
+def still_ours(only: bool | dict[str, bytes], target: Path, prior: PriorContent | None) -> bool:
+    """Whether ``target``, as just read for its restore, holds the content the mapping names.
+
+    Always true without a mapping. A target that holds anything else (or is a link, or is gone)
+    is REMOVED from the mapping and must be left alone.
+    """
+    if not isinstance(only, dict):
+        return True
+    key = os.path.normcase(str(target))
+    ours = isinstance(prior, bytes) and hashlib.sha256(prior).digest() == only.get(key)
+    if not ours:
+        only.pop(key, None)
+    return ours

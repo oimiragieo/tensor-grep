@@ -273,3 +273,86 @@ def test_rollback_without_a_list_of_rewritten_files_claims_nothing(tmp_path: Pat
     assert source.read_bytes() == b"bar(1)\r\n"
     assert payload["rollback"]["performed"] is False
     assert payload["policy_result"]["action_taken"] == "rollback_unavailable"
+
+
+@requires_checkpoint_creation
+def test_rollback_keeps_a_save_made_while_other_files_are_written_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, source, _notes = _project(tmp_path)
+    other = project / "b.py"
+    other.write_bytes(b"foo(2)\r\n")
+    checkpoint = create_checkpoint(str(project))
+    source.write_bytes(b"bar(1)\r\n")
+    other.write_bytes(b"bar(2)\r\n")
+    publish = checkpoint_store.publish_restored_file
+    saved: list[Path] = []
+
+    def publish_while_someone_saves(root: Path, target: Path, *args: object, **kwargs: object):
+        if not saved:
+            saved.append(other if target.name == source.name else source)
+            saved[0].write_bytes(b"saved during the write-back\r\n")
+        return publish(root, target, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint_store, "publish_restored_file", publish_while_someone_saves)
+
+    payload, _exit_code = evaluate_apply_policy(
+        _applied(checkpoint, source, other),
+        _rollback_policy(tmp_path),
+        path=str(project),
+        run_command_fn=lambda *_args: dict(FAILED),
+    )
+
+    assert saved[0].read_bytes() == b"saved during the write-back\r\n"
+    assert payload["rollback"]["conflicts"] == [str(saved[0])]
+    assert payload["rollback"]["restored_files"] == 1
+    assert payload["policy_result"]["action_taken"] == "rollback_incomplete"
+
+
+def _git_project_with_ignored_file(tmp_path: Path) -> tuple[Path, Path]:
+    project, _source, _notes = _project(tmp_path)
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    (project / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
+    ignored = project / "ignored.py"
+    ignored.write_bytes(b"foo(3)\r\n")
+    return project, ignored
+
+
+@requires_checkpoint_creation
+def test_rollback_reports_a_rewritten_file_the_checkpoint_does_not_hold(tmp_path: Path) -> None:
+    project, ignored = _git_project_with_ignored_file(tmp_path)
+    checkpoint = create_checkpoint(str(project))
+    ignored.write_bytes(b"bar(3)\r\n")
+
+    payload, _exit_code = evaluate_apply_policy(
+        _applied(checkpoint, ignored),
+        _rollback_policy(tmp_path),
+        path=str(project),
+        run_command_fn=lambda *_args: dict(FAILED),
+    )
+
+    assert ignored.read_bytes() == b"bar(3)\r\n"
+    assert payload["rollback"]["conflicts"] == [str(ignored)]
+    assert payload["rollback"]["performed"] is False
+    assert payload["policy_result"]["action_taken"] == "rollback_incomplete"
+
+
+@requires_checkpoint_creation
+def test_rollback_ignores_an_unchanged_file_the_checkpoint_does_not_hold(tmp_path: Path) -> None:
+    project, ignored = _git_project_with_ignored_file(tmp_path)
+    checkpoint = create_checkpoint(str(project))
+    applied = _applied(checkpoint, ignored)
+    unchanged = _sha(ignored.read_bytes())
+    applied["plan"]["edits"][0].update(
+        planned_file_sha256=unchanged, expected_file_sha256=unchanged
+    )
+
+    payload, _exit_code = evaluate_apply_policy(
+        applied,
+        _rollback_policy(tmp_path),
+        path=str(project),
+        run_command_fn=lambda *_args: dict(FAILED),
+    )
+
+    assert "conflicts" not in payload["rollback"]
+    assert payload["policy_result"]["action_taken"] == "rollback"

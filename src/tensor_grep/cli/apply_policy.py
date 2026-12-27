@@ -964,8 +964,8 @@ def _rollback_summary(
     }
     if not applied:
         return summary
-    # undo_checkpoint compares each file with its digest again just before it writes, and takes
-    # out of `ours` what no longer matches.
+    # undo_checkpoint compares each file with its digest as it reads it for the restore, and
+    # takes out of `ours` what does not match or what the checkpoint does not hold.
     ours = {
         os.path.normcase(str(located)): digest
         for located, (_name, digest) in applied.items()
