@@ -56,6 +56,12 @@ class ContainmentUnavailableError(OSError):
     """The platform's supported containment primitive could not be established."""
 
 
+class ContainmentCleanupError(RuntimeError):
+    """The command ran, but its process-tree teardown could not be verified."""
+
+    cleanup_unverified = True
+
+
 def _win_api() -> Any:
     """kernel32/ntdll bindings with explicit 64-bit-safe prototypes (Windows only)."""
     from ctypes import wintypes
@@ -224,7 +230,7 @@ class Containment:
                 return 0
             except OSError:
                 return 1
-            return 1
+            return 0 if _only_zombies(self.pid) else 1
         with self._lock:
             if self._job is None:
                 return 0
@@ -241,6 +247,33 @@ class Containment:
         except OSError as exc:
             return [f"{what} failed: {exc}"]
         return []
+
+
+def _only_zombies(pgid: int) -> bool:
+    """Whether Linux ``/proc`` shows members of ``pgid`` and every one of them has finished.
+
+    A finished child stays in its group until its parent collects it, which a container's PID 1
+    may never do. ``False`` whenever that cannot be established. The scan is not atomic, so kill
+    the group first: a member could otherwise start another process while it runs.
+    """
+    found = False
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry.name}/stat", "rb") as stat:
+                    fields = stat.read().rpartition(b")")[2].split()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if int(fields[2]) == pgid:
+                # A zombie main thread whose other threads still run has not finished.
+                if fields[0] != b"Z" or int(fields[17]) > 1:
+                    return False
+                found = True
+    except OSError:
+        return False
+    return found
 
 
 def spawn_contained(
@@ -363,6 +396,7 @@ def run_contained_command(
     check: bool = False,
     require_full_tree: bool = False,
     decode_output: bool = True,
+    creationflags: int = 0,
 ) -> subprocess.CompletedProcess[Any]:
     """Run a bounded command with capped output and verified process-tree teardown."""
     timeout = max(float(timeout), 0.001)
@@ -381,11 +415,14 @@ def run_contained_command(
         text=False,
         cwd=cwd,
         env=env,
+        **({"creationflags": creationflags} if creationflags else {}),
     )
     if process.stdout is None or process.stderr is None:
         cleanup_errors = teardown_provider(process, containment, deadline=deadline)
         if cleanup_errors:
-            raise RuntimeError("process tree cleanup failed: " + "; ".join(cleanup_errors))
+            raise ContainmentCleanupError(
+                "process tree cleanup failed: " + "; ".join(cleanup_errors)
+            )
         raise RuntimeError("contained command did not expose captured output pipes")
     drains: list[_BoundedCommandOutput] = []
     try:
@@ -401,7 +438,9 @@ def run_contained_command(
             process, containment, drains, deadline, decode_output=decode_output
         )
         if cleanup_errors:
-            raise RuntimeError("process tree cleanup failed: " + "; ".join(cleanup_errors)) from exc
+            raise ContainmentCleanupError(
+                "process tree cleanup failed: " + "; ".join(cleanup_errors)
+            ) from exc
         raise subprocess.TimeoutExpired(
             argv,
             timeout,
@@ -412,19 +451,25 @@ def run_contained_command(
         _outputs, cleanup_errors = _cleanup_command_after_error(
             process, containment, drains, deadline, decode_output=decode_output
         )
+        note = "process tree cleanup after command failure: " + "; ".join(cleanup_errors)
         if cleanup_errors:
-            note = "process tree cleanup after command failure: " + "; ".join(cleanup_errors)
             add_note = getattr(exc, "add_note", None)
             if add_note is not None:
                 add_note(note)
             else:
                 exc.args = (*exc.args, note)
+            exc.cleanup_unverified = True  # type: ignore[attr-defined]
         if isinstance(exc, OSError):  # the child had started; callers must not read "not launched"
-            raise ChildProcessError(f"contained command failed after launch: {exc}") from exc
+            message = f"contained command failed after launch: {exc}"
+            failure = ChildProcessError(f"{message}; {note}" if cleanup_errors else message)
+            failure.cleanup_unverified = bool(cleanup_errors)  # type: ignore[attr-defined]
+            raise failure from exc
         raise
 
-    cleanup_errors = containment.kill()
-    cleanup_errors.extend(containment.survivors(deadline))
+    kill_errors = containment.kill()
+    cleanup_errors = containment.survivors(deadline)
+    if cleanup_errors:  # macOS refuses to signal a group that has just finished; that is no failure
+        cleanup_errors = [*kill_errors, *cleanup_errors]
     containment.release()
     outputs, drain_errors = _finish_command_output(drains, deadline, decode_output=decode_output)
     cleanup_errors.extend(drain_errors)
@@ -434,7 +479,7 @@ def run_contained_command(
     cleanup_errors.extend(close_errors)
     cleanup_errors.extend(f"pipe close abandoned ({name})" for name in abandoned)
     if cleanup_errors:
-        raise RuntimeError("process tree cleanup failed: " + "; ".join(cleanup_errors))
+        raise ContainmentCleanupError("process tree cleanup failed: " + "; ".join(cleanup_errors))
     result = subprocess.CompletedProcess(argv, process.returncode, outputs[0], outputs[1])
     if check:
         result.check_returncode()

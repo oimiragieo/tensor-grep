@@ -1259,7 +1259,7 @@ def test_run_policy_command_resolves_relative_executable_to_absolute(
 
         return _sp.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(apply_policy.subprocess, "run", _fake_run)
+    monkeypatch.setattr(apply_policy, "run_contained_command", _fake_run)
     result = apply_policy._run_policy_command("lint", "ruff check .", repo, timeout=10)
 
     assert captured["argv"][0] == fake_abs  # absolute, PATH-resolved — not a cwd search
@@ -1291,8 +1291,8 @@ def test_run_policy_command_rejects_repo_local_shadow_executable(
     )
     spawn_calls: list[list[str]] = []
     monkeypatch.setattr(
-        apply_policy.subprocess,
-        "run",
+        apply_policy,
+        "run_contained_command",
         lambda argv, **kwargs: spawn_calls.append(list(argv)),
     )
 
@@ -1334,7 +1334,7 @@ def test_run_policy_command_does_not_execute_planted_repo_local_cwd_shadow(
 
         return _sp.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(apply_policy.subprocess, "run", _fake_run)
+    monkeypatch.setattr(apply_policy, "run_contained_command", _fake_run)
 
     result = apply_policy._run_policy_command("test", "pytest --check", repo, timeout=10)
 
@@ -1371,7 +1371,7 @@ def test_run_policy_command_prefers_trusted_path_entry_over_cwd_shadow(
 
         return _sp.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(apply_policy.subprocess, "run", _fake_run)
+    monkeypatch.setattr(apply_policy, "run_contained_command", _fake_run)
 
     result = apply_policy._run_policy_command("test", "pytest --check", repo, timeout=10)
 
@@ -1444,7 +1444,7 @@ def test_run_policy_command_rejects_symlink_shadow_resolving_outside_cwd(
 
         return _sp.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(apply_policy.subprocess, "run", _fake_run)
+    monkeypatch.setattr(apply_policy, "run_contained_command", _fake_run)
 
     result = apply_policy._run_policy_command("test", "ruff --check", repo, timeout=10)
 
@@ -1478,8 +1478,8 @@ def test_run_policy_command_rejects_nested_repo_shadow_executable(
     )
     spawn_calls: list[list[str]] = []
     monkeypatch.setattr(
-        apply_policy.subprocess,
-        "run",
+        apply_policy,
+        "run_contained_command",
         lambda argv, **kwargs: spawn_calls.append(list(argv)),
     )
 
@@ -1509,8 +1509,8 @@ def test_run_policy_command_rejects_deeply_nested_repo_shadow_executable(
     )
     spawn_calls: list[list[str]] = []
     monkeypatch.setattr(
-        apply_policy.subprocess,
-        "run",
+        apply_policy,
+        "run_contained_command",
         lambda argv, **kwargs: spawn_calls.append(list(argv)),
     )
 
