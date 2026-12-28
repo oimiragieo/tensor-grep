@@ -889,7 +889,8 @@ fn only_temp_in(dir: &Path) -> std::path::PathBuf {
 #[cfg(windows)]
 fn inspect_preserving_temp(inspect: impl Fn(AtomicPublishStage, &Path, &Security)) {
     use std::os::windows::fs::OpenOptionsExt;
-    for protected in [true, false] {
+    // The share spelling takes the fallback rename, and its temp file is created over SMB.
+    for (protected, share) in [(true, false), (false, false), (true, true), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let granted = std::process::Command::new("icacls")
             .arg(dir.path())
@@ -897,7 +898,15 @@ fn inspect_preserving_temp(inspect: impl Fn(AtomicPublishStage, &Path, &Security
             .output()
             .unwrap();
         assert!(granted.status.success(), "icacls grant failed");
-        let path = dir.path().join("target");
+        let root = if share {
+            let Some(shared) = share_of(dir.path()) else {
+                continue;
+            };
+            shared
+        } else {
+            dir.path().to_path_buf()
+        };
+        let path = root.join("target");
         std::fs::write(&path, b"before").unwrap();
         if protected {
             let handle = std::fs::OpenOptions::new()
@@ -1051,4 +1060,167 @@ fn preserving_publication_refuses_a_target_missing_during_the_security_copy() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(names, ["target"]);
+}
+
+/// `dir` through this machine's administrative share. Where it cannot be reached: skipped on a
+/// developer's machine, a failure in CI.
+#[cfg(windows)]
+fn share_of(dir: &Path) -> Option<std::path::PathBuf> {
+    let (drive, rest) = dir.to_str().unwrap().split_once(':').unwrap();
+    let shared = std::path::PathBuf::from(format!(r"\\localhost\{drive}${rest}"));
+    if std::fs::metadata(&shared).is_ok() {
+        return Some(shared);
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "the administrative share is required in CI"
+    );
+    eprintln!("SKIPPED share case: the administrative share is not reachable");
+    None
+}
+
+/// A virus scanner holds a file for a moment; a share reports that as access denied.
+#[cfg(windows)]
+#[test]
+fn preserving_publication_retries_a_target_briefly_held_open_on_a_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(shared) = share_of(dir.path()) else {
+        return;
+    };
+    let path = shared.join("target");
+    std::fs::write(&path, b"before").unwrap();
+    // Released on the first retry, so no timing is involved.
+    let mut held = None;
+    AnchoredTarget::open(&path)
+        .unwrap()
+        .atomic_write_inner(
+            b"after",
+            |_| Ok(()),
+            true,
+            true,
+            false,
+            true,
+            |stage| {
+                if stage == AtomicPublishStage::Validated {
+                    held = Some(std::fs::File::open(&path)?);
+                } else if stage == AtomicPublishStage::Retry {
+                    held.take();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"after");
+}
+
+/// The target is exchanged while the rename is being retried: the new one is left alone.
+#[cfg(windows)]
+#[test]
+fn a_target_swapped_between_retries_is_refused_on_a_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(shared) = share_of(dir.path()) else {
+        return;
+    };
+    let path = shared.join("target");
+    std::fs::write(&path, b"before").unwrap();
+    let mut held = None;
+    let error = AnchoredTarget::open(&path)
+        .unwrap()
+        .atomic_write_inner(
+            b"after",
+            |_| Ok(()),
+            true,
+            true,
+            false,
+            true,
+            |stage| {
+                if stage == AtomicPublishStage::Validated {
+                    held = Some(std::fs::File::open(&path)?);
+                } else if stage == AtomicPublishStage::Retry && held.is_some() {
+                    std::fs::rename(&path, shared.join("moved"))?;
+                    std::fs::write(&path, b"other")?;
+                    held.take();
+                }
+                Ok(())
+            },
+        )
+        .expect_err("the target changed");
+    assert!(!error.published, "{error}");
+    assert!(
+        format!("{:#}", error.error).contains("changed target identity"),
+        "{:#}",
+        error.error
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"other");
+}
+
+/// The rename happened but was reported as failed: the new file must not be cleaned up.
+#[cfg(windows)]
+#[test]
+fn a_rename_that_happened_despite_an_error_is_reported_as_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    std::fs::write(&path, b"before").unwrap();
+    let error = AnchoredTarget::open(&path)
+        .unwrap()
+        .atomic_write_inner(
+            b"after",
+            |_| Ok(()),
+            true,
+            true,
+            false,
+            true,
+            |stage| {
+                if stage == AtomicPublishStage::Renamed {
+                    anyhow::bail!("the reply was lost");
+                }
+                Ok(())
+            },
+        )
+        .expect_err("the hook fails the publication");
+    assert!(error.published, "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"after");
+}
+
+/// A server may report one identity for every file: that alone does not mean published.
+#[cfg(windows)]
+#[test]
+fn a_matching_identity_is_not_published_while_the_temp_name_remains() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    std::fs::write(&path, b"before").unwrap();
+    let error = AnchoredTarget::open(&path)
+        .unwrap()
+        .atomic_write_inner(
+            b"after",
+            |_| Ok(()),
+            true,
+            true,
+            false,
+            true,
+            |stage| {
+                if stage == AtomicPublishStage::Validated {
+                    // The target and the temp file now share an identity; nothing was renamed.
+                    std::fs::remove_file(&path)?;
+                    std::fs::hard_link(only_temp_in(dir.path()), &path)?;
+                    anyhow::bail!("the rename failed");
+                }
+                Ok(())
+            },
+        )
+        .expect_err("the hook fails the publication");
+    assert!(!error.published, "{error}");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_leftover_temp_message_names_both_places() {
+    let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+    let message =
+        super::windows::leftover_temp(Path::new("the-temp"), Path::new("the-target"), &missing);
+    assert!(message.contains("the-temp"), "{message}");
+    assert!(
+        message.contains("may be there or already at the-target"),
+        "{message}"
+    );
 }
