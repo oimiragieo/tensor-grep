@@ -243,6 +243,7 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
     named = {str(step.get("name")): step for step in named_steps}
     required = (
         "Checkout publisher source",
+        "Verify checkout matches the release commit",
         "Install uv",
         "Setup Python",
         "Download native release front doors",
@@ -277,6 +278,12 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
         errors.append("CI release publisher steps must equal the sealed sequence")
     if errors:
         return errors
+
+    if named["Verify checkout matches the release commit"] != {
+        "name": "Verify checkout matches the release commit",
+        "run": 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
+    }:
+        errors.append("CI release publisher must publish only the commit that CI tested")
 
     runs = {name: str(step.get("run", "")) for name, step in named.items()}
     setup_actions = {

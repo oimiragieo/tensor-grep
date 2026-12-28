@@ -18,6 +18,7 @@ validate_ci_release_security_contract = importlib.import_module(
 def _workflow() -> dict[str, object]:
     step_names = [
         "Checkout publisher source",
+        "Verify checkout matches the release commit",
         "Install uv",
         "Setup Python",
         "Download native release front doors",
@@ -40,6 +41,7 @@ def _workflow() -> dict[str, object]:
     ]
     steps: list[dict[str, object]] = [{"name": name, "run": "true"} for name in step_names]
     runs = {
+        "Verify checkout matches the release commit": 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
         "Setup Python": "uv python install 3.12",
         "Install cargo-cyclonedx": "cargo install --locked cargo-cyclonedx --version 0.5.10",
         "Generate Rust SBOM": """uv run --no-project --python 3.12 -- python scripts/generate_release_rust_sbom.py \\
@@ -200,6 +202,15 @@ def _step(workflow: dict[str, object], name: str) -> dict[str, object]:
 
 def test_release_security_contract_accepts_complete_security_spine() -> None:
     assert _errors(_workflow()) == []
+
+
+@pytest.mark.parametrize(
+    "change", [{"run": "true"}, {"shell": "bash {0} || true"}, {"working-directory": "other"}]
+)
+def test_release_security_contract_requires_the_tested_commit(change: dict[str, str]) -> None:
+    workflow = _workflow()
+    _step(workflow, "Verify checkout matches the release commit").update(change)
+    assert any("commit that CI tested" in error for error in _errors(workflow))
 
 
 @pytest.mark.parametrize("permission", ["contents", "id-token", "attestations"])
