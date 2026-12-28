@@ -55,6 +55,7 @@ ignore = "0.4.25"
 # to a direct dependency for the native-search JSON emitter's rg-parity `bytes` (base64) fallback
 # (task #266), so no new crate/version enters the dependency graph.
 base64 = "0.22.1"
+encoding_rs_io = "0.1.8"
 grep-cli = "0.1.12"
 grep-matcher = "0.1.8"
 grep-printer = { version = "0.3.1", features = ["serde"] }

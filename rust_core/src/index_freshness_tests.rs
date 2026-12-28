@@ -445,7 +445,7 @@ fn test_c3_f25_indexed_search_matches_lossy_utf8_identically_to_full_scan() {
         let mut expected = Vec::new();
         for path in &scan_files {
             let (file_matches, _) =
-                query::collect_matches(path, None, &matcher, &binary_matcher).unwrap();
+                query::collect_matches(path, None, false, &matcher, &binary_matcher).unwrap();
             for m in file_matches {
                 expected.push((m.file, m.line, m.text));
             }

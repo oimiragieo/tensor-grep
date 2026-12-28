@@ -1963,6 +1963,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "cudarc",
+ "encoding_rs_io",
  "getrandom 0.4.3",
  "grep-cli",
  "grep-matcher",

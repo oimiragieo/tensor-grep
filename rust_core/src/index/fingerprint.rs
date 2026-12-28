@@ -3,6 +3,7 @@ use super::{
     relativize_entry, FileTrigramHits, MAX_INDEXED_FILE_BYTES, TREE_FINGERPRINT_TOP_LEVEL_CAP,
     TRIGRAM_LEN,
 };
+use crate::native_search::binary::{bom_decoded, has_bom};
 use anyhow::{Context, Result};
 use memmap2::MmapOptions;
 use sha2::{Digest, Sha256};
@@ -145,6 +146,16 @@ pub(crate) fn compute_tree_fingerprint(canonical_root: &Path, no_ignore: bool) -
 }
 
 fn extract_trigrams_from_bytes(bytes: &[u8]) -> FileTrigramHits {
+    // Postings and their line numbers come from the text `collect_matches` reads.
+    let mut decoded = Vec::new();
+    let bytes = if has_bom(bytes) {
+        bom_decoded(bytes)
+            .read_to_end(&mut decoded)
+            .expect("decoding bytes in memory cannot fail");
+        &decoded[..]
+    } else {
+        bytes
+    };
     let mut trigrams = Vec::new();
     let mut seen = HashSet::new();
     for (line_num, line) in (1_u32..).zip(bytes.split(|&b| b == b'\n')) {

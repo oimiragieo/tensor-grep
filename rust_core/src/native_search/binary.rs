@@ -3,6 +3,7 @@ use super::{
     BINARY_DETECTION_PREFIX_BYTES,
 };
 use anyhow::{Context, Result};
+use encoding_rs_io::{DecodeReaderBytes, DecodeReaderBytesBuilder};
 use grep_matcher::Matcher as _;
 use grep_regex::RegexMatcher;
 use grep_searcher::sinks::Bytes;
@@ -14,6 +15,24 @@ pub(super) const MAX_BINARY_PROBE_BYTES: u64 = 64 * 1024 * 1024;
 fn open_binary_candidate(path: &Path) -> Result<std::fs::File> {
     crate::search_file_open::open_native_search_file(path)
         .with_context(|| format!("failed to open binary candidate {}", path.display()))
+}
+
+/// Reads a file with a byte order mark as UTF-8 and passes other bytes through. These are
+/// grep-searcher's decoder settings, so an index sees the text a search without one sees.
+pub(crate) fn bom_decoded<R: std::io::Read>(reader: R) -> DecodeReaderBytes<R, Vec<u8>> {
+    DecodeReaderBytesBuilder::new()
+        .utf8_passthru(true)
+        .strip_bom(true)
+        .bom_override(true)
+        .bom_sniffing(true)
+        .build(reader)
+}
+
+/// The byte order marks `bom_decoded` acts on: UTF-8, UTF-16 LE and UTF-16 BE.
+pub(crate) fn has_bom(prefix: &[u8]) -> bool {
+    prefix.starts_with(b"\xEF\xBB\xBF")
+        || prefix.starts_with(b"\xFF\xFE")
+        || prefix.starts_with(b"\xFE\xFF")
 }
 
 pub(crate) fn index_binary_matcher(
@@ -33,7 +52,7 @@ pub(crate) fn first_binary_nul_offset(path: &Path) -> Result<Option<u64>> {
     use std::io::Read;
 
     let mut prefix = Vec::with_capacity(BINARY_DETECTION_PREFIX_BYTES);
-    open_binary_candidate(path)?
+    bom_decoded(open_binary_candidate(path)?)
         .take(BINARY_DETECTION_PREFIX_BYTES as u64)
         .read_to_end(&mut prefix)
         .with_context(|| format!("failed to read binary candidate {}", path.display()))?;

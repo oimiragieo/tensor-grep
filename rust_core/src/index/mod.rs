@@ -194,7 +194,8 @@ const INDEX_MAGIC: &[u8; 4] = b"TGI\x00";
 // Bumped 8 -> 9 (C5-F10): persist per-file 256-bit SHA-256 `content_hash` on every `FileEntry`
 // so metadata-preserving swaps on nested/unsampled files invalidate and reindex cleanly.
 // Previous bump 7 -> 8 (C3-F1): persist per-sampled-file content hashes after postings.
-pub const INDEX_FORMAT_VERSION: u8 = 9;
+// Bumped 9 -> 10: postings of a file with a byte order mark come from its decoded text.
+pub const INDEX_FORMAT_VERSION: u8 = 10;
 
 mod codec;
 use codec::*;
