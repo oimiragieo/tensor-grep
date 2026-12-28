@@ -302,8 +302,8 @@ def test_run_policy_command_rejects_extended_length_prefix_shadow_inside_repo(
 
     spawn_calls: list[list[str]] = []
     monkeypatch.setattr(
-        apply_policy.subprocess,
-        "run",
+        apply_policy,
+        "run_contained_command",
         lambda argv, **kwargs: spawn_calls.append(list(argv)),
     )
 
@@ -348,8 +348,8 @@ def test_run_policy_command_rejects_junction_alias_shadow_inside_repo(
     )
     spawn_calls: list[list[str]] = []
     monkeypatch.setattr(
-        apply_policy.subprocess,
-        "run",
+        apply_policy,
+        "run_contained_command",
         lambda argv, **kwargs: spawn_calls.append(list(argv)),
     )
 
@@ -400,7 +400,7 @@ def test_run_policy_command_allows_junction_alias_that_resolves_outside_repo(
 
         return _sp.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(apply_policy.subprocess, "run", _fake_run)
+    monkeypatch.setattr(apply_policy, "run_contained_command", _fake_run)
 
     result = apply_policy._run_policy_command("lint", "ruff check .", repo, timeout=10)
 
@@ -447,8 +447,8 @@ def test_run_policy_command_rejects_8dot3_alias_shadow_inside_repo(
     )
     spawn_calls: list[list[str]] = []
     monkeypatch.setattr(
-        apply_policy.subprocess,
-        "run",
+        apply_policy,
+        "run_contained_command",
         lambda argv, **kwargs: spawn_calls.append(list(argv)),
     )
 
@@ -480,8 +480,8 @@ def test_run_policy_command_denies_when_exec_parent_canonicalization_fails(
     monkeypatch.setattr(trusted_paths, "_canonicalize_exec_parent", lambda executable_path: None)
     spawn_calls: list[list[str]] = []
     monkeypatch.setattr(
-        apply_policy.subprocess,
-        "run",
+        apply_policy,
+        "run_contained_command",
         lambda argv, **kwargs: spawn_calls.append(list(argv)),
     )
 
@@ -552,8 +552,8 @@ def test_run_policy_command_rejects_unc_admin_share_shadow_inside_repo(
     )
     spawn_calls: list[list[str]] = []
     monkeypatch.setattr(
-        apply_policy.subprocess,
-        "run",
+        apply_policy,
+        "run_contained_command",
         lambda argv, **kwargs: spawn_calls.append(list(argv)),
     )
 
@@ -589,8 +589,8 @@ def test_run_policy_command_rejects_unc_share_even_when_outside_repo(
     )
     spawn_calls: list[list[str]] = []
     monkeypatch.setattr(
-        apply_policy.subprocess,
-        "run",
+        apply_policy,
+        "run_contained_command",
         lambda argv, **kwargs: spawn_calls.append(list(argv)),
     )
 
@@ -633,7 +633,7 @@ def test_run_policy_command_allows_local_drive_letter_tool_not_flagged_as_unc(
 
             return _sp.CompletedProcess(argv, 0, "", "")
 
-        monkeypatch.setattr(apply_policy.subprocess, "run", _fake_run)
+        monkeypatch.setattr(apply_policy, "run_contained_command", _fake_run)
 
         result = apply_policy._run_policy_command("lint", "ruff check .", repo, timeout=10)
 

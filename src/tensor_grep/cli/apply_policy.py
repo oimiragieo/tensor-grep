@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from tensor_grep.cli.checkpoint_store import undo_checkpoint
+from tensor_grep.cli.process_containment import run_contained_command
 from tensor_grep.cli.rustup_proxy import _which_in_dir
 from tensor_grep.io.executable_paths import batch_argument_refusal
 from tensor_grep.io.trusted_paths import (
@@ -106,6 +107,7 @@ CommandRunner = Callable[[str, str, Path, int], dict[str, object]]
 ScanRunner = Callable[[RulesetScanPolicy, Path, Path], dict[str, object]]
 
 _FAILURE_ACTIONS = {"rollback", "warn", "fail"}
+_MAX_TIMEOUT_SECONDS = 86_400  # far larger values overflow the OS wait calls
 _getcwd = os.getcwd  # seam: tests stand in for a deleted current directory
 
 
@@ -135,6 +137,11 @@ def _coerce_optional_string(
 def _coerce_positive_int(value: object, *, field: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise _policy_validation_error({"field": field, "message": "must be a positive integer"})
+    if value > _MAX_TIMEOUT_SECONDS:
+        raise _policy_validation_error({
+            "field": field,
+            "message": f"must be at most {_MAX_TIMEOUT_SECONDS}",
+        })
     return value
 
 
@@ -373,12 +380,15 @@ def _command_result(
     detail: str,
     exit_code: int | None = None,
     timed_out: bool = False,
+    cleanup_verified: bool = True,
 ) -> dict[str, object]:
     payload: dict[str, object] = {"passed": passed, "detail": detail}
     if exit_code is not None:
         payload["exit_code"] = exit_code
     if timed_out:
         payload["timed_out"] = True
+    if not cleanup_verified:
+        payload["cleanup_verified"] = False
     return payload
 
 
@@ -761,18 +771,13 @@ def _run_policy_command(
     # repo. Do not "fix" this by adding a sentinel.
     argv = [str(resolved_path), *argv[1:]]
 
+    # The runner takes its cleanup slice, min(2s, budget / 5), out of the budget it is given;
+    # add it back so the command still gets the whole configured timeout.
     try:
-        completed = subprocess.run(
+        completed = run_contained_command(
             argv,
-            shell=False,
+            timeout=timeout + min(2.0, timeout / 4),
             cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
     except subprocess.TimeoutExpired:
@@ -781,10 +786,27 @@ def _run_policy_command(
             detail=f"Command timed out after {timeout}s.",
             timed_out=True,
         )
+    except ChildProcessError as exc:  # it had started; must precede its base class, OSError
+        return _command_result(
+            passed=False,
+            detail=f"{name} command: {exc}",
+            cleanup_verified=not getattr(exc, "cleanup_unverified", False),
+        )
     except OSError as exc:
         return _command_result(
             passed=False,
             detail=f"{name} command failed to start: {exc}",
+        )
+    except (RuntimeError, ValueError) as exc:
+        # Unverified teardown, or an argument the OS cannot take (a NUL character, for example).
+        # A failed check, not an exception, so on_failure applies.
+        timed_out = isinstance(exc.__cause__, subprocess.TimeoutExpired)
+        prefix = f"Command timed out after {timeout}s" if timed_out else f"{name} command failed"
+        return _command_result(
+            passed=False,
+            detail=f"{prefix}: {exc}",
+            timed_out=timed_out,
+            cleanup_verified=not getattr(exc, "cleanup_unverified", False),
         )
 
     if completed.returncode == 0:
@@ -794,8 +816,9 @@ def _run_policy_command(
         passed=False,
         detail=_summarize_command_output(
             name,
-            completed.stdout or "",
-            completed.stderr or "",
+            # Universal newlines, as a text-mode capture produces.
+            completed.stdout.replace("\r\n", "\n").replace("\r", "\n"),
+            completed.stderr.replace("\r\n", "\n").replace("\r", "\n"),
             completed.returncode,
         ),
         exit_code=completed.returncode,
@@ -887,6 +910,8 @@ def _check_row(name: str, result: dict[str, object]) -> dict[str, object]:
         payload["exit_code"] = result["exit_code"]
     if result.get("timed_out"):
         payload["timed_out"] = True
+    if result.get("cleanup_verified") is False:
+        payload["cleanup_verified"] = False
     return payload
 
 
@@ -1064,6 +1089,8 @@ def evaluate_apply_policy(
                 break
         if any(result.get("timed_out") for result in per_file_results):
             aggregate["timed_out"] = True
+        if any(result.get("cleanup_verified") is False for result in per_file_results):
+            aggregate["cleanup_verified"] = False
         return run_and_record(name, aggregate, top_level_key=top_level_key)
 
     if policy.lint_cmd is not None:

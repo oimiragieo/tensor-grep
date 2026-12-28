@@ -183,22 +183,13 @@ def run_contained_worker(
         cleanup_end = time.monotonic() + _CLEANUP_GRACE_SECONDS
         if not cancelled:
             cleanup_end = min(cleanup_end, deadline_end + _CLEANUP_GRACE_SECONDS)
-        if timed_out or cancelled or output_overflow.is_set():
-            tree_errors.extend(containment.kill())
-            if process.poll() is None:
-                try:
-                    process.kill()
-                except OSError as exc:
-                    tree_errors.append(f"direct worker kill failed: {exc}")
-        else:
-            initial_survivors = containment.survivors(time.monotonic())
-            if initial_survivors:
-                tree_errors.extend(containment.kill())
-                if process.poll() is None:
-                    try:
-                        process.kill()
-                    except OSError as exc:
-                        tree_errors.append(f"direct worker kill failed: {exc}")
+        # Always kill first: a survivor query can miss a process that is just being started.
+        tree_errors.extend(containment.kill())
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError as exc:
+                tree_errors.append(f"direct worker kill failed: {exc}")
 
         if process.poll() is None:
             try:

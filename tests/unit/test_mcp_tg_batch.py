@@ -734,16 +734,7 @@ def test_cleanup_failure_is_visible_and_keeps_the_global_slot(tmp_path, monkeypa
 
     def failed_survivor_check(argv, **kwargs):
         process, containment = real_spawn(argv, **kwargs)
-        real_survivors = containment.survivors
-        calls = 0
-
-        def report_unverified(deadline):
-            nonlocal calls
-            calls += 1
-            result = real_survivors(deadline)
-            return result if calls == 1 else ["injected survivor verification failure"]
-
-        containment.survivors = report_unverified
+        containment.survivors = lambda deadline: ["injected survivor verification failure"]
         return process, containment
 
     monkeypatch.setattr(mcp_batch_supervisor, "spawn_contained", failed_survivor_check)
