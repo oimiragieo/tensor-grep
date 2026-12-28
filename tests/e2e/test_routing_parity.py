@@ -898,7 +898,7 @@ def test_native_run_matches_each_scaffold_invalid_snippet_only(tmp_path: Path):
             result = run_command(
                 "native", ["run", "--lang", language, "-p", pattern, str(fixture), "--json"]
             )
-            if language not in {"python", "javascript", "typescript", "rust"}:
+            if language not in {"python", "javascript", "typescript", "tsx", "rust"}:
                 assert result.returncode == 2
                 assert result.stdout == ""
                 assert result.stderr == f"Error: Unsupported language: {language}\n"

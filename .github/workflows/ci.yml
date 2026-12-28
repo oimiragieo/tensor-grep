@@ -1223,6 +1223,15 @@ jobs:
           fi
           python -m pytest tests/unit/test_producer_envelope_parity.py -v --tb=short -p no:cacheprovider
 
+      # `test-python` does not build `tg` first, so many of these tests are skipped there.
+      - name: Run the remaining e2e suites with the compiled tg (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -q -e ".[dev,ast]" ast-grep-cli==0.41.1
+          python -m pytest tests/e2e --ignore-glob='tests/e2e/test_native_*.py' -m "not eval" --maxfail=0 --tb=short -rs -p no:cacheprovider
+
   test-gpu-linux:
     name: test-gpu-nvidia (ubuntu-latest, cuDF)
     needs: [smoke, changes]
