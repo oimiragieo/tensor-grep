@@ -14,6 +14,7 @@ import re
 import sys
 import time
 from collections.abc import Iterator, Mapping
+from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -1104,18 +1105,16 @@ def _collect_python_return_type_advisory_hints(
         return []
 
     matched_lines_by_file: dict[str, set[int]] = {}
-    for match in result.matches:
+    for file, run in groupby(result.matches, key=lambda m: m.file):  # one resolve per run
         if time.monotonic() >= deadline:
             return []
-        if match.file:
-            norm = os.path.normcase(os.path.abspath(match.file))
-            matched_lines_by_file.setdefault(norm, set()).add(match.line_number)
+        if file:
+            norm = os.path.normcase(os.path.abspath(file))
+            matched_lines_by_file.setdefault(norm, set()).update(m.line_number for m in run)
 
     def _iter_advisory_files() -> Iterator[str]:
         yield from result.matched_file_paths
-        for m in result.matches:
-            if m.file:
-                yield m.file
+        yield from dict.fromkeys(m.file for m in result.matches if m.file)
         if candidate_files is not None:
             yield from candidate_files
             return

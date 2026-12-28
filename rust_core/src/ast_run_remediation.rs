@@ -155,6 +155,10 @@ fn source_has_unmatched_typed_def(
     matched_lines: Option<&HashSet<usize>>,
     target_name: Option<&str>,
 ) -> bool {
+    // Python writes a return annotation only as `->`, so without it there is none to find.
+    if !source.contains("->") {
+        return false;
+    }
     let Some(tree) = parser.parse(source, None) else {
         return false;
     };
@@ -189,8 +193,8 @@ fn collect_python_return_type_advisory_hints<'a>(
     pattern: &str,
     search_path: &str,
     matched_locations: impl Iterator<Item = (&'a Path, usize)>,
+    deadline: Instant,
 ) -> Vec<String> {
-    let deadline = Instant::now() + MAX_ADVISORY_DURATION;
     let lang_norm = lang.trim().to_ascii_lowercase();
     if selector == Some("function_definition")
         || (lang_norm != "py" && lang_norm != "python")
@@ -203,7 +207,10 @@ fn collect_python_return_type_advisory_hints<'a>(
     let target_name = extract_python_def_target_name(pattern);
     let mut matched_lines_by_file: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
     let mut matched_files: Vec<PathBuf> = Vec::new();
-    for (file, line) in matched_locations {
+    // A path is resolved and hashed once per run of matches in one file, not once per match:
+    // 50,000 matches spent the advisory's time budget here.
+    let mut locations = matched_locations.peekable();
+    while let Some((file, line)) = locations.next() {
         if Instant::now() >= deadline {
             return Vec::new();
         }
@@ -211,7 +218,14 @@ fn collect_python_return_type_advisory_hints<'a>(
         if !matched_lines_by_file.contains_key(&norm) {
             matched_files.push(file.to_path_buf());
         }
-        matched_lines_by_file.entry(norm).or_default().insert(line);
+        let lines = matched_lines_by_file.entry(norm).or_default();
+        lines.insert(line);
+        // Equal bytes are the same file; `Path`'s `==` would walk every component.
+        while let Some((_, line)) =
+            locations.next_if(|(next, _)| next.as_os_str() == file.as_os_str())
+        {
+            lines.insert(line);
+        }
     }
 
     let mut parser = tree_sitter::Parser::new();
@@ -314,6 +328,7 @@ pub fn python_return_type_advisory_for_json(
         pattern,
         search_path,
         matches.iter().map(|m| (Path::new(&m.file), m.line)),
+        Instant::now() + MAX_ADVISORY_DURATION,
     )
 }
 
@@ -332,6 +347,7 @@ pub fn emit_python_return_type_advisory_for_cli(
         matches
             .iter()
             .flat_map(|fm| fm.matches.iter().map(move |m| (fm.file.as_path(), m.line))),
+        Instant::now() + MAX_ADVISORY_DURATION,
     );
     for hint in hints {
         eprintln!("advisory_hints: {hint}");
@@ -362,7 +378,7 @@ mod tests {
 
     use super::{
         collect_python_return_type_advisory_hints, extract_python_def_target_name, hints,
-        MAX_ADVISORY_FILE_BYTES,
+        MAX_ADVISORY_FILES, MAX_ADVISORY_FILE_BYTES,
     };
 
     #[test]
@@ -398,6 +414,7 @@ mod tests {
             "def $NAME($$$ARGS): $$$BODY",
             file.to_str().unwrap(),
             std::iter::empty(),
+            generous_deadline(),
         );
         assert_eq!(unsuppressed.len(), 1);
 
@@ -407,6 +424,7 @@ mod tests {
             "def $NAME($$$ARGS): $$$BODY",
             file.to_str().unwrap(),
             std::iter::empty(),
+            generous_deadline(),
         );
         assert!(suppressed.is_empty());
     }
@@ -428,7 +446,115 @@ mod tests {
             "def $NAME($$$ARGS): $$$BODY",
             huge.to_str().unwrap(),
             std::iter::empty(),
+            generous_deadline(),
         );
         assert!(skipped.is_empty());
+    }
+
+    /// The product's 250 ms is too tight for 64 files on a slow runner, where running out of
+    /// time looks exactly like "no advisory".
+    fn generous_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    /// Whether the advisory fires for `root`, given the lines the search already matched.
+    fn advises(root: &std::path::Path, matched: &[(&std::path::Path, usize)]) -> bool {
+        !collect_python_return_type_advisory_hints(
+            "python",
+            None,
+            "def $NAME($$$ARGS): $$$BODY",
+            root.to_str().unwrap(),
+            matched.iter().copied(),
+            generous_deadline(),
+        )
+        .is_empty()
+    }
+
+    #[test]
+    fn an_arrow_in_a_comment_is_not_a_return_annotation() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("comment.py");
+        fs::write(&file, "# f(x) -> int\ndef f(x):\n    return x\n").unwrap();
+        assert!(!advises(dir.path(), &[]));
+        assert!(!advises(dir.path(), &[(&file, 2)]));
+
+        fs::write(
+            dir.path().join("typed.py"),
+            "def g(x)->int:\n    return x\n",
+        )
+        .unwrap();
+        assert!(advises(dir.path(), &[(&file, 2)]));
+    }
+
+    #[test]
+    fn broken_code_without_an_arrow_gets_no_advisory() {
+        let dir = tempdir().unwrap();
+        for (number, header) in ["f() int", "f(x) => int", "f() - > int", "f() > int"]
+            .iter()
+            .enumerate()
+        {
+            let source = format!("def {header}:\n    pass\n");
+            fs::write(dir.path().join(format!("broken{number}.py")), source).unwrap();
+        }
+        assert!(!advises(dir.path(), &[]));
+    }
+
+    #[test]
+    fn files_without_an_arrow_still_count_toward_the_file_limit() {
+        let dir = tempdir().unwrap();
+        let plain: Vec<_> = (0..MAX_ADVISORY_FILES)
+            .map(|number| dir.path().join(format!("plain{number}.py")))
+            .collect();
+        for file in &plain {
+            fs::write(file, "def f(x):\n    return x\n").unwrap();
+        }
+        let typed = dir.path().join("typed.py");
+        fs::write(&typed, "def g(x) -> int:\n    return x\n").unwrap();
+        // The typed file is matched last, on a line that is not its definition.
+        let matched = |plain_count: usize| {
+            let mut lines: Vec<(&std::path::Path, usize)> = plain[..plain_count]
+                .iter()
+                .map(|file| (file.as_path(), 1))
+                .collect();
+            lines.push((&typed, 2));
+            lines
+        };
+        assert!(advises(dir.path(), &matched(MAX_ADVISORY_FILES - 1)));
+        assert!(!advises(dir.path(), &matched(MAX_ADVISORY_FILES)));
+    }
+
+    const TWO_TYPED: &str = "def f(x) -> int:\n    return x\ndef g(x) -> int:\n    return x\n";
+
+    #[test]
+    fn interleaved_files_keep_every_matched_line() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("first.py");
+        let second = dir.path().join("second.py");
+        fs::write(&first, TWO_TYPED).unwrap();
+        fs::write(&second, TWO_TYPED).unwrap();
+        let all: [(&std::path::Path, usize); 5] = [
+            (&first, 1),
+            (&second, 1),
+            (&first, 3),
+            (&second, 3),
+            (&second, 3),
+        ];
+        let in_runs: [(&std::path::Path, usize); 4] =
+            [(&first, 1), (&first, 3), (&second, 1), (&second, 3)];
+        assert!(!advises(dir.path(), &in_runs));
+        assert!(!advises(dir.path(), &all));
+        assert!(advises(dir.path(), &all[..3]));
+    }
+
+    #[test]
+    fn two_spellings_of_one_file_share_their_matched_lines() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let file = dir.path().join("typed.py");
+        fs::write(&file, TWO_TYPED).unwrap();
+        let other = dir.path().join("sub").join("..").join("typed.py");
+        assert!(!advises(dir.path(), &[(&file, 1), (&other, 3)]));
+        assert!(!advises(dir.path(), &[(&other, 1), (&file, 3)]));
+        assert!(advises(dir.path(), &[(&file, 1), (&other, 1)]));
     }
 }

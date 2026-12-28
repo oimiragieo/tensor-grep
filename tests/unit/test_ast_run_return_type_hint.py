@@ -280,3 +280,32 @@ def test_run_return_type_advisory_suppressed_by_selector_and_skips_oversized_fil
     payload_huge = json.loads(capsys.readouterr().out.strip())
     assert "advisory_hints" not in payload_huge
     assert parsed_sources == []
+
+
+def test_return_type_advisory_keeps_every_matched_line_across_split_runs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tensor_grep.cli import ast_workflow_rules
+
+    # Out of time looks like "no advisory", which would pass the negative checks below.
+    monkeypatch.setattr(ast_workflow_rules, "_MAX_ADVISORY_SECONDS", 60.0)
+    typed = "def f(x) -> int:\n    return x\ndef g(x) -> int:\n    return x\n"
+    first, second = tmp_path / "first.py", tmp_path / "second.py"
+    first.write_text(typed, encoding="utf-8")
+    second.write_text(typed, encoding="utf-8")
+
+    def advises(*matched: tuple[Path, int]) -> bool:
+        matches = [MatchLine(line_number=line, text="", file=str(file)) for file, line in matched]
+        return bool(
+            ast_workflow_rules._collect_python_return_type_advisory_hints(
+                pattern="def $NAME($$$ARGS): $$$BODY",
+                lang="python",
+                selector=None,
+                result=SearchResult(matches=matches, total_matches=len(matches), total_files=2),
+                search_path=str(tmp_path),
+            )
+        )
+
+    assert not advises((first, 1), (second, 1), (first, 3), (second, 3))
+    assert not advises((first, 1), (first, 3), (second, 1), (second, 3))
+    assert advises((first, 1), (second, 1), (first, 3))
