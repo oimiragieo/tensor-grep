@@ -1135,22 +1135,22 @@ def _run_rg_passthrough(binary_name: str, search_args: list[str]) -> int:
     #
     # The emitted `--ignore-file <path>` operands are PREPENDED (not appended) so they land
     # before any `--` end-of-options sentinel the user's own argv might contain -- inserting
-    # after it would misparse them as positional paths. `-u`/`-uu`/`-uuu`/
-    # `--unrestricted` (rg's documented `--no-ignore` alias) is checked via
-    # `_search_args_request_unrestricted` -- the SAME helper
-    # `_search_args_request_unrestricted_generated_scan` (the broad-scan guardrail) uses --
-    # rather than a second hand-rolled predicate (independent-gate finding: without it
-    # `-u` came out STRICTER than no flag at all, since the emitted `--ignore-file` survives
-    # `--no-ignore` by design and would silently resurrect the rules `-u` asked to disable).
+    # after it would misparse them as positional paths. The flags, `-u` included, are resolved
+    # as rg does: `--ignore-file` survives `--no-ignore`, so a wrong answer here would bring
+    # back rules the user turned off.
+    from tensor_grep.cli.bootstrap_search_guards import parse_search_flags, resolve_ignore_pairs
     from tensor_grep.cli.rg_root_ignore import root_ignore_file_args
 
+    off = {
+        name: pair[1]
+        for name, pair in resolve_ignore_pairs(parse_search_flags(search_args)).items()
+    }
     ignore_file_ops = root_ignore_file_args(
         _search_path_args(search_args),
-        no_ignore=_flag_present(search_args, {"--no-ignore"}),
-        no_ignore_files=_flag_present(search_args, {"--no-ignore-files"}),
-        no_ignore_vcs=_flag_present(search_args, {"--no-ignore-vcs"}),
-        no_ignore_dot=_flag_present(search_args, {"--no-ignore-dot"}),
-        unrestricted=int(_search_args_request_unrestricted(search_args)),
+        no_ignore=off[""],
+        no_ignore_files=off["files"],
+        no_ignore_vcs=off["vcs"],
+        no_ignore_dot=off["dot"],
     )
     exit_code = _streaming_passthrough_returncode(
         [binary_name, *ignore_file_ops, *search_args], timeout_env_var="TG_RG_TIMEOUT_SECONDS"

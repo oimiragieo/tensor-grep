@@ -620,6 +620,52 @@ fn c19_plain_text_toggle_pairs_clear_opposites() {
     ]))
     .expect("plain_text should parse");
     assert!(pu.pcre2_unicode && !pu.no_pcre2_unicode);
+
+    let (ig, _) = plain_text::parse_early_ripgrep_args_with_metadata(&os(&[
+        "tg",
+        "search",
+        "--no-ignore-dot",
+        "--ignore-dot",
+        "--no-ignore-exclude",
+        "--ignore-exclude",
+        "--no-ignore-files",
+        "--ignore-files",
+        "--no-ignore-global",
+        "--ignore-global",
+        "--no-ignore-parent",
+        "--ignore-parent",
+        "p",
+        ".",
+    ]))
+    .expect("plain_text should parse");
+    assert!(ig.ignore_dot && !ig.no_ignore_dot);
+    assert!(ig.ignore_exclude && !ig.no_ignore_exclude);
+    assert!(ig.ignore_files && !ig.no_ignore_files);
+    assert!(ig.ignore_global && !ig.no_ignore_global);
+    assert!(ig.ignore_parent && !ig.no_ignore_parent);
+
+    let (no_ig, _) = plain_text::parse_early_ripgrep_args_with_metadata(&os(&[
+        "tg",
+        "search",
+        "--ignore-dot",
+        "--no-ignore-dot",
+        "--ignore-exclude",
+        "--no-ignore-exclude",
+        "--ignore-files",
+        "--no-ignore-files",
+        "--ignore-global",
+        "--no-ignore-global",
+        "--ignore-parent",
+        "--no-ignore-parent",
+        "p",
+        ".",
+    ]))
+    .expect("plain_text should parse");
+    assert!(!no_ig.ignore_dot && no_ig.no_ignore_dot);
+    assert!(!no_ig.ignore_exclude && no_ig.no_ignore_exclude);
+    assert!(!no_ig.ignore_files && no_ig.no_ignore_files);
+    assert!(!no_ig.ignore_global && no_ig.no_ignore_global);
+    assert!(!no_ig.ignore_parent && no_ig.no_ignore_parent);
 }
 
 #[cfg(windows)]
@@ -666,4 +712,16 @@ fn checkpoint_git_reads_do_not_run_the_repository_fsmonitor() {
     assert_eq!(scope.mode, "git-worktree-snapshot");
     assert_eq!(entries.get("a.py"), Some(&true));
     assert!(!marker.exists(), "checkpoint ran core.fsmonitor");
+}
+
+#[test]
+fn c20_f07_early_rg_parser_applies_later_flags_over_earlier_ones() {
+    let parse = |flags: &[&str]| {
+        let tokens = [&["tg", "search"][..], flags, &["needle", "."][..]].concat();
+        crate::parse_early_ripgrep_args(&os(&tokens)).unwrap()
+    };
+    let a = parse(&["--no-ignore-dot", "--ignore"]);
+    assert!(a.ignore && !a.no_ignore_dot);
+    let a = parse(&["--no-ignore", "--ignore-vcs"]);
+    assert!(!a.no_ignore && !a.no_ignore_vcs && a.no_ignore_dot);
 }

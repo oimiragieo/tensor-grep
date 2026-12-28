@@ -1941,7 +1941,6 @@ def test_r42_no_int_conversion_of_user_argv_in_the_front_door_modules():
     allowed = {
         "int(result.returncode)",
         "int(rc)",
-        "int(_search_args_request_unrestricted(search_args))",
     }
     found = {
         ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Call) and _call_name(n) == "int"

@@ -705,10 +705,8 @@ def test_run_rg_passthrough_no_ignore_dot_skips_ignore_and_rgignore_not_gitignor
 # (`_streaming_passthrough_returncode` just hands argv straight through). Neither the original
 # fix nor its tests observed it: only the four literal `--no-ignore*` long tokens were checked,
 # so `-u` left the injected `--ignore-file` in place -- and since `--ignore-file` survives
-# `--no-ignore` by design, `-u` came out STRICTER than passing no flag at all. Fixed via
-# `_search_args_request_unrestricted`, shared with the pre-existing
-# `_search_args_request_unrestricted_generated_scan` broad-scan guardrail so the two cannot
-# silently drift out of parity with each other.
+# `--no-ignore` by design, `-u` came out STRICTER than passing no flag at all. The flags are
+# now resolved in order by `resolve_ignore_pairs`, which also serves the structured output.
 
 
 def test_run_rg_passthrough_unrestricted_suppresses_injection(monkeypatch, tmp_path: Path) -> None:

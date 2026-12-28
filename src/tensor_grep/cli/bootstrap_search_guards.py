@@ -153,6 +153,41 @@ def _flags(search_args: Sequence[str]) -> Iterator[tuple[str, str | None]]:
             break
 
 
+def parse_search_flags(raw_search_args: Sequence[str]) -> list[tuple[str, str | None]]:
+    """The flags in order, each `-u` replaced by the flag that rg makes of it."""
+    meanings = iter(("--no-ignore", "--hidden", "--binary"))
+    return [
+        (next(meanings, spelling), value)
+        if spelling in {"-u", "--unrestricted"}
+        else (spelling, value)
+        for spelling, value in _flags(raw_search_args)
+    ]
+
+
+def resolve_ignore_pairs(
+    parsed_flags: list[tuple[str, str | None]],
+) -> dict[str, tuple[bool, bool]]:
+    """(--ignore-X, --no-ignore-X) per source, "" being the bare pair, resolved as rg does."""
+    narrow = ("dot", "exclude", "global", "parent", "vcs")  # reset by --ignore / --no-ignore
+    state = dict.fromkeys(("", "files", *narrow), (False, False))
+    for spelling, _ in parsed_flags:
+        if spelling in {"--ignore", "--no-ignore"}:
+            off = spelling == "--no-ignore"
+            # `--ignore` agrees with an earlier `--ignore-X`, so that one is kept.
+            state.update({n: (state[n][0] and not off, False) for n in narrow})
+            state[""] = (not off, off)
+            continue
+        off = spelling.startswith("--no-ignore-")
+        name = spelling.removeprefix("--no-ignore-" if off else "--ignore-")
+        if name == spelling or name not in state:
+            continue
+        if not off and name in narrow and state[""][1]:
+            state.update(dict.fromkeys(narrow, (False, True)))
+            state[""] = (False, False)
+        state[name] = (not off, off)
+    return state
+
+
 def search_paths_directly_target_generated_root(
     paths: Sequence[str], generated_names: AbstractSet[str]
 ) -> bool:

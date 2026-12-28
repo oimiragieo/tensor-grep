@@ -653,9 +653,6 @@ pub fn execute_ripgrep_search(args: &RipgrepSearchArgs) -> anyhow::Result<i32> {
     if args.no_multiline_dotall {
         command.arg("--no-multiline-dotall");
     }
-    if args.no_ignore_vcs {
-        command.arg("--no-ignore-vcs");
-    }
     if args.require_git {
         command.arg("--require-git");
     }
@@ -721,6 +718,10 @@ pub fn execute_ripgrep_search(args: &RipgrepSearchArgs) -> anyhow::Result<i32> {
     }
     if args.no_ignore_parent {
         command.arg("--no-ignore-parent");
+    }
+    // After `--ignore`, which would undo it.
+    if args.no_ignore_vcs {
+        command.arg("--no-ignore-vcs");
     }
     if args.no_config {
         command.arg("--no-config");

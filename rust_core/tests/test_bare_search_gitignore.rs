@@ -121,3 +121,34 @@ fn gitignore_bare_search() {
         );
     }
 }
+
+#[test]
+fn the_last_ignore_flag_wins() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".gitignore"), "git.txt\n").unwrap();
+    fs::write(dir.path().join(".ignore"), "dot.txt\n").unwrap();
+    for name in ["git.txt", "dot.txt", "plain.txt"] {
+        fs::write(dir.path().join(name), "needle\n").unwrap();
+    }
+    for (flags, git, dot) in [
+        (["--ignore-vcs", "--no-ignore"], true, true),
+        (["--no-ignore", "--ignore-vcs"], false, true),
+        (["--no-ignore-vcs", "--ignore"], false, false),
+        (["--no-ignore-dot", "--ignore"], false, false),
+        (["--ignore", "--no-ignore-vcs"], true, false),
+        (["-u", "--ignore"], false, false),
+        (["-u", "--ignore-vcs"], false, true),
+    ] {
+        let output = tg()
+            .current_dir(dir.path())
+            .arg("search")
+            .args(flags)
+            .args(["needle", "."])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let seen = ["git.txt", "dot.txt", "plain.txt"].map(|name| stdout.contains(name));
+        assert_eq!(seen, [git, dot, true], "{flags:?}: {output:?}");
+    }
+}

@@ -350,9 +350,9 @@ def resolve_search_flags(
             line_number_explicit=line_number_explicit,
         )
 
-    from tensor_grep.cli.bootstrap_search_guards import _flags
+    from tensor_grep.cli.bootstrap_search_guards import parse_search_flags, resolve_ignore_pairs
 
-    parsed_flags = list(_flags(raw_search_args))
+    parsed_flags = parse_search_flags(raw_search_args)
 
     eff_color = color
     color_explicit = False
@@ -465,25 +465,14 @@ def resolve_search_flags(
     eff_glob_ci, eff_no_glob_ci = _last_wins_pair(
         parsed_flags, {"--glob-case-insensitive"}, {"--no-glob-case-insensitive"}
     )
-    eff_ignore, eff_no_ignore = _last_wins_pair(parsed_flags, {"--ignore"}, {"--no-ignore"})
-    eff_ignore_dot, eff_no_ignore_dot = _last_wins_pair(
-        parsed_flags, {"--ignore-dot"}, {"--no-ignore-dot"}
-    )
-    eff_ignore_exclude, eff_no_ignore_exclude = _last_wins_pair(
-        parsed_flags, {"--ignore-exclude"}, {"--no-ignore-exclude"}
-    )
-    eff_ignore_files, eff_no_ignore_files = _last_wins_pair(
-        parsed_flags, {"--ignore-files"}, {"--no-ignore-files"}
-    )
-    eff_ignore_global, eff_no_ignore_global = _last_wins_pair(
-        parsed_flags, {"--ignore-global"}, {"--no-ignore-global"}
-    )
-    eff_ignore_parent, eff_no_ignore_parent = _last_wins_pair(
-        parsed_flags, {"--ignore-parent"}, {"--no-ignore-parent"}
-    )
-    eff_ignore_vcs, eff_no_ignore_vcs = _last_wins_pair(
-        parsed_flags, {"--ignore-vcs"}, {"--no-ignore-vcs"}
-    )
+    ignore_pairs = resolve_ignore_pairs(parsed_flags)
+    eff_ignore, eff_no_ignore = ignore_pairs[""]
+    eff_ignore_dot, eff_no_ignore_dot = ignore_pairs["dot"]
+    eff_ignore_exclude, eff_no_ignore_exclude = ignore_pairs["exclude"]
+    eff_ignore_files, eff_no_ignore_files = ignore_pairs["files"]
+    eff_ignore_global, eff_no_ignore_global = ignore_pairs["global"]
+    eff_ignore_parent, eff_no_ignore_parent = ignore_pairs["parent"]
+    eff_ignore_vcs, eff_no_ignore_vcs = ignore_pairs["vcs"]
     eff_require_git, eff_no_require_git = _last_wins_pair(
         parsed_flags, {"--require-git"}, {"--no-require-git"}
     )
@@ -495,8 +484,12 @@ def resolve_search_flags(
     eff_pcre2_unicode, eff_no_pcre2_unicode = _last_wins_pair(
         parsed_flags, {"--pcre2-unicode"}, {"--no-pcre2-unicode"}
     )
-    eff_text, eff_no_text = _last_wins_pair(parsed_flags, {"-a", "--text"}, {"--no-text"})
-    eff_binary, eff_no_binary = _last_wins_pair(parsed_flags, {"--binary"}, {"--no-binary"})
+    # One mode in rg. `--no-text` and `--no-binary` both mean the default, so both are kept.
+    text_flags = {"-a", "--text", "--no-text", "--binary", "--no-binary"}
+    text_mode = next((s for s, _ in reversed(parsed_flags) if s in text_flags), None)
+    eff_text, eff_binary = text_mode in {"-a", "--text"}, text_mode == "--binary"
+    seen = set() if eff_text or eff_binary else {s for s, _ in parsed_flags}
+    eff_no_text, eff_no_binary = "--no-text" in seen, "--no-binary" in seen
     eff_one_fs, eff_no_one_fs = _last_wins_pair(
         parsed_flags, {"--one-file-system"}, {"--no-one-file-system"}
     )
