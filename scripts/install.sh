@@ -1123,7 +1123,6 @@ esac
 
 PROFILE_UPDATE_OUT="$(
     PYTHONUTF8=1 \
-    TG_ALIAS_CMD="" \
     TG_PROFILE_TARGET="$PROFILE_TARGET_FOR_PY" \
     TG_BIN_PATH="$INSTALL_DIR/bin/tg" \
     TG_PATH_LOCAL="$PATH_EXPORT_LOCAL" \
@@ -1139,16 +1138,14 @@ alias_cmd = f"alias tg={shlex.quote(tg_bin_quoted)}"
 path_local, path_bin = os.environ["TG_PATH_LOCAL"], os.environ["TG_PATH_BIN"]
 
 _SIMPLE_ALIAS_RE = re.compile(
-    r"^[ \t]*alias[ \t]+tg=(?:'[^']*'|\"(?:\\.|[^\"\\$`])*\"|\\.|[^ \t\r\n'\"\\;&|<>()$`#])*"
+    r"^([ \t]*)alias[ \t]+tg=((?:'[^']*'|\"(?:\\.|[^\"\\$`])*\"|\\.|[^ \t\r\n'\"\\;&|<>()$`#])*)"
     r"(?=[ \t]*\Z|[ \t]+#.*\Z)"
 )
-
+_TG_DEF_RE = re.compile(r"""(?P<alias>alias(?:[ \t]+(?!#)(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^ \t'"\\;&|])+)*[ \t]+["']?tg=)|function[ \t]+tg(?![^ \t({;])|(?P<paren>tg[ \t]*\([ \t]*\))""")
 
 _DELIM_PART_RE = re.compile(r"\$'((?:\\.|[^'\\])*)'|'([^']*)'|\"((?:\\.|[^\"\\])*)\"|\\(.)")
-_ANSIC_ESC = {
-    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
-    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
-}
+_ANSIC_ESC = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
 _ANSIC_RE = re.compile(r"\\([abefnrtvE\\'\"?]|x([0-9a-fA-F]{1,2})|([0-7]{1,3}))")
 _SHELL_TOK_RE = re.compile(
     r"(?P<ws>[ \t]+)|(?P<sep>[;&|(){}]+)|(?P<hs><<<+)"
@@ -1158,7 +1155,6 @@ _SHELL_TOK_RE = re.compile(
 _ARITH_TOK_RE = re.compile(r"\$\(\(|\\.?|[()]")
 _Q_END_RE = {'"': re.compile(r'\\.?|["`]'), "$'": re.compile(r"\\.?|'"), "`": re.compile(r"\\.?|`")}
 _CMD_KW = frozenset(("if", "then", "do", "else", "elif", "!"))
-
 
 def _unquote_delim(raw: str) -> str:
     def _ansic(m: re.Match[str]) -> str:
@@ -1172,7 +1168,6 @@ def _unquote_delim(raw: str) -> str:
         return re.sub(r'\\(["\\$`])', r"\1", m[3]) if m[3] is not None else m[4]
 
     return _DELIM_PART_RE.sub(_part, raw)
-
 
 def _scan_shell_line(
     body: str, stack: list[str | int], path_targets: tuple[str, ...]
@@ -1226,6 +1221,8 @@ def _scan_shell_line(
                 for pl in path_targets:
                     if pl and body.startswith(pl, i) and (i + len(pl) == n or body[i + len(pl)] in " \t;&|)#"):
                         found_paths.add(pl)
+                if d := _TG_DEF_RE.match(body, i):
+                    found_paths.add(d.lastgroup or "function")
             m = _SHELL_TOK_RE.search(body, i)
             if m is None:
                 return cur, False, heredocs, found_paths
@@ -1258,10 +1255,17 @@ def _scan_shell_line(
                 tok_start, cmd_start = True, False
     return cur, False, heredocs, found_paths
 
+def _is_installer_value(value: str) -> bool:
+    try:
+        path = " ".join(shlex.split(value))
+        if path.startswith("'"): path = " ".join(shlex.split(path))
+    except ValueError:
+        return False
+    return path == tg_bin_path or (path[:1] == "/" and not re.search(r"[ \t][\"']?(?:/|~/|\$\{?HOME)", path) and path.endswith(("/.tensor-grep/bin/tg", "/.tensor-grep/.venv/bin/tg")))
 
-def _render_updated(orig_text: str) -> tuple[str, bool]:
+def _render_updated(orig_text: str) -> tuple[str, bool | None]:
     out_lines, pending, found_paths = [], [], set()
-    alias_updated, continued, cont_buf = False, False, ""
+    alias_updated, theirs_wins, shadows, continued, cont_buf = False, False, False, False, ""
     stack: list[str | int] = []
     buf_stack: list[str | int] = []
     path_targets = (path_local, path_bin)
@@ -1273,13 +1277,11 @@ def _render_updated(orig_text: str) -> tuple[str, bool]:
                 pending.pop(0)
             out_lines.append(line)
             continue
-        out_line = line
+        out_line, ours = line, False
         if not stack and not continued:
             m = _SIMPLE_ALIAS_RE.match(body)
-            if m:
-                out_line, alias_updated = alias_cmd + line[m.end():], True
-            elif re.match(r"^[ \t]*alias[ \t]+tg=", line):
-                alias_updated = False
+            if m and _is_installer_value(m[2]):
+                out_line, ours, alias_updated, theirs_wins = m[1] + alias_cmd + line[m.end():], True, True, False
         out_lines.append(out_line)
         buf = cont_buf + body
         cur, continued, new_hd, new_paths = _scan_shell_line(buf, buf_stack, path_targets)
@@ -1288,14 +1290,16 @@ def _render_updated(orig_text: str) -> tuple[str, bool]:
         else:
             pending.extend(new_hd)
             found_paths.update(new_paths)
+            # A later alias beats ours; so does a later tg(), which bash defines under the path our alias expands to.
+            theirs_wins |= not ours and ("alias" in new_paths or (bool(new_paths & {"paren", "function"}) and not alias_updated))
+            shadows |= alias_updated and "paren" in new_paths
             cont_buf, stack, buf_stack = "", cur, cur
     base_text = "".join(out_lines)
-    updated = base_text if alias_updated else f"{base_text}\n# Tensor-Grep Alias\n{alias_cmd}\n"
+    updated = base_text if alias_updated or theirs_wins else f"{base_text}\n# Tensor-Grep Alias\n{alias_cmd}\n"
     for path_line in path_targets:
         if path_line not in found_paths:
             updated += ("" if not updated or updated.endswith("\n") else "\n") + f"{path_line}\n"
-    return updated, alias_updated
-
+    return updated, None if theirs_wins or shadows else alias_updated
 
 def _write_temp_and_replace_posix(profile_path: str) -> bool:
     if not profile_path.startswith("/"):
@@ -1387,7 +1391,6 @@ def _write_temp_and_replace_posix(profile_path: str) -> bool:
     finally:
         if cur_fd >= 0: os.close(cur_fd)
 
-
 def _open_unique_tmp(
     parent_dir: str, flags: int, mode: int, dir_fd: int | None = None
 ) -> tuple[str, int]:
@@ -1401,7 +1404,6 @@ def _open_unique_tmp(
             continue
     raise RuntimeError("Failed to allocate unique temporary profile file")
 
-
 def _write_fd_all(fd: int, payload: bytes) -> int:
     view = memoryview(payload)
     written = 0
@@ -1410,7 +1412,6 @@ def _write_fd_all(fd: int, payload: bytes) -> int:
     os.fsync(fd)
     os.close(fd)
     return -1
-
 
 def _write_temp_and_replace_fallback(native_path: str) -> bool:
     parent_dir = os.path.dirname(native_path)
@@ -1446,7 +1447,7 @@ def _write_temp_and_replace_fallback(native_path: str) -> bool:
     payload = updated.encode("utf-8", errors="surrogateescape")
 
     tmp_path, tmp_fd = _open_unique_tmp(
-        parent_dir, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if orig_mode is None else orig_mode
+        parent_dir, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666 if orig_mode is None else orig_mode
     )
 
     try:
@@ -1462,20 +1463,22 @@ def _write_temp_and_replace_fallback(native_path: str) -> bool:
             except FileNotFoundError: pass
     return alias_updated
 
-
 supports_dir_fd = getattr(os, "supports_dir_fd", set())
 use_posix = (
     os.name != "nt" and hasattr(os, "O_NOFOLLOW") and os.open in supports_dir_fd
     and (os.rename in supports_dir_fd or os.replace in supports_dir_fd)
 )
 updated_flag = _write_temp_and_replace_posix(target_path) if use_posix else _write_temp_and_replace_fallback(target_path)
-print(f"{1 if updated_flag else 0}\n{tg_bin_quoted}")
+if updated_flag is None: print(f"WARNING: your own tg definition in {target_path} was left as it is and may run instead of the new tg. Remove it from that file to use the new tg, or run {tg_bin_quoted} directly.", file=sys.stderr)
+print(f"{2 if updated_flag is None else int(updated_flag)}\n{tg_bin_quoted}")
 TG_PROFILE_PY
 )"
 alias_updated="${PROFILE_UPDATE_OUT%%$'\n'*}"
 TG_BIN_QUOTED="${PROFILE_UPDATE_OUT#*$'\n'}"
 
-if [ "$alias_updated" -eq 1 ]; then
+if [ "$alias_updated" -eq 2 ]; then
+    echo -e "\nSuccessfully installed tensor-grep! Kept your own tg definition in $PROFILE_FILE."
+elif [ "$alias_updated" -eq 1 ]; then
     echo -e "\nSuccessfully installed tensor-grep! Updated existing tg alias in $PROFILE_FILE."
 else
     echo -e "\nSuccessfully installed tensor-grep! Added tg alias to $PROFILE_FILE."

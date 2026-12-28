@@ -765,7 +765,7 @@ def test_install_sh_profile_updater_dir_fd_nofollow_mode_and_parent_swap(
     sym_parent = _VfsSymlink(4, "/home/alice")
     evil_dir = _VfsDir(5, "evil")
     fresh_dir = _VfsDir(6, "fresh")
-    zshrc = _VfsFile(_alloc_ino(), 0o600, b"alias tg='/old/tg'\n")
+    zshrc = _VfsFile(_alloc_ino(), 0o600, b"alias tg='/home/alice/.tensor-grep/bin/tg'\n")
     alice_dir.entries[".zshrc"] = zshrc
     home_dir.entries["alice"] = alice_dir
     home_dir.entries["sym_alice"] = sym_parent
@@ -996,7 +996,6 @@ def test_c6_02_install_sh_render_updated_preserves_compound_commands_and_comment
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    bash = _find_working_bash()
     content = _read_script("scripts/install.sh")
     py_match = re.search(
         r"<< 'TG_PROFILE_PY'\n(.*?)\nTG_PROFILE_PY",
@@ -1024,23 +1023,23 @@ def test_c6_02_install_sh_render_updated_preserves_compound_commands_and_comment
 
     tail = f"{path_local}\n{path_bin}\n"
 
-    # Simple standalone literal aliases are replaced in-place.
+    # Only an earlier installer's line is replaced in place.
+    old = "/old/.tensor-grep/bin/tg"
     for orig_line, expected_line in (
-        ("alias tg='old'\n", f"{new_alias}\n"),
-        ("  alias tg='old'   # keep comment\n", f"{new_alias}   # keep comment\n"),
-        ('alias tg="/home/O\'Reilly/tg" # comment\n', f"{new_alias} # comment\n"),
-        ('alias tg="\\$HOME/bin/tg"\n', f"{new_alias}\n"),
-        ("alias tg='$(echo pwned)'\n", f"{new_alias}\n"),
-        ("alias tg=/usr/local/bin/tg\n", f"{new_alias}\n"),
+        (f"alias tg='{old}'\n", f"{new_alias}\n"),
+        (f"  alias tg='{old}'   # keep comment\n", f"  {new_alias}   # keep comment\n"),
+        ('alias tg="/home/O\'Reilly/.tensor-grep/bin/tg" # comment\n', f"{new_alias} # comment\n"),
     ):
         updated, flag = render_updated(f"{orig_line}{tail}")
         assert flag is True, f"Expected in-place update for {orig_line!r}"
         assert updated == f"{expected_line}{tail}"
-        assert "pwned" not in updated
 
-    # Compound statements, expansions, and comments are preserved 100% verbatim untouched;
-    # the clean alias is appended at the end, and re-running is idempotent.
-    compound_cases = (
+    # Any other definition is the user's: nothing is replaced or appended.
+    user_cases = (
+        "alias tg='old'\n",
+        'alias tg="\\$HOME/bin/tg"\n',
+        "alias tg='$(echo pwned)'\n",
+        "alias tg=/usr/local/bin/tg\n",
         "alias tg='old'; export EDITOR=vim\n",
         'alias tg="o;ld" && echo ok\n',
         "alias tg=$(command -v old) && export EDITOR=vim\n",
@@ -1052,104 +1051,21 @@ def test_c6_02_install_sh_render_updated_preserves_compound_commands_and_comment
         "alias tg=/usr/local/bin/tg || echo fallback\n",
         'alias tg="$HOME/bin/tg"\n',
         "alias tg=foo#bar\n",
-        "# alias tg='keep'\n",
     )
-    for orig_line in compound_cases:
-        updated_1, flag_1 = render_updated(f"{orig_line}{tail}")
-        assert flag_1 is False, f"Expected verbatim preservation for {orig_line!r}"
-        assert orig_line in updated_1
-        assert updated_1.endswith(f"\n# Tensor-Grep Alias\n{new_alias}\n")
-        assert updated_1.count(new_alias) == 1
+    for orig_line in user_cases:
+        assert render_updated(f"{orig_line}{tail}") == (f"{orig_line}{tail}", None)
 
-        updated_2, flag_2 = render_updated(updated_1)
-        assert flag_2 is True, f"Expected idempotent in-place update on 2nd run for {orig_line!r}"
-        assert updated_2 == updated_1
-        assert updated_2.count(new_alias) == 1
-        assert updated_2.count("# Tensor-Grep Alias") == 1
-
-    # Verify idempotency even when the binary path contains spaces and apostrophes.
-    spaced_ns: dict[str, object] = {}
-    monkeypatch.setenv("TG_BIN_PATH", "/home/O'Reilly User/.tensor-grep/bin/tg")
-    exec(compile(render_only_code, "<TG_PROFILE_PY_SPACED>", "exec"), spaced_ns)
-    render_spaced = spaced_ns["_render_updated"]
-    assert callable(render_spaced)
-    spaced_1, sflag_1 = render_spaced(f"alias tg='old'; export EDITOR=vim\n{tail}")
-    assert sflag_1 is False
-    spaced_2, sflag_2 = render_spaced(spaced_1)
-    assert sflag_2 is True
-    assert spaced_2 == spaced_1
-
-    # Live bash -n and bash -c verification on compound and case-in-$(...) lines.
-    stub_tg = tmp_path / "new_tg"
-    stub_tg.write_text("#!/usr/bin/env bash\necho NEW_TG_OK\n", encoding="utf-8")
-    stub_tg.chmod(0o755)
-
-    # bash 3.2 (macOS) cannot parse an unbalanced case pattern inside $( ) at all, so there
-    # the user's own line has to use the (pattern) form.
-    old_case, any_case = ("(old)", "(*)") if sys.platform == "darwin" else ("old)", "*)")
-
-    for label, orig_line, expected_marker in (
-        ("semi_export", "alias tg='old'; export EDITOR=vim\n", "EDITOR=vim"),
-        (
-            "case_subshell",
-            f'alias tg=$(case "$x" in {old_case} echo old;; {any_case} echo other;; esac) && echo tail\n',
-            "tail",
-        ),
-    ):
-        rendered_1, flag_r1 = render_updated(f"{orig_line}{tail}")
-        assert flag_r1 is False
-        rendered_2, flag_r2 = render_updated(rendered_1)
-        assert flag_r2 is True
-        assert rendered_2 == rendered_1
-
-        rc_file = tmp_path / f"{label}.rc"
-        rc_file.write_text(rendered_1, encoding="utf-8")
-
-        syn_proc = subprocess.run(
-            [bash, "-n", rc_file.as_posix()],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert syn_proc.returncode == 0, f"bash -n failed for {label}: {syn_proc.stderr}"
-
-        run_proc = subprocess.run(
-            [
-                bash,
-                "--noprofile",
-                "--norc",
-                "-c",
-                (
-                    'set -euo pipefail; shopt -s expand_aliases; PATH="/usr/bin:/bin"; x=old; '
-                    'source "$1"; printf "EDITOR=%s\\n" "${EDITOR:-}"; '
-                    'a=$(alias tg); eval "a=${a#*=}"; printf "ALIAS_VAL=%s\\n" "$a"; eval tg'
-                ),
-                "_",
-                rc_file.as_posix(),
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert run_proc.returncode == 0, (
-            f"bash -c failed for {label}:\nstdout={run_proc.stdout}\nstderr={run_proc.stderr}"
-        )
-        assert expected_marker in run_proc.stdout, (
-            f"{label} did not preserve side effect {expected_marker!r}: {run_proc.stdout!r}"
-        )
-        assert f"ALIAS_VAL={new_bin}" in run_proc.stdout, (
-            f"{label} alias tg did not resolve to {new_bin!r}: {run_proc.stdout!r}"
-        )
-        assert "NEW_TG_OK" in run_proc.stdout, f"{label} tg invocation failed: {run_proc.stdout!r}"
+    # A commented-out alias is not a definition; the second run changes nothing.
+    updated_1, flag_1 = render_updated(f"# alias tg='keep'\n{tail}")
+    assert flag_1 is False
+    assert updated_1.endswith(f"\n# Tensor-Grep Alias\n{new_alias}\n")
+    assert render_updated(updated_1) == (updated_1, True)
 
 
 def test_c6_02_install_sh_render_updated_mixed_simple_before_compound_alias(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    bash = _find_working_bash()
     content = _read_script("scripts/install.sh")
     py_match = re.search(
         r"<< 'TG_PROFILE_PY'\n(.*?)\nTG_PROFILE_PY",
@@ -1160,11 +1076,7 @@ def test_c6_02_install_sh_render_updated_mixed_simple_before_compound_alias(
     helper_code = py_match.group(1)
     render_only_code = helper_code[: helper_code.index("def _write_temp_and_replace_posix")]
 
-    stub_tg = tmp_path / "new_tg"
-    stub_tg.write_text("#!/usr/bin/env bash\necho NEW_TG_OK\n", encoding="utf-8")
-    stub_tg.chmod(0o755)
-
-    new_bin = stub_tg.as_posix()
+    new_bin = (tmp_path / "new_tg").as_posix()
     new_alias = f"alias tg={new_bin}"
     path_local = 'export PATH="$HOME/.local/bin:$PATH"'
     path_bin = 'export PATH="$HOME/bin:$PATH"'
@@ -1179,55 +1091,12 @@ def test_c6_02_install_sh_render_updated_mixed_simple_before_compound_alias(
     render_updated = ns["_render_updated"]
     assert callable(render_updated)
 
-    mixed_profile = "alias tg='/old/simple'\nalias tg=$(printf /usr/bin/false)\n"
-    rendered_1, flag_1 = render_updated(mixed_profile)
-    assert flag_1 is False
-    assert "alias tg=$(printf /usr/bin/false)\n" in rendered_1
-    assert f"\n# Tensor-Grep Alias\n{new_alias}\n" in rendered_1
-
-    rendered_2, flag_2 = render_updated(rendered_1)
-    assert flag_2 is True
-    assert rendered_2 == rendered_1
-    assert rendered_2.count("# Tensor-Grep Alias") == 1
-
-    rc_file = tmp_path / "mixed.rc"
-    rc_file.write_text(rendered_1, encoding="utf-8")
-
-    syn_proc = subprocess.run(
-        [bash, "-n", rc_file.as_posix()],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert syn_proc.returncode == 0, f"bash -n failed: {syn_proc.stderr}"
-
-    run_proc = subprocess.run(
-        [
-            bash,
-            "--noprofile",
-            "--norc",
-            "-c",
-            (
-                'set -euo pipefail; shopt -s expand_aliases; PATH="/usr/bin:/bin"; '
-                'source "$1"; a=$(alias tg); eval "a=${a#*=}"; '
-                'printf "FINAL_ALIAS=%s\\n" "$a"; eval tg'
-            ),
-            "_",
-            rc_file.as_posix(),
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert run_proc.returncode == 0, (
-        f"bash -c failed:\nstdout={run_proc.stdout}\nstderr={run_proc.stderr}"
-    )
-    assert f"FINAL_ALIAS={new_bin}" in run_proc.stdout, (
-        f"FINAL_ALIAS did not resolve to {new_bin!r}: {run_proc.stdout!r}"
-    )
-    assert "NEW_TG_OK" in run_proc.stdout, f"tg invocation failed: {run_proc.stdout!r}"
+    user_line = "alias tg=$(printf /usr/bin/false)\n"
+    tail = f"{path_local}\n{path_bin}\n"
+    rendered, flag = render_updated(f"alias tg='/old/.tensor-grep/bin/tg'\n{user_line}{tail}")
+    assert flag is None
+    assert rendered == f"{new_alias}\n{user_line}{tail}"
+    assert render_updated(rendered) == (rendered, None)
 
 
 def test_c6_23_install_sh_alias_works_with_spaces_and_apostrophes_in_home() -> None:
