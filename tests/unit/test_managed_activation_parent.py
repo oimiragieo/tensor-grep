@@ -399,8 +399,9 @@ def test_open_native_parent_handle_when_generation_ancestry_is_missing_fails_clo
     assert sorted(closed) == [112, 999]
 
 
+@pytest.mark.parametrize("named_by", ["environment", "python itself"])
 def test_open_native_parent_handle_when_python_launcher_is_between_tg_and_python(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, named_by
 ):
     stable = tmp_path / ".tensor-grep" / "bin" / "tg.exe"
     sidecar = tmp_path / ".tensor-grep" / ".venv" / "Scripts" / "python.exe"
@@ -431,7 +432,11 @@ def test_open_native_parent_handle_when_python_launcher_is_between_tg_and_python
         "_windows_process_creation_time",
         lambda _kernel, handle: {112: 20, 113: 10, 1000: 30}[handle],
     )
-    monkeypatch.setenv("TG_SIDECAR_PYTHON", str(sidecar))
+    if named_by == "environment":
+        monkeypatch.setenv("TG_SIDECAR_PYTHON", str(sidecar))
+    else:  # tg.exe started directly after a fresh install
+        monkeypatch.delenv("TG_SIDECAR_PYTHON", raising=False)
+        monkeypatch.setattr(sys, "executable", str(sidecar))
     monkeypatch.setenv("TG_NATIVE_TG_BINARY", str(stable))
     monkeypatch.setattr(winsec, "close_handle", closed.append)
 
@@ -442,6 +447,24 @@ def test_open_native_parent_handle_when_python_launcher_is_between_tg_and_python
     ]
     assert kernel.inherit_calls == [(113, 1, 1)]
     assert closed == [112]
+
+
+def test_open_native_parent_handle_when_python_was_started_without_tg_looks_no_further(
+    monkeypatch, tmp_path
+):
+    launcher = tmp_path / "python.exe"
+    closed = []
+    kernel = _Kernel(str(launcher))
+    from tensor_grep.cli import session_daemon_winsec as winsec
+
+    _install_kernel(monkeypatch, kernel)
+    monkeypatch.delenv("TG_SIDECAR_PYTHON", raising=False)
+    monkeypatch.delenv("TG_NATIVE_TG_BINARY", raising=False)
+    monkeypatch.setattr(sys, "executable", str(launcher))
+    monkeypatch.setattr(winsec, "close_handle", closed.append)
+
+    assert native_frontdoor._open_native_parent_handle(tmp_path / "bin" / "tg.exe") is None
+    assert len(kernel.open_calls) == len(closed) == 1
 
 
 def test_open_native_parent_handle_when_python_launcher_precedes_managed_tg(monkeypatch, tmp_path):
