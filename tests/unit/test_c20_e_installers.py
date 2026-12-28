@@ -66,6 +66,7 @@ def _run_ps(shell_name: str, script_text: str, tmp_path: Path) -> str:
         text=True,
         timeout=60,
         env=env,
+        cwd=tmp_path,  # PowerShell leaves its module cache there
     )
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
     return proc.stdout + proc.stderr
@@ -887,3 +888,249 @@ def test_ps1_can_check_and_unpack_downloads_when_started_below_powershell_7(tmp_
 
     assert proc.stdout.strip() == "SHA256", proc.stdout + proc.stderr
     assert (tmp_path / "out" / "uv.exe").read_text() == "uv", proc.stdout + proc.stderr
+
+
+# The PowerShell profiles: the user's own `tg` and every byte of their file survive.
+_PROFILE_NAMES = ("PowerShell", "WindowsPowerShell")
+_OLD = "C:\\u\\.tensor-grep\\"
+_OLD_FUNCTION = f'function tg {{ & "{_OLD}bin\\tg.ps1" @args }}'
+
+
+def _new_line(home: Path) -> str:
+    return f'function tg {{ & "{home}\\.tensor-grep\\bin\\tg.ps1" @args }}'
+
+
+def _run_profile_block(shell_name: str, root: Path, cases: list[str], setup: str = "") -> dict:
+    """Run the real profile block once per case directory, with Documents redirected there."""
+    block = _block(
+        "install.ps1",
+        "    # 6. Add Alias to both PowerShell 7 and Windows PowerShell profiles.",
+        "    # Ensure current session resolves tg",
+    )
+    # REFUSE to touch the real profiles: the Documents lookup must be redirected.
+    lookup = '[Environment]::GetFolderPath("MyDocuments")'
+    assert block.count(lookup) == 1
+    block = block.replace(lookup, "$caseDocs")
+    assert "[Environment]::" not in block and "$PROFILE" not in block
+    names = ",".join(f"'{case}'" for case in cases)
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$frontdoorPs1Path = '{root}\\.tensor-grep\\bin\\tg.ps1'\n"
+        f"{_ps_function('Update-TgProfile')}\n{setup}\n"
+        f"foreach ($case in @({names})) {{\n"
+        f"Write-Host \"@@$case\"\n$caseDocs = '{root}\\' + $case\n"
+        "if ($case -eq 'no-documents') { $caseDocs = '' }\n"
+        "if ($case -eq 'no-drive') { $caseDocs = 'QQ:\\Documents' }\n"
+        f"{block}}}\n"
+    )
+    output = _run_ps(shell_name, script, root)
+    parts = re.split(r"^@@(.+)$", output, flags=re.M)
+    return {
+        name: "".join(text.split()) for name, text in zip(parts[1::2], parts[2::2], strict=True)
+    }
+
+
+def _profiles(root: Path, case: str) -> list[Path]:
+    return [root / case / name / "Microsoft.PowerShell_profile.ps1" for name in _PROFILE_NAMES]
+
+
+def _profile_cases(home: Path) -> dict[str, tuple[bytes | None, bytes | None, bool]]:
+    """name -> (profile before, expected after or None for untouched, warns)."""
+    new = _new_line(home)
+    added = f"\r\n# Tensor-Grep Function\r\n{new}\r\n"
+    cases: dict[str, tuple[bytes | None, bytes | None, bool]] = {}
+    user = {
+        "function": "function tg { rg @args }",
+        "set-alias": "Set-Alias -Name tg -Value rg",
+        "positional-alias": "Set-Alias tg rg",
+        "new-alias": "New-Alias -Name:tg -Value rg -Force",
+        "multiline-function": "function tg {\r\n    rg @args\r\n}",
+        "global-function": "function global:tg { rg @args }",
+        "set-item": "Set-Item -Path Function:\\global:tg -Value { rg @args }",
+        "variable": "$function:tg = { rg @args }",
+        "comment-names-us": 'function tg { rg @args } # not "\\.tensor-grep\\"',
+        "wraps-us-with-flags": f'function tg {{ & "{_OLD}bin\\tg.ps1" -i @args }}',
+        "in-function": "function setup {\r\n    function tg { rg }\r\n}",
+        "ours-in-function": f"function old {{ if (1) {{ {_OLD_FUNCTION} }} }}",
+        "unparseable": f"{_OLD_FUNCTION}\r\nif (",
+        "signed": f"{_OLD_FUNCTION}\r\n# SIG # Begin signature block",
+    }
+    for name, definition in user.items():
+        cases[name] = (f"$a = 1\r\n\r\n{definition}\r\n".encode(), None, True)
+    cases["named-blocks"] = (b"begin { $a = 1 }\r\nend { $b = 2 }\r\n", None, True)
+    cases["utf16-without-bom"] = ("$a = 1\r\n".encode("utf-16-le"), None, True)
+    cases["utf16-user"] = (f"\ufeff{user['function']}\r\n".encode("utf-16-le"), None, True)
+    cases["bom-user-first-line"] = (f"\ufeff{user['function']}\r\n".encode(), None, True)
+
+    ours = {
+        "venv-alias": f'Set-Alias -Name tg -Value "{_OLD}.venv\\Scripts\\tg.exe"',
+        "global-venv-alias": f'Set-Alias -Name tg -Value "{_OLD}.venv\\Scripts\\tg.exe" -Scope Global',
+        "cmd-alias": f'Set-Alias -Name tg -Value "{_OLD}bin\\tg.cmd" -Scope Global',
+        "old-function": _OLD_FUNCTION,
+        "in-if-block": f"if ($true) {{ {_OLD_FUNCTION} }}",
+    }
+    for name, line in ours.items():
+        body = "$a = 1\r\n\r\n{}\r\n\r\n$b = 2"
+        after = f"if ($true) {{ {new} }}" if name == "in-if-block" else new
+        cases[name] = (body.format(line).encode(), body.format(after).encode(), False)
+    cases["ours-then-user-alias"] = (
+        f"{_OLD_FUNCTION}\nSet-Alias tg rg\n".encode(),
+        f"{new}\nSet-Alias tg rg\n".encode(),
+        True,
+    )
+    cases["user-function-then-ours"] = (
+        f"function tg {{\n rg\n}}\n{_OLD_FUNCTION}\n".encode(),
+        f"function tg {{\n rg\n}}\n{new}\n".encode(),
+        False,
+    )
+
+    encodings = {
+        "utf8": ("", "utf-8"),
+        "utf8-bom": ("\ufeff", "utf-8"),
+        "utf16le": ("\ufeff", "utf-16-le"),
+        "utf16be": ("\ufeff", "utf-16-be"),
+        "ansi": ("", "cp1252"),
+    }
+    for name, (bom, codec) in encodings.items():
+        text = bom + "$n = 'Jos\u00e9 \u00fc'\r\n\r\n"
+        cases[f"append-{name}"] = (text.encode(codec), (text + added).encode(codec), False)
+        cases[f"replace-{name}"] = (
+            (text + _OLD_FUNCTION + "\r\n\r\n").encode(codec),
+            (text + new + "\r\n\r\n").encode(codec),
+            False,
+        )
+    cases["append-lf-no-final-newline"] = (
+        b"$a = 1\n$b = 2",
+        f"$a = 1\n$b = 2\n# Tensor-Grep Function\n{new}\n".encode(),
+        False,
+    )
+    cases["append-crlf-no-final-newline"] = (b"$a = 1", b"$a = 1" + added.encode(), False)
+    lookalikes = {
+        "in-comment": f"# {_OLD_FUNCTION}",
+        "in-block-comment": f"<#\r\n{_OLD_FUNCTION}\r\n#>",
+        "in-here-string": f"$h = @'\r\n{_OLD_FUNCTION}\r\n'@",
+        "in-string": "$s = 'Set-Alias tg rg'",
+        "other-names": "function tg-helper { }\r\nSet-Alias t tg\r\nNew-Item tg",
+    }
+    for name, text in lookalikes.items():
+        cases[name] = (f"{text}\r\n".encode(), f"{text}\r\n{added}".encode(), False)
+    cases["new-file"] = (None, added.encode(), False)
+    cases["already-there"] = (f"$a = 1\r\n{new}\r\n".encode(), None, False)
+    cases["already-there-unparseable"] = (f"{new}\r\nif (".encode(), None, False)
+    return cases
+
+
+@pytest.fixture(scope="module", params=SHELLS)
+def profile_run(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> tuple:
+    root = tmp_path_factory.mktemp("profiles")
+    cases = _profile_cases(root)
+    for case, (before, _after, _warns) in cases.items():
+        for profile in _profiles(root, case):
+            profile.parent.mkdir(parents=True)
+            if before is not None:
+                profile.write_bytes(before)
+                os.utime(profile, (1_000_000, 1_000_000))
+    return root, _run_profile_block(request.param, root, list(cases))
+
+
+@pytest.mark.parametrize("case", list(_profile_cases(Path("x"))))
+def test_c20_e_ps1_profile(profile_run: tuple, case: str) -> None:
+    root, outputs = profile_run
+    before, after, warns = _profile_cases(root)[case]
+
+    for profile in _profiles(root, case):
+        assert profile.read_bytes() == (before if after is None else after), outputs[case]
+        assert after is not None or profile.stat().st_mtime == 1_000_000, "file was rewritten"
+        assert [p.name for p in profile.parent.iterdir()] == [profile.name]
+    assert ("WARNING" in outputs[case]) == warns, outputs[case]
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_c20_e_ps1_profile_that_cannot_be_written_only_warns(
+    tmp_path: Path, shell_name: str
+) -> None:
+    cases = ["read-only", "locked", "hard-link", "hidden", "junction"]
+    paths = {case: _profiles(tmp_path, case)[0] for case in cases}
+    body = f"{_OLD_FUNCTION}\r\n".encode()
+    for case in cases[:-1]:
+        paths[case].parent.mkdir(parents=True)
+        paths[case].write_bytes(body)
+    real = tmp_path / "dotfiles"
+    real.mkdir()
+    (real / paths["junction"].name).write_bytes(body)
+    (tmp_path / "junction").mkdir()
+    os.link(paths["hard-link"], tmp_path / "linked.ps1")
+    setup = (
+        f"Set-ItemProperty -LiteralPath '{paths['read-only']}' -Name IsReadOnly -Value $true\n"
+        f"(Get-Item -LiteralPath '{paths['hidden']}').Attributes = 'Hidden'\n"
+        f"$held = [System.IO.File]::Open('{paths['locked']}', 'Open', 'Read', 'None')\n"
+        f"New-Item -ItemType Junction -Path '{paths['junction'].parent}' -Target '{real}' | Out-Null\n"
+    )
+    try:
+        outputs = _run_profile_block(shell_name, tmp_path, cases, setup)
+    finally:
+        if paths["read-only"].exists():
+            paths["read-only"].chmod(0o666)
+
+    new = f"{_new_line(tmp_path)}\r\n".encode()
+    for case in ("read-only", "locked", "hard-link"):
+        assert paths[case].read_bytes() == body, outputs[case]
+        assert "leftunchanged" in outputs[case], outputs[case]
+        assert [p.name for p in paths[case].parent.iterdir()] == [paths[case].name]
+    assert paths["hidden"].read_bytes() == new, outputs["hidden"]
+    assert paths["hidden"].stat().st_file_attributes & 2, "hidden attribute lost"
+    assert (real / paths["junction"].name).read_bytes() == new, outputs["junction"]
+    assert os.path.realpath(paths["junction"].parent) != str(paths["junction"].parent)
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_c20_e_ps1_profile_problem_never_stops_the_install(tmp_path: Path, shell_name: str) -> None:
+    if not _IS_WINDOWS:
+        pytest.skip("Windows permissions and drives")
+    denied = _profiles(tmp_path, "denied")[0]
+    denied.parent.mkdir(parents=True)
+    body = f"{_OLD_FUNCTION}\r\n".encode()
+    denied.write_bytes(body)
+    acl = ["icacls", str(denied.parent)]
+    subprocess.run([*acl, "/deny", "*S-1-1-0:(OI)(CI)(RD,RA,REA)"], check=True, capture_output=True)
+    cases = ["no-documents", "no-drive", "denied", "last"]
+    try:
+        outputs = _run_profile_block(shell_name, tmp_path, cases, "Set-StrictMode -Version Latest")
+    finally:
+        subprocess.run([*acl, "/remove:d", "*S-1-1-0"], check=True, capture_output=True)
+
+    for case in cases[:-1]:
+        assert "WARNING" in outputs[case], outputs
+    assert [p.name for p in denied.parent.iterdir()] == [denied.name]
+    assert denied.read_bytes() == body
+    # Reached after all three, and strict mode does not matter.
+    assert _new_line(tmp_path).encode() in _profiles(tmp_path, "last")[0].read_bytes(), outputs
+
+
+@pytest.mark.parametrize("move_back", [True, False])
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_c20_e_ps1_profile_lost_in_a_failed_swap_is_put_back_or_named(
+    tmp_path: Path, shell_name: str, move_back: bool
+) -> None:
+    profile = _profiles(tmp_path, "lost")[0]
+    profile.parent.mkdir(parents=True)
+    profile.write_bytes(f"$a = 1\r\n{_OLD_FUNCTION}\r\n".encode())
+    function = _ps_function("Update-TgProfile")
+    swap = "[System.IO.File]::Replace($temp, $Path, [NullString]::Value)"
+    assert function.count(swap) == 1
+    # What a half-finished ReplaceFile leaves behind; a folder of that name blocks the way back.
+    block_path = "" if move_back else "[void][System.IO.Directory]::CreateDirectory($Path); "
+    function = function.replace(
+        swap, f"[System.IO.File]::Delete($Path); {block_path}throw 'swap failed'"
+    )
+
+    output = _run_profile_block(shell_name, tmp_path, ["lost"], function)["lost"]
+
+    new = f"$a = 1\r\n{_new_line(tmp_path)}\r\n".encode()
+    if move_back:
+        assert profile.read_bytes() == new, output
+        assert [p.name for p in profile.parent.iterdir()] == [profile.name]
+    else:
+        (copy,) = profile.parent.glob("*.tmp")
+        assert copy.read_bytes() == new, output
+        assert copy.name in output and "leftunchanged" not in output, output
