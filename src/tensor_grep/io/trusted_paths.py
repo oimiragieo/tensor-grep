@@ -390,13 +390,24 @@ def _look_at_typed_names() -> None:
                 plain.add(folder)
 
 
+def _target_folder(target: Path) -> Path:
+    """A file's folder is the target, and so is the folder of a path that cannot be looked at."""
+    try:
+        is_file = stat.S_ISREG(os.stat(target).st_mode)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return target
+    except OSError:
+        return target.parent
+    return target.parent if is_file else target
+
+
 def _distrusted_directories(cwd: str | None, target: str | None) -> set[Path]:
     """The directories that may not supply a program to run against ``target``."""
     _look_at_typed_names()
     remembered = [*_NAMED]
     named = remembered if target is None else [target, *remembered]
     targets = [spelling for path in named for spelling in _spellings(path)]
-    targets = [t.parent if t.is_file() else t for t in targets]  # a file's folder is the target
+    targets = [_target_folder(t) for t in targets]
     repositories = set(targets)
     repositories.update(tree for t in targets if (tree := _worktree_root(t)) is not None)
     # A link into another repository hides the checkout around it, so look above each typed name

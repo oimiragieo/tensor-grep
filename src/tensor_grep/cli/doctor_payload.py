@@ -286,9 +286,27 @@ def _doctor_tg_foreign_remediation(
     )
 
 
+def _exit_if_unreachable(path: str, config: str | None) -> None:
+    """Exit 2 with the reason when ``path`` or ``config`` is there but cannot be followed."""
+    names = [path]
+    if config:
+        named = os.path.join(path, config)
+        if config != "sgconfig.yml" or os.path.lexists(named):
+            names.append(named)
+    for name in names:
+        try:
+            os.stat(name)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as exc:
+            print(f"Error: cannot access {name}: {exc.strerror}", file=sys.stderr)
+            raise SystemExit(2) from exc
+
+
 def _build_doctor_payload(
     path: str, config: str | None = None, *, with_lsp: bool, fast: bool = False
 ) -> dict[str, Any]:
+    _exit_if_unreachable(path, config)
     root = Path(path).resolve()
     from tensor_grep.cli import runtime_paths
     from tensor_grep.cli.checkout_environment import diagnose_checkout_environment
@@ -1262,6 +1280,7 @@ def _render_doctor_payload(payload: dict[str, Any]) -> str:
         )
     else:
         state = "stale-metadata" if session_payload.get("stale_metadata") else "stopped"
+        state = "unknown" if session_payload.get("root_error") else state
         lines.append(f"session_daemon: {state}")
         if state == "stale-metadata":
             from tensor_grep.cli.doctor_launcher_probe import format_stale_daemon_cleanup_hint

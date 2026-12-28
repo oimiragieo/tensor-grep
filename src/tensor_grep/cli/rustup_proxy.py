@@ -14,6 +14,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.io.executable_paths import is_file_or_warn
+
 _RUSTUP_PROXY_CHUNK_BYTES = 64 * 1024
 _RUSTUP_PROXY_MAX_BYTES = 64 * 1024 * 1024
 _RUSTUP_TOOLCHAIN_FILE_MAX_BYTES = 4096
@@ -803,7 +805,7 @@ def _find_primary_rust_analyzer_with_index(
             return os.path.abspath(direct), idx
     exe_name = "rust-analyzer.exe" if win else "rust-analyzer"
     cargo_bin = _cargo_bin_dir() / exe_name
-    if cargo_bin.is_file() and (win or os.access(cargo_bin, os.X_OK)):
+    if is_file_or_warn(cargo_bin, "CARGO_HOME") and (win or os.access(cargo_bin, os.X_OK)):
         if usable(os.path.abspath(str(cargo_bin))):
             return os.path.abspath(str(cargo_bin)), None
     return None, None

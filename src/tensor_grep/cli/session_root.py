@@ -18,6 +18,7 @@ There are TWO resolutions here and confusing them has already caused one regress
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -85,6 +86,19 @@ def _shared_temp_dirs() -> tuple[str, ...]:
     return (temp,)
 
 
+def _marker_exists(path: Path) -> bool:
+    """``path.exists()``, but raising when it cannot tell (Python 3.14 answers False there)."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:  # as ``exists()``: a link loop or a name Windows cannot hold
+        if exc.errno == errno.ELOOP or getattr(exc, "winerror", None) in (21, 123, 1921):
+            return False
+        raise
+    return True
+
+
 def _find_project_root(start: Path) -> Path | None:
     """Walk UP from `start` to the project root: the INNERMOST `.git`, else the nearest manifest.
 
@@ -132,14 +146,14 @@ def _find_project_root(start: Path) -> Path | None:
     for candidate in ladder:
         if candidate in shared:
             continue
-        if (candidate / ".git").exists():
+        if _marker_exists(candidate / ".git"):
             return candidate  # FIRST hit == innermost; see the nesting note above
 
     for candidate in ladder:
         if candidate in shared:
             continue
         for marker in _PROJECT_MANIFEST_MARKERS:
-            if (candidate / marker).exists():
+            if _marker_exists(candidate / marker):
                 return candidate
     return None
 

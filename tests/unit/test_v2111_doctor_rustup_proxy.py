@@ -132,7 +132,7 @@ def test_provider_status_reports_missing_rust_analyzer_when_no_proxy_exists(
     assert status["health_status"] == "missing"
     assert status["command_source"] == "missing"
     assert "lsp_missing_component_remediation" not in status
-    assert status["last_error"] == "rust-analyzer binary not found"
+    assert status["last_error"] == "rust-analyzer binary not found or not readable"
     assert status["not_lsp_proof_reason"] == "Provider binary is unavailable."
 
 
