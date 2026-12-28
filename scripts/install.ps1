@@ -385,12 +385,21 @@ function Install-NativeFrontdoorBinary {
 
 function Remove-StalePythonPackageLauncher {
     param(
-        [Parameter(Mandatory = $true)][string]$candidatePath,
-        [Parameter(Mandatory = $true)][string]$candidateVersion
+        [Parameter(Mandatory = $true)][string]$candidatePath
     )
 
     $candidateDir = Split-Path -Parent $candidatePath
     if ((Split-Path -Leaf $candidateDir) -ne "Scripts") {
+        return $false
+    }
+    # Start no Python for a foreign tg. Another package may also have overwritten the file that pip
+    # still lists as ours, and pip would delete it.
+    try {
+        if (((Get-Item -LiteralPath $candidatePath).Length -gt 2MB) -or
+            !([System.IO.File]::ReadAllText($candidatePath).Contains("tensor_grep"))) {
+            return $false
+        }
+    } catch {
         return $false
     }
 
@@ -439,10 +448,7 @@ function Remove-StalePythonPackageLauncher {
         return $false
     }
 
-    Write-Host (
-        "Attempting to uninstall stale tensor-grep package that owns PATH launcher: " +
-        "$candidatePath ($candidateVersion)"
-    )
+    Write-Host "Attempting to uninstall stale tensor-grep package that owns PATH launcher: $candidatePath"
     try {
         & $pythonExe -m pip uninstall -y tensor-grep | Out-Host
         if ($LASTEXITCODE -ne 0) {
@@ -527,37 +533,6 @@ function Test-ManagedTextShim {
     }
 }
 
-function Resolve-LinkedDirectory {
-    param([Parameter(Mandatory = $true)][string]$Path, [int]$Depth = 0)
-
-    # Follow junctions and directory links in every component, so aliases compare equal.
-    $full = [System.IO.Path]::GetFullPath($Path.Trim('"'))
-    $parent = Split-Path -Parent $full
-    # A share root has a "parent" (\\srv, then \\) that must not be walked.
-    if (!$parent -or $Depth -gt 40 -or $full.TrimEnd('\') -eq ([string][System.IO.Path]::GetPathRoot($full)).TrimEnd('\')) {
-        return $full.TrimEnd('\')
-    }
-    $real = Join-Path (Resolve-LinkedDirectory -Path $parent -Depth ($Depth + 1)) (Split-Path -Leaf $full)
-    $item = Get-Item -LiteralPath $real -Force -ErrorAction SilentlyContinue
-    if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and $item.Target) {
-        $linkTarget = [string]@($item.Target)[0]
-        if ($linkTarget.StartsWith('Volume{')) {
-            # A volume junction: restore the prefix, then use the drive letter so both sides compare.
-            $linkTarget = "\\?\$linkTarget"
-            foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
-                $volume = "$(mountvol $drive.Name /L)".Trim()
-                if ($volume -and $linkTarget.StartsWith($volume)) {
-                    $linkTarget = $drive.Name + $linkTarget.Substring($volume.Length)
-                    break
-                }
-            }
-        }
-        $target = [System.IO.Path]::Combine((Split-Path -Parent $real), $linkTarget)
-        return Resolve-LinkedDirectory -Path $target -Depth ($Depth + 1)
-    }
-    return $real.TrimEnd('\')
-}
-
 function Invoke-BridgeVersionProbe {
     param(
         [Parameter(Mandatory = $true)][string]$ExecutablePath,
@@ -639,95 +614,37 @@ function Remove-StaleShimLauncherWithRetry {
 }
 
 function Remove-StalePathLauncher {
-    param(
-        [Parameter(Mandatory = $true)][string[]]$effectivePathParts,
-        [Parameter(Mandatory = $true)][hashtable]$managedPathSet
-    )
+    param([string[]]$effectivePathParts, [string[]]$ownDirs)
 
+    # No launcher found here is run or deleted. A pip-installed tensor-grep is uninstalled through pip;
+    # any other tg is only reported.
     foreach ($pathPart in $effectivePathParts) {
-        if (!$pathPart) {
-            continue
-        }
-        $pathPartExists = $false
-        try {
-            $pathPartExists = Test-Path -LiteralPath $pathPart -ErrorAction Stop
-        } catch {
-            Write-Verbose "Skipping inaccessible PATH entry while checking tg launchers: $pathPart"
-            continue
-        }
-        if (!$pathPartExists) {
-            continue
-        }
         foreach ($launcherName in @("tg.com", "tg.exe", "tg.bat", "tg.cmd", "tg.ps1", "tg")) {
-            $candidatePath = Join-Path $pathPart $launcherName
-            $candidateExists = $false
+            $candidatePath = "$pathPart\$launcherName"
             try {
-                $candidateExists = Test-Path -LiteralPath $candidatePath -ErrorAction Stop
-            } catch {
-                continue
-            }
-            if (!$candidateExists) {
-                continue
-            }
-            try {
-                $resolvedCandidate = (Resolve-Path -LiteralPath $candidatePath -ErrorAction Stop).Path
-            } catch {
-                continue
-            }
-            if ($managedPathSet.ContainsKey($resolvedCandidate.ToLowerInvariant())) {
-                continue
-            }
-            $candidateVersion = ""
-            $versionProbeFailed = $false
-            try {
-                $candidateProbe = Invoke-BridgeVersionProbe -ExecutablePath $candidatePath -TimeoutMs 5000
-                if ($candidateProbe.TimedOut -or ($candidateProbe.ExitCode -ne 0)) {
-                    $versionProbeFailed = $true
-                } else {
-                    $candidateVersion = [string]$candidateProbe.FirstLine
-                }
-            } catch {
-                $versionProbeFailed = $true
-            }
-            if ($versionProbeFailed -or !$candidateVersion) {
-                if (Remove-StalePythonPackageLauncher `
-                        -candidatePath $candidatePath `
-                        -candidateVersion "<unreadable --version>") {
+                if (!(Test-Path -LiteralPath $candidatePath -PathType Leaf -ErrorAction Stop)) {
                     continue
                 }
-                continue
-            }
-            if (!(Test-TensorGrepLauncher -CandidatePath $candidatePath -VersionLine $candidateVersion)) {
-                continue
-            }
-            if (Remove-StalePythonPackageLauncher `
-                    -candidatePath $candidatePath `
-                    -candidateVersion $candidateVersion) {
-                continue
-            }
-            $candidateDir = Split-Path -Parent $candidatePath
-            if ((Split-Path -Leaf $candidateDir) -eq "Scripts") {
-                Write-Warning (
-                    "WARNING: tensor-grep-looking Python Scripts tg launcher remains ahead of " +
-                    "managed shim because package ownership could not be verified: " +
-                    "$candidatePath ($candidateVersion). Remove it or move the managed shim " +
-                    "directories earlier in Machine PATH."
-                )
-                continue
-            }
-            try {
-                Remove-Item -LiteralPath $candidatePath -Force -ErrorAction Stop
-                Write-Host "Removed unmanaged tg launcher from PATH: $candidatePath ($candidateVersion)"
             } catch {
-                if (Remove-StalePythonPackageLauncher `
-                        -candidatePath $candidatePath `
-                        -candidateVersion $candidateVersion) {
-                    continue
-                }
+                Write-Verbose "Skipping inaccessible PATH entry while checking tg launchers: $candidatePath"
+                continue
+            }
+            # One of our own folders by another route, such as a junction, holds the same files.
+            $isOurs = $false
+            try {
+                $hash = (Get-FileHash -LiteralPath $candidatePath -ErrorAction Stop).Hash
+                $isOurs = @($ownDirs | Where-Object { Test-Path -LiteralPath "$_\$launcherName" -PathType Leaf } |
+                    Where-Object { (Get-FileHash -LiteralPath "$_\$launcherName" -ErrorAction SilentlyContinue).Hash -eq $hash }).Count -gt 0
+            } catch {
+                Write-Verbose "Could not compare $candidatePath with this installation: $_"
+            }
+            if ($isOurs) {
+                continue
+            }
+            if (!(Remove-StalePythonPackageLauncher -candidatePath $candidatePath)) {
                 Write-Warning (
-                    "WARNING: stale tg launcher remains ahead of managed shim: " +
-                    "$candidatePath ($candidateVersion). Remove it or move the managed shim " +
-                    "directories earlier in Machine PATH."
+                    "$candidatePath was left untouched: it is not part of this installation. If it runs instead " +
+                    "of the new tg, rename or delete it, or move its directory later on PATH."
                 )
             }
         }
@@ -1329,7 +1246,6 @@ exec "`$TG_PYTHON" -I -X utf8 -m tensor_grep "`$@"
     # script. This collapses the compat-shim invocation from 2 bash-process hops to 1.
     $expectedBridgeVersion = "tg $installedVersion"
     $installedShimPaths = @()
-    $skippedShimDirs = @()
     foreach ($shimDir in $shimDirs) {
         if (!(Test-Path $shimDir)) {
             New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
@@ -1365,7 +1281,6 @@ exec "`$TG_PYTHON" -I -X utf8 -m tensor_grep "`$@"
             }
         }
         if ($skipReasons.Count -gt 0) {
-            $skippedShimDirs += $shimDir
             Write-Warning (
                 "Leaving $shimDir untouched: no tensor-grep shim was written there. $($skipReasons -join ' ') " +
                 "To get the shims there, delete or rename it, then rerun. " +
@@ -1492,44 +1407,14 @@ exit `$LASTEXITCODE
     $currentPathParts = @($managedPathDirs + ($currentPathParts | Where-Object { $managedPathDirs -notcontains $_ }))
     $env:Path = ($currentPathParts -join ';')
 
-    # Remove unmanaged tensor-grep launchers from effective PATH entries that User PATH cannot outrank.
-    $managedPathSet = @{}
-    foreach ($managedPath in @($nativeFrontdoorPath, $frontdoorCmdPath, $frontdoorPs1Path, $frontdoorBashPath) + $installedShimPaths) {
-        if (Test-Path -LiteralPath $managedPath) {
-            $managedPathSet[((Resolve-Path -LiteralPath $managedPath).Path.ToLowerInvariant())] = $true
-        }
-    }
+    # Look for other tg launchers on PATH. The shim loop above already dealt with our own directories,
+    # and everything below $installDir belongs to this installation.
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
-    $effectivePathParts = @()
-    # A directory reported as left untouched must not be probed or cleaned below.
-    $unresolvedSkippedDir = $false
-    $skippedDirSet = @($skippedShimDirs | ForEach-Object {
-            $dir = $_
-            try { $real = Resolve-LinkedDirectory -Path $dir } catch { $real = [System.IO.Path]::GetFullPath($dir).TrimEnd('\'); $unresolvedSkippedDir = $true }
-            if ($real.StartsWith('\\?\Volume{')) { $unresolvedSkippedDir = $true }
-            $real
-        })
-    foreach ($pathText in @($originalProcessPath, $machinePath, $userPath)) {
-        if (!$pathText) {
-            continue
-        }
-        foreach ($pathPart in ($pathText -split ';')) {
-            $trimmedPathPart = $pathPart.Trim()
-            $comparablePathPart = $trimmedPathPart
-            try { $comparablePathPart = Resolve-LinkedDirectory -Path $trimmedPathPart }
-            catch { try { $comparablePathPart = [System.IO.Path]::GetFullPath($trimmedPathPart).TrimEnd('\') } catch {} }
-            if ($trimmedPathPart -and $skippedDirSet -notcontains $comparablePathPart -and $effectivePathParts -notcontains $trimmedPathPart) {
-                $effectivePathParts += $trimmedPathPart
-            }
-        }
-    }
-    if ($unresolvedSkippedDir) {
-        Write-Warning "Skipping stale-launcher cleanup: a shim directory that was left untouched could not be resolved."
-    } else {
-        Remove-StalePathLauncher `
-            -effectivePathParts $effectivePathParts `
-            -managedPathSet $managedPathSet
-    }
+    $effectivePathParts = ("$originalProcessPath;$machinePath;$userPath" -split ';') |
+        ForEach-Object { $_.Trim().Trim('"').TrimEnd('\') } |
+        Where-Object { $_ -and $managedPathDirs -notcontains $_ -and !$_.StartsWith("$installDir\", 'OrdinalIgnoreCase') } |
+        Sort-Object -Unique
+    Remove-StalePathLauncher -effectivePathParts $effectivePathParts -ownDirs $managedPathDirs
 
     # 6. Add Alias to both PowerShell 7 and Windows PowerShell profiles.
     $docsPath = [Environment]::GetFolderPath("MyDocuments")
