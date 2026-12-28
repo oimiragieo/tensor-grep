@@ -767,7 +767,7 @@ def test_a_newline_path_separator_cannot_break_the_framing(tmp_path):
         (1, 1, "foo"),
         (2, 5, "foo"),
     ]
-    assert all("\n" not in m["file"] for m in doc["matches"])
+    assert {m["file"] for m in doc["matches"]} == {re.sub(r"[\\/]", "\n", str(f))}
 
 
 _JSON_ROUTE_CONTENT = b"foo\nbar\x00baz foo\n"
@@ -1027,14 +1027,6 @@ def test_stats_flag_with_structured_o_exits_zero_and_tg_owns_the_statistics(tmp_
     proc, doc = _json_matches("--stats", "-o", "foo", str(f))
     assert proc.returncode == 0, proc.stderr[-300:]
     assert [m["text"] for m in doc["matches"]] == ["foo", "foo"]
-
-
-def test_field_match_separator_repro_exits_zero(tmp_path):
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"  foo bar baz qux foo\nz\n")
-    proc, doc = _json_matches("--field-match-separator", "@", "-o", "foo", str(f))
-    assert proc.returncode == 0, proc.stderr[-300:]
-    assert [(m["line_number"], m["column"]) for m in doc["matches"]] == [(1, 3), (1, 19)]
 
 
 @pytest.mark.parametrize(

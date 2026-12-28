@@ -84,7 +84,8 @@ def test_wheel_json_mixed_stdin_and_file_reports_both_sources(tmp_path: Path) ->
     payload = json.loads(proc.stdout)
     assert payload["total_matches"] == 4
     assert payload["total_files"] == 2
-    assert payload["matched_file_paths"] == ["<stdin>", str(sample_file)]
+    # ripgrep searches the two sources in parallel, so their order is not fixed.
+    assert sorted(payload["matched_file_paths"]) == sorted(["<stdin>", str(sample_file)])
 
 
 def test_wheel_json_empty_stdin_exits_one() -> None:

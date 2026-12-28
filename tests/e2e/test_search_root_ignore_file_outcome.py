@@ -10,11 +10,8 @@ real `rg` binary over an actual non-git fixture directory, and asserting on the 
 file set.
 
 Skipped whenever a real `rg` binary cannot be resolved (mirrors `tests/e2e/test_rg_parity_edges.py`
-and the `rg_path` fixture in `tests/conftest.py`) -- notably, the standard Linux/macOS
-`test-python` CI runners do not install ripgrep, so this suite skips there; it runs on Windows
-CI (bundled `benchmarks/rg.zip` fallback in `resolve_pinned_rg_binary`), in the
-`benchmark-regression` job (`.github/workflows/ci.yml` installs ripgrep via apt), and locally on
-any machine with `rg` on PATH.
+and the `rg_path` fixture in `tests/conftest.py`). Of the `test-python` CI jobs only Linux
+Python 3.12 has ripgrep.
 
 ALSO skipped whenever no compiled native `tg` binary is discoverable (`resolve_native_tg_binary`):
 the #264 fix lives ONLY in `rust_core/src/rg_passthrough.rs`, reached through that binary's own

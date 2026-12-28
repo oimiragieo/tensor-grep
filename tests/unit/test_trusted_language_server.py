@@ -162,6 +162,7 @@ def test_repository_xcrun_and_sourcekit_are_not_used(
         _plant(repo / "tools", "sourcekit-lsp", suffix).parent,
     )
     monkeypatch.setattr(lsp_provider_setup, "sys_platform", lambda: "darwin")
+    monkeypatch.setattr(lsp_hints, "_DARWIN_SWIFT_PATHS", ())  # a Mac with Xcode has its own copy
     started: list[object] = []
     monkeypatch.setattr(lsp_provider_setup.subprocess, "run", lambda *a, **_k: started.append(a))
 
