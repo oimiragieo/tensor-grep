@@ -36,7 +36,7 @@ pub use binary::emit_index_binary_match_warning;
 pub(crate) use binary::{
     binary_file_matches_pattern, first_binary_nul_offset, index_binary_matcher,
 };
-use binary::{binary_file_matches_pattern_with_config, emit_binary_match_warning};
+use binary::{binary_file_matches_pattern_with_config, emit_binary_match_warning, has_bom};
 
 const JSON_OUTPUT_VERSION: u32 = 1;
 const LARGE_FILE_CHUNK_THRESHOLD_BYTES: usize = 50 * 1024 * 1024;

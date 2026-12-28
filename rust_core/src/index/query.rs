@@ -145,11 +145,15 @@ impl TrigramIndex {
         let matcher = SearchMatcher::new(pattern, ignore_case, fixed_strings)?;
         let binary_matcher =
             crate::native_search::index_binary_matcher(pattern, ignore_case, fixed_strings);
+        let named_file = self.canonical_root.is_file();
         let mut files: Vec<_> = work.into_iter().collect();
         files.sort_by(|left, right| left.0.cmp(&right.0));
         let scanned: Vec<Result<FileQueryMatches>> = files
             .par_iter()
-            .map(|(path, lines)| collect_matches(path, lines.as_deref(), &matcher, &binary_matcher))
+            .map(|(path, lines)| {
+                let lines = lines.as_deref();
+                collect_matches(path, lines, named_file, &matcher, &binary_matcher)
+            })
             .collect();
 
         let mut matches = Vec::new();
@@ -169,6 +173,7 @@ impl TrigramIndex {
 pub(crate) fn collect_matches(
     file: &Path,
     candidate_lines: Option<&[usize]>,
+    named_file: bool,
     matcher: &SearchMatcher,
     binary_matcher: &Result<RegexMatcher>,
 ) -> Result<FileQueryMatches> {
@@ -183,7 +188,9 @@ pub(crate) fn collect_matches(
 
     let candidate_lines: Option<HashSet<usize>> =
         candidate_lines.map(|lines| lines.iter().copied().collect());
-    let mut reader = BufReader::new(crate::search_file_open::open_native_search_file(file)?);
+    let mut reader = BufReader::new(crate::native_search::binary::bom_decoded(
+        crate::search_file_open::open_native_search_file(file)?,
+    ));
     let mut bytes = Vec::new();
     let mut line_number = 0usize;
     let mut results = Vec::new();
@@ -217,7 +224,8 @@ pub(crate) fn collect_matches(
             });
         }
     }
-    if saw_late_nul {
+    // Like `named_file_config`: a file named on the command line is searched past a late NUL.
+    if saw_late_nul && !named_file {
         if let Ok(binary_matcher) = binary_matcher.as_ref() {
             if let Some(offset) =
                 crate::native_search::binary::native_binary_nul_offset(binary_matcher, file)?

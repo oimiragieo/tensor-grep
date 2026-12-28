@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const MMAP_INDEX_MAGIC: &[u8; 4] = b"TGMM";
-const MMAP_INDEX_VERSION: u32 = 5;
+// 5 -> 6: files with a byte order mark are decoded before their trigrams are made.
+const MMAP_INDEX_VERSION: u32 = 6;
 const MMAP_HEADER_LEN: usize = 104;
 const MMAP_HMAC_LEN: usize = 32;
 const MMAP_FILE_RECORD_LEN: usize = 72;
@@ -738,6 +739,7 @@ impl MmapIndex {
         let matcher = crate::index::query::SearchMatcher::new(pattern, ignore_case, fixed_strings)?;
         let binary_matcher =
             crate::native_search::index_binary_matcher(pattern, ignore_case, fixed_strings);
+        let named_file = self.canonical_root.is_file();
         let mut files: Vec<_> = work.into_iter().collect();
         files.sort_by(|left, right| left.0.cmp(&right.0));
         let scanned: Vec<Result<FileQueryMatches>> = files
@@ -746,6 +748,7 @@ impl MmapIndex {
                 crate::index::query::collect_matches(
                     path,
                     lines.as_deref(),
+                    named_file,
                     &matcher,
                     &binary_matcher,
                 )

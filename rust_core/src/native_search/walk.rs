@@ -993,7 +993,8 @@ pub(super) fn should_use_chunk_parallel_search(
         return Ok(false);
     }
 
-    let file_len = open_search_file(path)?
+    let file = open_search_file(path)?;
+    let file_len = file
         .metadata()
         .with_context(|| {
             format!(
@@ -1002,7 +1003,15 @@ pub(super) fn should_use_chunk_parallel_search(
             )
         })?
         .len();
-    Ok(file_len >= config.large_file_chunk_threshold_bytes as u64)
+    if file_len < config.large_file_chunk_threshold_bytes as u64 {
+        return Ok(false);
+    }
+    // Chunks are raw byte ranges; only the serial searcher decodes a byte order mark.
+    let mut prefix = Vec::with_capacity(3);
+    file.take(3)
+        .read_to_end(&mut prefix)
+        .with_context(|| format!("failed to read native search path {}", path.display()))?;
+    Ok(!has_bom(&prefix))
 }
 
 pub(super) fn configured_chunk_parallelism_threads(config: &NativeSearchConfig) -> usize {
