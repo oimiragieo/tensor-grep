@@ -285,10 +285,11 @@ the current version has no tag, and a rerun of the push that tagged it. So does 
 The stable matrix tests Linux and Windows. Scheduled runs add macOS and advisory Rust nightly
 on Linux and Windows. Monthly runs also test Python 3.13 and 3.14. Windows splits whole modules
 between three deterministic shards balanced on `tests/windows_shard_durations.json`; an unlisted
-module still runs. Refresh that file from a green run with
+module still runs. Linux splits them the same way between two shards per Python version. Refresh that file from a green run with
 `gh run download <run-id> -p "pytest-timings-windows-*" -D <dir>` and then
-`python scripts/refresh_shard_durations.py <dir>`. Linux Python 3.12 reports branch coverage and runs the log typicality
-timing checks separately without tracing. Set the repository
+`python scripts/refresh_shard_durations.py <dir>`. Linux Python 3.12 measures branch coverage in both shards, and
+`test-python-coverage` combines them. Its first shard runs the log typicality timing checks
+separately without tracing. Set the repository
 variable `COVERAGE_FLOOR` to the measured percentage rounded down, capped initially at 60.
 Raise it only after consistent results. The default of zero collects the baseline.
 

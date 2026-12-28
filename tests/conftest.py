@@ -2,6 +2,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,21 @@ def pytest_configure(config):
         config._gpu_available = False
 
 
+# Its `cargo run` calls build the debug `tg` that later tests look for.
+TG_BUILDER = "tests/e2e/test_routing_parity.py"
+
+
+def pytest_runtest_setup(item):
+    # Only one Linux shard runs TG_BUILDER, so each builds at the same point in the test order.
+    due = getattr(item.config, "_build_tg", False) and item.nodeid.split("::", 1)[0] > TG_BUILDER
+    if due and shutil.which("cargo"):
+        item.config._build_tg = False
+        manifest = Path(__file__).resolve().parents[1] / "rust_core" / "Cargo.toml"
+        subprocess.run(
+            ["cargo", "build", "--manifest-path", str(manifest), "--bin", "tg"], check=True
+        )
+
+
 def pytest_collection_modifyitems(config, items):
     # Keep module fixtures together. Child pytest processes must not inherit this selection.
     shard = os.environ.pop("TG_WINDOWS_SHARD", "")
@@ -51,6 +67,7 @@ def pytest_collection_modifyitems(config, items):
             (selected if target == shard else excluded).append(item)
         config.hook.pytest_deselected(items=excluded)
         items[:] = selected
+        config._build_tg = sys.platform == "linux"
 
     if not getattr(config, "_gpu_available", False):
         skip_gpu = pytest.mark.skip(reason="CUDA GPU not available")
