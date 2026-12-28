@@ -6,6 +6,8 @@ from pathlib import Path
 from validate_release_binary_artifacts import EXPECTED_BINARY_PROFILES, validate_artifacts
 
 MANAGED_ASSETS = ("sbom-rust.json", "sbom-python.json", "CHECKSUMS.txt")
+# Uploaded and listed in CHECKSUMS.txt, but not signed or attested on their own.
+INSTALLER_ASSETS = ("install.ps1", "install.sh")
 PACKAGE_ASSETS = (
     "package-manager-bundle/homebrew-tap/Formula/tensor-grep.rb",
     "package-manager-bundle/PUBLISH_INSTRUCTIONS.md",
@@ -49,7 +51,8 @@ def prepare_release_asset_paths(
     subjects.extend(_checked_file(artifacts_dir / name, artifacts_dir) for name in MANAGED_ASSETS)
     uploads = [*subjects]
     uploads.extend(
-        _checked_file(artifacts_dir / relative, artifacts_dir) for relative in PACKAGE_ASSETS
+        _checked_file(artifacts_dir / relative, artifacts_dir)
+        for relative in (*INSTALLER_ASSETS, *PACKAGE_ASSETS)
     )
     winget = sorted(
         (artifacts_dir / "package-manager-bundle" / "winget-pkgs" / "manifests").rglob(

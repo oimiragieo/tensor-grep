@@ -11,7 +11,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from generate_release_rust_sbom import generate_rust_sbom  # noqa: E402
-from prepare_release_asset_paths import MANAGED_ASSETS, PACKAGE_ASSETS  # noqa: E402
+from prepare_release_asset_paths import (  # noqa: E402
+    INSTALLER_ASSETS,
+    MANAGED_ASSETS,
+    PACKAGE_ASSETS,
+)
 from verify_release_subject_attestations import (  # noqa: E402
     verify_release_subject_attestations,
 )
@@ -38,6 +42,7 @@ def artifacts(tmp_path: Path) -> Path:
         path.write_bytes(name.encode())
     for relative in (
         *MANAGED_ASSETS,
+        *INSTALLER_ASSETS,
         *PACKAGE_ASSETS,
         "package-manager-bundle/winget-pkgs/manifests/o/oimiragieo/tensor-grep/1.2.3/oimiragieo.tensor-grep.yaml",
     ):

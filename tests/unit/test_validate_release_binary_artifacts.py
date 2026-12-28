@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import sys
@@ -88,23 +89,35 @@ def test_should_emit_checksum_manifest(tmp_path: Path):
     assert "tg-windows-amd64-cpu.exe" in content
 
 
-def test_should_include_only_both_managed_sboms_in_checksum_manifest(tmp_path: Path):
+def test_should_include_all_managed_extra_assets_in_checksum_manifest(tmp_path: Path):
     module = _load_module()
     _touch(tmp_path / "tg-linux-amd64-cpu")
     rust_sbom = tmp_path / "sbom-rust.json"
     python_sbom = tmp_path / "sbom-python.json"
     rust_sbom.write_text("rust", encoding="utf-8")
     python_sbom.write_text("python", encoding="utf-8")
+    install_ps1 = tmp_path / "install.ps1"
+    install_sh = tmp_path / "install.sh"
+    install_ps1.write_bytes(b"ps1")
+    install_sh.write_bytes(b"#!/bin/sh\n")
     out = tmp_path / "CHECKSUMS.txt"
 
     module.write_checksums(
         tmp_path,
         out,
-        additional_assets=[rust_sbom, python_sbom],
+        additional_assets=[rust_sbom, python_sbom, install_ps1, install_sh],
     )
 
     names = {line.split("  ", 1)[1] for line in out.read_text(encoding="utf-8").splitlines()}
-    assert names == {"tg-linux-amd64-cpu", "sbom-rust.json", "sbom-python.json"}
+    assert names == {
+        "tg-linux-amd64-cpu",
+        "sbom-rust.json",
+        "sbom-python.json",
+        "install.ps1",
+        "install.sh",
+    }
+    digest = hashlib.sha256(b"#!/bin/sh\n").hexdigest()
+    assert f"{digest}  install.sh\n" in out.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -113,6 +126,8 @@ def test_should_include_only_both_managed_sboms_in_checksum_manifest(tmp_path: P
         ["sbom-rust.json"],
         ["sbom-rust.json", "other.json"],
         ["sbom-rust.json", "sbom-rust.json"],
+        ["sbom-rust.json", "sbom-python.json"],
+        ["sbom-rust.json", "sbom-python.json", "install.ps1"],
     ],
 )
 def test_should_reject_unmanaged_or_incomplete_checksum_assets(
@@ -125,7 +140,7 @@ def test_should_reject_unmanaged_or_incomplete_checksum_assets(
         _touch(asset)
         assets.append(asset)
 
-    with pytest.raises(ValueError, match="both managed SBOM files"):
+    with pytest.raises(ValueError, match="SBOM files and install scripts"):
         module.write_checksums(tmp_path, tmp_path / "CHECKSUMS.txt", additional_assets=assets)
 
 
@@ -133,12 +148,19 @@ def test_should_reject_missing_managed_checksum_asset(tmp_path: Path) -> None:
     module = _load_module()
     rust_sbom = tmp_path / "sbom-rust.json"
     rust_sbom.write_text("rust", encoding="utf-8")
+    _touch(tmp_path / "install.ps1")
+    _touch(tmp_path / "install.sh")
 
     with pytest.raises(ValueError, match="Missing additional release checksum asset"):
         module.write_checksums(
             tmp_path,
             tmp_path / "CHECKSUMS.txt",
-            additional_assets=[rust_sbom, tmp_path / "sbom-python.json"],
+            additional_assets=[
+                rust_sbom,
+                tmp_path / "sbom-python.json",
+                tmp_path / "install.ps1",
+                tmp_path / "install.sh",
+            ],
         )
 
 
@@ -149,6 +171,8 @@ def test_should_reject_checksum_output_aliasing_sbom(tmp_path: Path, alias_kind:
     python_sbom = tmp_path / "sbom-python.json"
     rust_sbom.write_text("rust", encoding="utf-8")
     python_sbom.write_text("python", encoding="utf-8")
+    _touch(tmp_path / "install.ps1")
+    _touch(tmp_path / "install.sh")
     output = rust_sbom
     if alias_kind != "direct":
         output = tmp_path / f"CHECKSUMS-{alias_kind}.txt"
@@ -164,7 +188,12 @@ def test_should_reject_checksum_output_aliasing_sbom(tmp_path: Path, alias_kind:
         module.write_checksums(
             tmp_path,
             output,
-            additional_assets=[rust_sbom, python_sbom],
+            additional_assets=[
+                rust_sbom,
+                python_sbom,
+                tmp_path / "install.ps1",
+                tmp_path / "install.sh",
+            ],
         )
     assert rust_sbom.read_text(encoding="utf-8") == "rust"
 
@@ -189,6 +218,10 @@ def test_main_refuses_checksum_output_aliasing_sbom(
     python_sbom = tmp_path / "sbom-python.json"
     rust_sbom.write_text("rust", encoding="utf-8")
     python_sbom.write_text("python", encoding="utf-8")
+    install_ps1 = tmp_path / "install.ps1"
+    install_sh = tmp_path / "install.sh"
+    _touch(install_ps1)
+    _touch(install_sh)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -204,6 +237,10 @@ def test_main_refuses_checksum_output_aliasing_sbom(
             str(rust_sbom),
             "--additional-checksum-asset",
             str(python_sbom),
+            "--additional-checksum-asset",
+            str(install_ps1),
+            "--additional-checksum-asset",
+            str(install_sh),
         ],
     )
 
@@ -221,6 +258,10 @@ def test_main_wires_managed_sboms_into_checksum_manifest(
     python_sbom = tmp_path / "sbom-python.json"
     rust_sbom.write_text("rust", encoding="utf-8")
     python_sbom.write_text("python", encoding="utf-8")
+    install_ps1 = tmp_path / "install.ps1"
+    install_sh = tmp_path / "install.sh"
+    _touch(install_ps1)
+    _touch(install_sh)
     out = tmp_path / "CHECKSUMS.txt"
     monkeypatch.setattr(
         sys,
@@ -237,6 +278,10 @@ def test_main_wires_managed_sboms_into_checksum_manifest(
             str(rust_sbom),
             "--additional-checksum-asset",
             str(python_sbom),
+            "--additional-checksum-asset",
+            str(install_ps1),
+            "--additional-checksum-asset",
+            str(install_sh),
         ],
     )
 

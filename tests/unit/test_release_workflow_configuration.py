@@ -243,11 +243,9 @@ def test_native_publisher_uses_minimal_script_dependencies() -> None:
         "verify_release_subject_attestations.py": [],
         "verify_github_release_assets.py": [],
     }
-    commands = [
-        shlex.split(step["run"])
-        for step in steps
-        if step.get("run", "").lstrip().startswith("uv run ")
-    ]
+    copy_installers = "cp scripts/install.ps1 scripts/install.sh artifacts/\n"
+    runs = [step.get("run", "").removeprefix(copy_installers) for step in steps]
+    commands = [shlex.split(run) for run in runs if run.lstrip().startswith("uv run ")]
     assert len(commands) == len(expected)
     for command in commands:
         script_index = command.index("python") + 1

@@ -82,10 +82,13 @@ def write_checksums(
 ) -> None:
     protected_assets = _iter_release_binaries(artifacts_dir)
     if additional_assets:
-        allowed = {"sbom-rust.json", "sbom-python.json"}
+        allowed = {"sbom-rust.json", "sbom-python.json", "install.ps1", "install.sh"}
         names = [asset.name for asset in additional_assets]
         if set(names) != allowed or len(names) != len(allowed):
-            raise ValueError("Additional release checksum assets must be both managed SBOM files")
+            raise ValueError(
+                "Additional release checksum assets must be all managed SBOM files "
+                "and install scripts"
+            )
         for asset in additional_assets:
             if not asset.is_file():
                 raise ValueError(f"Missing additional release checksum asset: {asset}")
@@ -145,7 +148,7 @@ def main() -> int:
         type=Path,
         action="append",
         default=[],
-        help="Add one of the two managed SBOM assets to CHECKSUMS.txt.",
+        help="Add a managed SBOM or install script to CHECKSUMS.txt (all four are required).",
     )
     args = parser.parse_args()
 

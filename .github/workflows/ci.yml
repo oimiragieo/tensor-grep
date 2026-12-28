@@ -2101,11 +2101,14 @@ jobs:
 
       - name: Validate release asset matrix and generate checksums
         run: |
+          cp scripts/install.ps1 scripts/install.sh artifacts/
           uv run --no-project --python 3.12 -- python scripts/validate_release_binary_artifacts.py \
             --artifacts-dir artifacts \
             --checksums-out artifacts/CHECKSUMS.txt \
             --additional-checksum-asset artifacts/sbom-rust.json \
             --additional-checksum-asset artifacts/sbom-python.json \
+            --additional-checksum-asset artifacts/install.ps1 \
+            --additional-checksum-asset artifacts/install.sh \
             --expected-profile "$RELEASE_NATIVE_ASSET_PROFILE"
 
       - name: Build package-manager publish bundle

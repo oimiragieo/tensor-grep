@@ -36,6 +36,8 @@ def artifacts(tmp_path: Path) -> Path:
         "sbom-rust.json",
         "sbom-python.json",
         "CHECKSUMS.txt",
+        "install.ps1",
+        "install.sh",
         *MODULE.PACKAGE_ASSETS,
         "package-manager-bundle/winget-pkgs/manifests/o/oimiragieo/tensor-grep/1.2.3/oimiragieo.tensor-grep.yaml",
     ):
@@ -52,10 +54,13 @@ def test_prepare_release_asset_paths_returns_exact_managed_sets(artifacts: Path)
     assert {path.name for path in subjects} == {*NATIVE, *MODULE.MANAGED_ASSETS}
     assert set(subjects).issubset(uploads)
     assert len(subjects) == 8
-    assert len(uploads) == 12
+    assert {"install.ps1", "install.sh"} <= {path.name for path in uploads}
+    assert len(uploads) == 14
 
 
-@pytest.mark.parametrize("missing", ["sbom-rust.json", "CHECKSUMS.txt"])
+@pytest.mark.parametrize(
+    "missing", ["sbom-rust.json", "CHECKSUMS.txt", "install.ps1", "install.sh"]
+)
 def test_prepare_release_asset_paths_rejects_missing_managed_asset(
     artifacts: Path, missing: str
 ) -> None:
