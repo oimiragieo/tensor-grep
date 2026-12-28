@@ -96,6 +96,7 @@ pub mod search_error;
 mod search_file_open;
 pub mod structural_index;
 pub mod trusted_program;
+mod typed_stdin;
 pub mod win_job;
 
 use crate::backend_ast::{collect_source_files, resolve_language, AstBackend};

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -70,7 +71,41 @@ def deadline_capped_timeout_seconds(
     return min(base_timeout_seconds, remaining)
 
 
+def _stdin_is_terminal() -> bool:
+    if not os.isatty(0):  # False, not an exception, when fd 0 is closed
+        return False
+    if sys.platform != "win32":
+        return True
+    # Windows calls NUL a terminal too; only a console has a console mode.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    get_mode = ctypes.WinDLL("kernel32").GetConsoleMode
+    get_mode.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    get_mode.restype = wintypes.BOOL
+    return bool(get_mode(msvcrt.get_osfhandle(0), ctypes.byref(wintypes.DWORD())))
+
+
+def _typed_at_terminal() -> bool:
+    """A person types what this search reads (`-f -`, a `-` path): no time limit can suit them.
+
+    Mirrors `rust_core/src/typed_stdin.rs`. It can over-match (`-r -`); at a terminal such a
+    search has no time limit.
+    """
+    return (
+        any(
+            arg in ("-", "--file=-")
+            or (arg[:1] == "-" and arg[:2] != "--" and arg.endswith(("f-", "f=-")))
+            for arg in sys.argv[1:]
+        )
+        and _stdin_is_terminal()
+    )
+
+
 def configured_ripgrep_timeout_seconds() -> float:
+    if _typed_at_terminal():
+        return 2_000_000.0  # in effect none: the longest wait every platform's poll() accepts
     sidecar_ms = os.environ.get("TG_SIDECAR_TIMEOUT_MS")
     if sidecar_ms is not None:
         try:
