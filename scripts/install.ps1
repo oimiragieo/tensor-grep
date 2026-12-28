@@ -656,6 +656,119 @@ function Remove-StalePathLauncher {
     }
 }
 
+function Update-TgProfile {
+    param([string]$Path, [string]$Line, [string]$Frontdoor)
+
+    Set-StrictMode -Off
+    $temp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    $exists = $false
+    $copy = ""
+    try {
+        [byte[]]$bytes = @()
+        $exists = Test-Path -LiteralPath $Path
+        if ($exists) { $bytes = [System.IO.File]::ReadAllBytes($Path) }
+        # A decoding that writes every byte back: the UTF-16 BOM's, else strict UTF-8, else one char per byte.
+        $head = "$($bytes[0..2])"
+        $encoding = New-Object System.Text.UTF8Encoding($false, $true)
+        if ($head -match '^(255 254|254 255)') {
+            $encoding = New-Object System.Text.UnicodeEncoding(($head -match '^254'), $false, $true)
+        }
+        try {
+            $text = $encoding.GetString($bytes)
+        } catch {
+            if ($head -match '^(255 254|254 255|239 187 191)') { throw }
+            $encoding = [System.Text.Encoding]::GetEncoding(28591)
+            $text = $encoding.GetString($bytes)
+        }
+        if ($text.Contains([string][char]0)) { throw "it looks like UTF-16 without a byte order mark" }
+        $body = $text.TrimStart([char]0xFEFF)
+        $tokens = $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($body, [ref]$tokens, [ref]$errors)
+        if ($errors) {
+            # Windows PowerShell cannot parse some PowerShell 7 profiles.
+            if (($body -split '\r?\n') -ccontains $Line) { return }
+            if ($body -match '\btg\b') { throw "this PowerShell cannot parse it, and it mentions tg" }
+        }
+        # Only these whole statements outside a function, as some installer version wrote them, are ours.
+        $ownShape = '^(function tg \{ & "[^"]*\\\.tensor-grep\\bin\\tg\.ps1" @args \}|Set-Alias -Name tg -Value "[^"]*\\\.tensor-grep\\(\.venv\\Scripts\\tg\.exe|bin\\tg\.cmd)"( -Scope Global)?)$'
+        $ours = @()
+        $theirs = @()
+        foreach ($node in $ast.FindAll({ $true }, $true)) {
+            $name = $command = ""
+            $statement = $node
+            if ($node -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+                $name = $node.Name
+            } elseif ($node -is [System.Management.Automation.Language.AssignmentStatementAst]) {
+                if ($node.Left.Extent.Text -match '^\$\{?((function|alias):[\w:]+)\}?$') { $name = $Matches[1] }
+            } elseif ($node -is [System.Management.Automation.Language.CommandAst]) {
+                $command = [string]$node.GetCommandName()
+                if ($command -match '^(Set-Alias|New-Alias|sal|nal|Set-Item|New-Item|si|ni)$') {
+                    $bound = [System.Management.Automation.Language.StaticParameterBinder]::BindCommand($node).BoundParameters
+                    $name = "$($bound['Name'].ConstantValue)$($bound['Path'].ConstantValue)"
+                    # New-Item tg makes a file, not a command.
+                    if ($command -match 'i(tem)?$' -and $name -notmatch '^(function|alias):') { $name = "" }
+                    $statement = $node.Parent
+                }
+            }
+            if ($name -notmatch '^((function|alias):\\?)?((global|script|local|private):)?tg$') { continue }
+            $outer = $statement.Parent
+            while ($outer -and $outer -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $outer = $outer.Parent }
+            if (!$outer -and $statement.Extent.Text -match $ownShape) {
+                $ours += $statement.Extent
+            } else {
+                $isAlias = $command -match '^(Set-Alias|New-Alias|sal|nal)$' -or $name -like 'alias:*'
+                $theirs += [PSCustomObject]@{ IsAlias = $isAlias; Start = $node.Extent.StartOffset }
+            }
+        }
+        # An alias beats our function wherever it is; a function wins if it comes after ours.
+        $lastOurs = -1
+        foreach ($extent in $ours) { $lastOurs = [Math]::Max($lastOurs, $extent.StartOffset) }
+        if ($theirs | Where-Object { $_.IsAlias -or $_.Start -gt $lastOurs }) {
+            Write-Warning "Your own tg definition in $Path was left as it is and runs instead of the new tg. Remove it from that file to use the new tg, or run $Frontdoor directly."
+        }
+        $updated = $body
+        foreach ($extent in ($ours | Sort-Object -Property StartOffset -Descending)) {
+            $updated = $updated.Remove($extent.StartOffset, $extent.Text.Length).Insert($extent.StartOffset, $Line)
+        }
+        if (!$ours -and !$theirs) {
+            $eol = if ($body.Contains("`n") -and !$body.Contains("`r`n")) { "`n" } else { "`r`n" }
+            $updated += "$eol# Tensor-Grep Function$eol$Line$eol"
+        }
+        if ($updated -ceq $body) { return }
+        if ($body -match '(?m)^# SIG # Begin signature block') { throw "it is signed, and a change would break the signature" }
+        if (!$errors) {
+            [void][System.Management.Automation.Language.Parser]::ParseInput($updated, [ref]$tokens, [ref]$errors)
+            if ($errors) { throw "it would no longer load with the tg line added" }
+        }
+        # Swapping a symlink or hard link would leave a plain file in its place.
+        if ($exists -and (Get-Item -LiteralPath $Path -Force).LinkType) { throw "it is a link to another file" }
+        if (!$exists) { New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force | Out-Null }
+        [System.IO.File]::WriteAllBytes($temp, $encoding.GetBytes($text.Substring(0, $text.Length - $body.Length) + $updated))
+        # One step, so a crash never leaves a cut profile. Replace keeps the file's ACL and attributes.
+        if ($exists) {
+            [System.IO.File]::Replace($temp, $Path, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($temp, $Path)
+        }
+        Write-Host "Set the tg function in profile: $Path"
+    } catch {
+        $state = "was left unchanged ($($_.Exception.Message))"
+        # A swap that failed halfway can take the profile away: the temporary file then holds all of it.
+        if ($exists -and [System.IO.File]::Exists($temp) -and ![System.IO.File]::Exists($Path)) {
+            try {
+                [System.IO.File]::Move($temp, $Path)
+                return
+            } catch {
+                $copy = $temp
+                $state = "could not be put back ($($_.Exception.Message)). Its whole content is in ${copy}: rename that file"
+            }
+        }
+        Write-Warning "$Path $state. If tg does not run the new install, run $Frontdoor directly."
+    } finally {
+        if (!$copy) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Clear-TensorGrepUvCache {
     param(
         [Parameter(Mandatory = $true)][string]$uvPath,
@@ -1423,29 +1536,22 @@ exit `$LASTEXITCODE
 
     # 6. Add Alias to both PowerShell 7 and Windows PowerShell profiles.
     $docsPath = [Environment]::GetFolderPath("MyDocuments")
-    $profilePaths = @(
-        (Join-Path $docsPath "PowerShell\Microsoft.PowerShell_profile.ps1"),
-        (Join-Path $docsPath "WindowsPowerShell\Microsoft.PowerShell_profile.ps1")
-    )
+    $profilePaths = @()
+    if ($docsPath) {
+        # Join-Path would stop the install if the drive of a redirected Documents folder is missing.
+        $profilePaths = @("PowerShell", "WindowsPowerShell") | ForEach-Object {
+            [System.IO.Path]::Combine($docsPath, $_, "Microsoft.PowerShell_profile.ps1")
+        }
+    } else {
+        Write-Warning "Windows reports no Documents folder, so no PowerShell profile was changed. If tg does not run the new install, run $frontdoorPs1Path directly."
+    }
     $aliasCommand = "function tg { & `"$frontdoorPs1Path`" @args }"
-    $aliasPattern = '(?m)^\s*(Set-Alias\s+-Name\s+tg\s+-Value\s+.*|function\s+tg\s*\{.*\})\s*$'
+    # The two shells read a profile without a BOM differently; an ASCII line reads the same in both.
+    if ($frontdoorPs1Path -match '[^ -~]|[$`]') {
+        $aliasCommand = 'function tg { & "$env:USERPROFILE\.tensor-grep\bin\tg.ps1" @args }'
+    }
     foreach ($profilePath in $profilePaths) {
-        $profileDir = Split-Path -Parent $profilePath
-        if (!(Test-Path $profileDir)) {
-            New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
-        }
-        if (!(Test-Path $profilePath)) {
-            New-Item -ItemType File -Path $profilePath -Force | Out-Null
-        }
-        $profileContent = Get-Content $profilePath -Raw -ErrorAction SilentlyContinue
-        if ($profileContent -match $aliasPattern) {
-            $updatedProfile = [regex]::Replace($profileContent, $aliasPattern, $aliasCommand)
-            Set-Content -Path $profilePath -Value $updatedProfile
-            Write-Host "Updated existing tg function in profile: $profilePath"
-        } else {
-            Add-Content -Path $profilePath -Value "`n# Tensor-Grep Function`n$aliasCommand"
-            Write-Host "Added tg function to profile: $profilePath"
-        }
+        Update-TgProfile -Path $profilePath -Line $aliasCommand -Frontdoor $frontdoorPs1Path
     }
 
     # Ensure current session resolves tg to the newly installed front-door immediately.
