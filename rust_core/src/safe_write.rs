@@ -40,6 +40,10 @@ enum AtomicPublishStage {
     Flush,
     Replace,
     Validated,
+    #[cfg(windows)]
+    Retry,
+    #[cfg(windows)]
+    Renamed,
     ParentSync,
 }
 
@@ -162,6 +166,13 @@ impl AnchoredTarget {
             .lock()
             .map_err(|_| anyhow::anyhow!("target file handle lock poisoned"))? = pinned;
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn pinned_leaf(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Option<File>>> {
+        self.pinned_leaf
+            .lock()
+            .map_err(|_| anyhow::anyhow!("target file handle lock poisoned"))
     }
 
     fn expected_leaf_identity(&self) -> anyhow::Result<Option<FileIdentity>> {
