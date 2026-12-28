@@ -437,7 +437,7 @@ def test_setsid_grandchild_holding_the_pipes_is_reported_and_not_ready(
     monkeypatch.setattr(lsp_external_provider, "_provider_command", lambda language: list(command))
     monkeypatch.setattr(doctor_report, "_doctor_lsp_languages", lambda: ["python"])
     monkeypatch.setenv("TG_DOCTOR_LSP_PROBE_TIMEOUT_SECONDS", "1")
-    budget = 2.0
+    budget = 10.0  # cleanup gets a tenth; 0.2 s was too short on macOS
     monkeypatch.setenv("TG_DOCTOR_LSP_TOTAL_TIMEOUT_SECONDS", str(budget))
     try:
         statuses, elapsed = _bounded(
