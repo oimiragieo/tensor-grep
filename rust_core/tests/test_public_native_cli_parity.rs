@@ -990,3 +990,50 @@ fn test_search_version_is_accepted_on_public_native_frontdoor() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn c20_r2_clusters_holding_n_run_without_python() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "Needle\n").unwrap();
+    // A copy of `tg` with nothing on PATH has no interpreter to fall back to.
+    let exe = dir.path().join(if cfg!(windows) { "tg.exe" } else { "tg" });
+    fs::copy(env!("CARGO_BIN_EXE_tg"), &exe).unwrap();
+    for args in [
+        &["search", "-iN"][..],
+        &["search", "-cN", "-i"],
+        &["search", "--verbose", "-iN"],
+        &["search", "--json", "-iN"],
+        &["-in"],
+    ] {
+        let output = std::process::Command::new(&exe)
+            .current_dir(dir.path())
+            .env("PATH", "")
+            .env_remove("TG_SIDECAR_PYTHON")
+            .args(args)
+            .args(["needle", "a.txt"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+}
+
+#[test]
+fn c20_r2_clusters_holding_s_or_u_reach_the_sidecar() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+    for cluster in ["-is", "-iu"] {
+        let fake_python = fake_python_passthrough_asserting_args_script(
+            dir.path(),
+            &["-m", "tensor_grep", "search", cluster, "needle", "a.txt"],
+            "sidecar ran\n",
+        );
+        let output = tg()
+            .current_dir(dir.path())
+            .args(["search", cluster, "needle", "a.txt"])
+            .env("TG_SIDECAR_PYTHON", &fake_python)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("sidecar ran"), "{cluster}: {output:?}");
+    }
+}

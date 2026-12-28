@@ -132,14 +132,17 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
     while index < tokens.len() {
         let token = &tokens[index];
         match token.as_str() {
-            "-i" | "--ignore-case" => args.ignore_case = true,
-            "-c" | "--count" => args.count = true,
-            "--count-matches" => args.count_matches = true,
-            "-S" | "--smart-case" => args.smart_case = true,
-            "--no-json" => args.no_json = true,
-            "--files-with-matches" | "-l" => args.files_with_matches = true,
-            "--files-without-match" => args.files_without_match = true,
-            "-a"
+            "-i"
+            | "--ignore-case"
+            | "-S"
+            | "--smart-case"
+            | "-c"
+            | "--count"
+            | "--count-matches"
+            | "-l"
+            | "--files-with-matches"
+            | "--files-without-match"
+            | "-a"
             | "--text"
             | "--no-text"
             | "--no-binary"
@@ -155,7 +158,8 @@ fn parse_args(tokens: Vec<OsString>) -> anyhow::Result<RipgrepSearchArgs> {
             | "--no-ignore-global"
             | "--ignore-parent"
             | "--no-ignore-parent"
-            | "--ignore-vcs" => {
+            | "--ignore-vcs"
+            | "--no-json" => {
                 apply_overriding_flag(&mut args, token);
             }
             "-F" | "--fixed-strings" => {
@@ -502,5 +506,23 @@ mod tests {
         assert!(!a.text && a.no_binary);
         let a = parse_flags(&["--no-binary", "-a"]);
         assert!(a.text && !a.no_binary);
+    }
+
+    #[test]
+    fn f12_tg_search_fast_later_case_and_output_mode_flags_win() {
+        let a = parse_flags(&["-S", "-i"]);
+        assert!(a.ignore_case && !a.smart_case);
+        let a = parse_flags(&["-i", "-S"]);
+        assert!(!a.ignore_case && a.smart_case);
+        let a = parse_flags(&["-l", "--files-without-match"]);
+        assert!(!a.files_with_matches && a.files_without_match);
+        let a = parse_flags(&["--files-without-match", "-l"]);
+        assert!(a.files_with_matches && !a.files_without_match);
+        let a = parse_flags(&["-l", "-c"]);
+        assert!(a.count && !a.files_with_matches);
+        let a = parse_flags(&["-c", "-l"]);
+        assert!(a.files_with_matches && !a.count);
+        let a = parse_flags(&["-c", "--count-matches"]);
+        assert!(a.count_matches && !a.count);
     }
 }

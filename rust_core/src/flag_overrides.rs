@@ -13,6 +13,22 @@ pub fn apply_overriding_flag(args: &mut RipgrepSearchArgs, flag: &str) {
         ("vcs", &mut a.ignore_vcs, &mut a.no_ignore_vcs),
     ];
     match flag {
+        "-i" | "--ignore-case" => (a.ignore_case, a.smart_case) = (true, false),
+        "-S" | "--smart-case" => (a.ignore_case, a.smart_case) = (false, true),
+        // One output mode in rg: the last of these replaces the others.
+        "-c"
+        | "--count"
+        | "--count-matches"
+        | "-l"
+        | "--files-with-matches"
+        | "--files-without-match" => {
+            a.count = matches!(flag, "-c" | "--count");
+            a.count_matches = flag == "--count-matches";
+            a.files_with_matches = matches!(flag, "-l" | "--files-with-matches");
+            a.files_without_match = flag == "--files-without-match";
+        }
+        "--json" => (a.json, a.no_json) = (true, false),
+        "--no-json" => (a.json, a.no_json) = (false, true),
         // One mode in rg. `--no-text` and `--no-binary` both mean the default, so both are kept.
         "-a" | "--text" => (a.text, a.no_text, a.no_binary) = (true, false, false),
         "--no-text" => (a.text, a.no_text) = (false, true),

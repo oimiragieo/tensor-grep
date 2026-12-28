@@ -121,7 +121,7 @@ pub struct PositionalCli {
     pub path: Vec<String>,
 
     /// Count matching lines
-    #[arg(short = 'c', long)]
+    #[arg(short = 'c', long, overrides_with = "count")]
     pub count: bool,
 
     /// Show only the total number of matches per file
@@ -193,7 +193,7 @@ pub struct PositionalCli {
     pub vimgrep: bool,
 
     /// Emit tensor-grep aggregate JSON (not rg JSON Lines)
-    #[arg(long, conflicts_with = "ndjson")]
+    #[arg(long, overrides_with = "json", conflicts_with = "ndjson")]
     pub json: bool,
 
     /// Emit tensor-grep newline-delimited JSON rows (not the rg event schema)
@@ -249,10 +249,18 @@ pub struct PositionalCli {
     pub no_ignore_vcs: bool,
 }
 
+/// rg has one output mode: the last of these flags wins.
+const OUTPUT_MODES: [&str; 4] = [
+    "count",
+    "count_matches",
+    "files_with_matches",
+    "files_without_match",
+];
+
 #[derive(Args, Debug, Clone)]
 pub struct SearchArgs {
     /// Case insensitive search
-    #[arg(short = 'i', long)]
+    #[arg(short = 'i', long, overrides_with_all = ["ignore_case", "smart_case"])]
     pub ignore_case: bool,
 
     /// Fixed string matching (disable regex)
@@ -272,11 +280,11 @@ pub struct SearchArgs {
     pub no_invert_match: bool,
 
     /// Count matching lines
-    #[arg(short = 'c', long)]
+    #[arg(short = 'c', long, overrides_with_all = OUTPUT_MODES)]
     pub count: bool,
 
     /// Show only the total number of matches per file
-    #[arg(long = "count-matches")]
+    #[arg(long = "count-matches", overrides_with_all = OUTPUT_MODES)]
     pub count_matches: bool,
 
     /// Show line numbers
@@ -360,7 +368,7 @@ pub struct SearchArgs {
     pub word_regexp: bool,
 
     /// Search case insensitively if the pattern is all lowercase
-    #[arg(short = 'S', long = "smart-case")]
+    #[arg(short = 'S', long = "smart-case", overrides_with_all = ["smart_case", "ignore_case"])]
     pub smart_case: bool,
 
     /// Include/exclude files matching glob
@@ -408,15 +416,15 @@ pub struct SearchArgs {
     pub follow: bool,
 
     /// Search binary files as if they were text
-    #[arg(short = 'a', long)]
+    #[arg(short = 'a', long, overrides_with = "text")]
     pub text: bool,
 
     /// Print only paths with at least one match
-    #[arg(short = 'l', long = "files-with-matches")]
+    #[arg(short = 'l', long = "files-with-matches", overrides_with_all = OUTPUT_MODES)]
     pub files_with_matches: bool,
 
     /// Print only paths containing zero matches
-    #[arg(long = "files-without-match")]
+    #[arg(long = "files-without-match", overrides_with_all = OUTPUT_MODES)]
     pub files_without_match: bool,
 
     /// Only search files matching TYPE
@@ -456,7 +464,7 @@ pub struct SearchArgs {
     pub passthru: bool,
 
     /// Emit machine-readable routing metadata as JSON
-    #[arg(long, conflicts_with = "ndjson")]
+    #[arg(long, overrides_with = "json", conflicts_with = "ndjson")]
     pub json: bool,
 
     /// Emit one JSON object per matching line (newline-delimited)

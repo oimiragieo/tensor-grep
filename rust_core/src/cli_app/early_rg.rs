@@ -18,7 +18,8 @@ use crate::main_env::env_flag_enabled;
 use crate::search_files::format_broad_generated_scan_error;
 use crate::search_flag_registry::{
     collect_search_option_tokens, raw_args_contain_any_flag, search_args_contain_any_flag,
-    SEARCH_OPTION_FIRST_FLAGS, SEARCH_PYTHON_PASSTHROUGH_FLAGS,
+    short_cluster_contains, token_matches_any_flag, SEARCH_OPTION_FIRST_FLAGS,
+    SEARCH_PYTHON_PASSTHROUGH_FLAGS,
 };
 #[cfg(feature = "cuda")]
 use ignore::overrides::OverrideBuilder;
@@ -359,10 +360,8 @@ pub(crate) fn search_format_python_passthrough_args(raw_args: &[OsString]) -> Op
     }
     if structured_output
         && option_tokens.iter().any(|(tok, _)| {
-            matches!(
-                *tok,
-                "-U" | "--multiline" | "--multiline-dotall" | "--null-data"
-            )
+            matches!(*tok, "--multiline" | "--multiline-dotall" | "--null-data")
+                || short_cluster_contains(tok, "-U")
         })
     {
         return Some(args);
@@ -404,7 +403,11 @@ pub(crate) fn json_aggregate_render_flag_conflicts(raw_args: &[OsString]) -> Vec
     };
     let args = extract_search_tail_with_matches(&search_args, None, None);
     let option_tokens = collect_search_option_tokens(&args);
-    if !option_tokens.iter().any(|(tok, _)| *tok == "--json") {
+    // A later `--no-json` turns `--json` off again.
+    let last_json = option_tokens
+        .iter()
+        .rfind(|(tok, _)| matches!(*tok, "--json" | "--no-json"));
+    if !matches!(last_json, Some(("--json", _))) {
         return Vec::new();
     }
     // `--format rg` (last-wins) emits ripgrep JSON Lines, which carry render metadata — allowed.
@@ -415,10 +418,9 @@ pub(crate) fn json_aggregate_render_flag_conflicts(raw_args: &[OsString]) -> Vec
     }
     let mut flagged: Vec<String> = Vec::new();
     for (arg, _) in option_tokens {
-        let base = arg.split('=').next().unwrap_or(arg);
         for group in JSON_INCOMPATIBLE_RENDER_FLAGS {
             let canonical = group[0].to_string();
-            if group.contains(&base) && !flagged.contains(&canonical) {
+            if token_matches_any_flag(arg, group) && !flagged.contains(&canonical) {
                 flagged.push(canonical);
             }
         }
