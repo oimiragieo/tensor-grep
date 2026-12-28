@@ -870,3 +870,185 @@ fn c16_f06_unix_anchored_directory_pops_parent_dir_via_handles() {
     assert_eq!(actual.dev(), expected.dev());
     assert_eq!(actual.ino(), expected.ino());
 }
+
+#[cfg(any(unix, windows))]
+fn only_temp_in(dir: &Path) -> std::path::PathBuf {
+    let mut temps = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains(".tg_tmp_"));
+    let temp = temps
+        .next()
+        .expect("a temp file must exist mid-publication");
+    assert!(temps.next().is_none());
+    temp
+}
+
+/// Publishes over an owner-only (protected) and an inheriting target, both in a folder that grants
+/// Everyone read, calling `inspect` with the temp right after creation and after the content write.
+#[cfg(windows)]
+fn inspect_preserving_temp(inspect: impl Fn(AtomicPublishStage, &Path, &Security)) {
+    use std::os::windows::fs::OpenOptionsExt;
+    for protected in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let granted = std::process::Command::new("icacls")
+            .arg(dir.path())
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "icacls grant failed");
+        let path = dir.path().join("target");
+        std::fs::write(&path, b"before").unwrap();
+        if protected {
+            let handle = std::fs::OpenOptions::new()
+                .access_mode(super::windows::WRITE_DAC | super::windows::READ_CONTROL)
+                .open(&path)
+                .unwrap();
+            super::windows::set_file_dacl_for_test(&handle, "D:P(A;;FA;;;OW)").unwrap();
+        }
+        let expected = security(&path);
+        let mut stages = 0;
+        AnchoredTarget::open(&path)
+            .unwrap()
+            .atomic_write_inner(
+                b"after",
+                |_| Ok(()),
+                true,
+                true,
+                false,
+                true,
+                |stage| {
+                    if matches!(
+                        stage,
+                        AtomicPublishStage::CreateTemp | AtomicPublishStage::Write
+                    ) {
+                        stages += 1;
+                        inspect(stage, &only_temp_in(dir.path()), &expected);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(stages, 2);
+        assert_eq!(std::fs::read(&path).unwrap(), b"after");
+        assert_eq!(security(&path), expected, "protected={protected}");
+    }
+}
+
+#[cfg(windows)]
+type Security = super::windows::SecuritySignatureTuple;
+
+#[cfg(windows)]
+fn security(path: &Path) -> Security {
+    let handle = std::fs::File::open(path).unwrap();
+    super::windows::file_security_signature_for_test(&handle).unwrap()
+}
+
+/// C20-D3-F10 (b): no second writer can hold a handle that outlives publication.
+#[cfg(windows)]
+#[test]
+fn preserving_publication_temp_refuses_writers() {
+    inspect_preserving_temp(|_, temp, _| {
+        let writer = std::fs::OpenOptions::new().write(true).open(temp);
+        // 32 is ERROR_SHARING_VIOLATION, 5 is ERROR_ACCESS_DENIED.
+        let code = writer.err().and_then(|error| error.raw_os_error());
+        assert!(matches!(code, Some(32 | 5)), "writer not refused: {code:?}");
+    });
+}
+
+/// C20-D3-F10 (a): the temp is never broader than the target.
+#[cfg(windows)]
+#[test]
+fn preserving_publication_temp_is_never_broader_than_the_target() {
+    inspect_preserving_temp(|stage, temp, expected| {
+        if stage == AtomicPublishStage::CreateTemp {
+            // A read handle taken now would survive the later DACL change.
+            let read = std::fs::File::open(temp);
+            assert!(read.is_err(), "temp readable before the DACL is applied");
+        } else {
+            assert_eq!(&security(temp), expected);
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn preserving_publication_temp_is_owner_only_until_the_final_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    std::fs::write(&path, b"before").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let mut seen = None;
+    AnchoredTarget::open(&path)
+        .unwrap()
+        .atomic_write_inner(
+            b"after",
+            |_| Ok(()),
+            true,
+            true,
+            false,
+            true,
+            |stage| {
+                if stage == AtomicPublishStage::Write {
+                    seen = Some(mode(&only_temp_in(dir.path())));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(seen, Some(0o600));
+    assert_eq!(mode(&path), 0o644);
+}
+
+/// A target that is missing while its security is copied must not publish the still-private temp.
+#[cfg(any(unix, windows))]
+#[test]
+fn preserving_publication_refuses_a_target_missing_during_the_security_copy() {
+    #[cfg(windows)]
+    let snapshot = security;
+    #[cfg(unix)]
+    let snapshot = |path: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode()
+    };
+    // Windows copies the security right after creating the temp file, Unix after flushing it.
+    #[cfg(windows)]
+    let (gone, back) = (AtomicPublishStage::CreateTemp, AtomicPublishStage::Write);
+    #[cfg(unix)]
+    let (gone, back) = (AtomicPublishStage::Flush, AtomicPublishStage::Replace);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    let away = dir.path().join("away");
+    std::fs::write(&path, b"before").unwrap();
+    let expected = snapshot(&path);
+    let result = AnchoredTarget::open(&path).unwrap().atomic_write_inner(
+        b"after",
+        |_| Ok(()),
+        true,
+        true,
+        false,
+        true,
+        |stage| {
+            if stage == gone {
+                std::fs::rename(&path, &away)?;
+            } else if stage == back {
+                std::fs::rename(&away, &path)?;
+            }
+            Ok(())
+        },
+    );
+    if away.exists() {
+        std::fs::rename(&away, &path).unwrap();
+    }
+    let error = result.expect_err("a missing target must refuse publication");
+    assert!(!error.published, "published: {error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"before");
+    assert_eq!(snapshot(&path), expected);
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["target"]);
+}

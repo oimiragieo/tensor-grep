@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 
 pub(super) const SHARE_READ: u32 = 0x0000_0001;
@@ -51,8 +51,24 @@ struct AclSizeInformation {
     bytes_free: u32,
 }
 
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit_handle: i32,
+}
+
 #[link(name = "Kernel32")]
 extern "system" {
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share_mode: u32,
+        security: *const SecurityAttributes,
+        disposition: u32,
+        flags: u32,
+        template: *mut c_void,
+    ) -> *mut c_void;
     fn SetFileInformationByHandle(
         file: *mut c_void,
         class: i32,
@@ -98,7 +114,6 @@ extern "system" {
     fn GetLengthSid(sid: *mut c_void) -> u32;
     #[cfg(test)]
     fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
-    #[cfg(test)]
     // Split the linker spelling to avoid a base64-like credential false positive.
     #[link_name = "ConvertStringSecurityDescriptorTo\x53ecurityDescriptorW"]
     fn convert_sddl_to_security_descriptor(
@@ -294,28 +309,21 @@ pub(super) fn file_security_signature_for_test(
     ))
 }
 
-#[cfg(test)]
-pub(super) fn set_file_dacl_for_test(file: &File, sddl: &str) -> anyhow::Result<()> {
+fn descriptor_from_sddl(sddl: &str) -> std::io::Result<DescriptorAllocation> {
     let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut raw_descriptor = std::ptr::null_mut();
+    let mut descriptor = std::ptr::null_mut();
     if unsafe {
-        convert_sddl_to_security_descriptor(
-            sddl.as_ptr(),
-            1,
-            &mut raw_descriptor,
-            std::ptr::null_mut(),
-        )
+        convert_sddl_to_security_descriptor(sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut())
     } == 0
     {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(std::io::Error::last_os_error());
     }
-    struct Descriptor(*mut c_void);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            unsafe { LocalFree(self.0) };
-        }
-    }
-    let descriptor = Descriptor(raw_descriptor);
+    Ok(DescriptorAllocation(descriptor))
+}
+
+#[cfg(test)]
+pub(super) fn set_file_dacl_for_test(file: &File, sddl: &str) -> anyhow::Result<()> {
+    let descriptor = descriptor_from_sddl(sddl)?;
     let mut present = 0;
     let mut defaulted = 0;
     let mut dacl = std::ptr::null_mut();
@@ -465,17 +473,13 @@ pub(super) fn copy_existing_dacl(
     target: &AnchoredTarget,
     destination: &File,
 ) -> anyhow::Result<()> {
-    let source = match target.open_leaf_read() {
-        Ok(file) => file,
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(())
-        }
-        Err(error) => return Err(error),
-    };
+    // Callers replace an existing file, so a missing one is an error: the temp is still private.
+    let source = target.open_leaf_read().with_context(|| {
+        format!(
+            "failed to open {} for its security",
+            target.display_path.display()
+        )
+    })?;
     let source_metadata = source.metadata()?;
     super::require_regular_file(&source_metadata, &target.display_path)?;
     copy_file_dacl(&source, destination).with_context(|| {
@@ -503,21 +507,25 @@ where
     F: FnOnce(&Path) -> anyhow::Result<()>,
     H: FnMut(AtomicPublishStage) -> anyhow::Result<()>,
 {
-    let (temp_path, mut temp_file) = match create_temp(target, preserve_permissions) {
-        Ok(temp) => temp,
-        Err(error) => {
-            return Err(AtomicPublishError {
-                published: false,
-                error: error.context(format!(
-                    "failed to create temp file alongside {}",
-                    target.display_path.display()
-                )),
-            })
-        }
-    };
+    let (temp_path, mut temp_file) =
+        match create_temp(target, preserve_permissions, replace_existing) {
+            Ok(temp) => temp,
+            Err(error) => {
+                return Err(AtomicPublishError {
+                    published: false,
+                    error: error.context(format!(
+                        "failed to create temp file alongside {}",
+                        target.display_path.display()
+                    )),
+                })
+            }
+        };
     let mut published = false;
     let result = (|| -> anyhow::Result<()> {
         stage_hook(AtomicPublishStage::CreateTemp)?;
+        if preserve_permissions && replace_existing {
+            copy_existing_dacl(target, &temp_file)?;
+        }
         temp_file
             .write_all(bytes)
             .with_context(|| format!("failed to write temp file {}", temp_path.display()))?;
@@ -526,9 +534,6 @@ where
             .flush()
             .with_context(|| format!("failed to flush temp file {}", temp_path.display()))?;
         stage_hook(AtomicPublishStage::Flush)?;
-        if preserve_permissions {
-            copy_existing_dacl(target, &temp_file)?;
-        }
         if durable {
             temp_file.sync_all()?;
         }
@@ -567,6 +572,7 @@ where
 fn create_temp(
     target: &AnchoredTarget,
     preserve_permissions: bool,
+    replace_existing: bool,
 ) -> anyhow::Result<(PathBuf, File)> {
     for _ in 0..64 {
         let nonce = super::TEMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -582,13 +588,18 @@ fn create_temp(
             } else {
                 0
             };
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .access_mode(access)
-            .share_mode(SHARE_READ | SHARE_WRITE)
-            .custom_flags(OPEN_REPARSE_POINT)
-            .open(&path);
+        // Read sharing only: tests read the temp mid-publication (product hooks do not); no writers.
+        let file = if preserve_permissions && replace_existing {
+            create_restricted(&path, access)
+        } else {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .access_mode(access)
+                .share_mode(SHARE_READ)
+                .custom_flags(OPEN_REPARSE_POINT)
+                .open(&path)
+        };
         match file {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -599,6 +610,41 @@ fn create_temp(
         "failed to allocate temporary file alongside {}",
         target.display_path.display()
     )
+}
+
+/// Creates the temp with an empty DACL: a later DACL change does not revoke a handle another
+/// process already holds, so none may be obtainable before the target's DACL is applied.
+fn create_restricted(path: &Path, access: u32) -> std::io::Result<File> {
+    use std::os::windows::ffi::OsStrExt;
+    const CREATE_NEW: u32 = 1;
+    let descriptor = descriptor_from_sddl("D:P")?;
+    let security = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: descriptor.0,
+        inherit_handle: 0,
+    };
+    // std adds the long-path prefix itself; a direct CreateFileW call needs the canonical parent.
+    let path = match (path.parent().map(std::fs::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    };
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            SHARE_READ,
+            &security,
+            CREATE_NEW,
+            OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    // INVALID_HANDLE_VALUE
+    if handle as isize == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle.cast()) })
 }
 
 pub(super) fn open_target_for_delete(target: &AnchoredTarget) -> anyhow::Result<File> {
