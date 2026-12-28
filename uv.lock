@@ -4680,7 +4680,7 @@ wheels = [
 
 [[package]]
 name = "tensor-grep"
-version = "2.1.32"
+version = "2.1.33"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
