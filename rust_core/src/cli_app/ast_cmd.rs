@@ -702,6 +702,13 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
         }
         return handle_python_passthrough("run", passthrough_args);
     }
+    // Python has its own checkpoint and refuses it for itself; from here on native tg would create it.
+    if cfg!(not(windows)) && args.checkpoint {
+        eprintln!(
+            "--checkpoint is not available on Linux/macOS; run `tg checkpoint create` first, then repeat without --checkpoint"
+        );
+        std::process::exit(2);
+    }
     let backend = AstBackend::new();
 
     if let Some(config_path) = &args.batch_rewrite {
