@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -53,7 +54,8 @@ def _run_ps(shell_name: str, script_text: str, tmp_path: Path) -> str:
         pytest.skip(f"{shell_name} not installed")
     env = _env(tmp_path)
     if shell_name == "powershell":
-        env.pop("PSModulePath", None)  # a pwsh parent's module path breaks Windows PowerShell
+        # A pwsh parent's module path breaks Windows PowerShell; os.environ has the name in capitals.
+        env.pop("PSMODULEPATH", None)
     harness = tmp_path / "harness.ps1"
     # Pin the home directory inside the harness: the block under test deletes files below it.
     harness.write_text(f"$env:USERPROFILE = '{tmp_path}'\n{script_text}", encoding="utf-8-sig")
@@ -322,15 +324,15 @@ def _ps_cleanup_tail(tmp_path: Path, extra_path: str = "other") -> str:
     """The stale-launcher cleanup block, fenced so it can only see paths below ``tmp_path``."""
     cleanup = _block(
         "install.ps1",
-        "    # Remove unmanaged tensor-grep launchers from effective PATH entries",
+        "    # Look for other tg launchers on PATH.",
         "    # 6. Add Alias to both PowerShell 7 and Windows PowerShell profiles.",
     )
-    # REFUSE to run with the real Machine PATH: this block deletes what it finds there.
+    # REFUSE to run with the real Machine PATH: this block can uninstall what it finds there.
     machine_read = '[Environment]::GetEnvironmentVariable("Path", "Machine")'
     assert cleanup.count(machine_read) == 1
     cleanup = cleanup.replace(machine_read, "''")
     assert "[Environment]::" not in cleanup
-    call = "Remove-StalePathLauncher `"
+    call = "Remove-StalePathLauncher -effectivePathParts"
     assert cleanup.count(call) == 1
     fence = (
         "    foreach ($p in $effectivePathParts) {\n"
@@ -338,9 +340,6 @@ def _ps_cleanup_tail(tmp_path: Path, extra_path: str = "other") -> str:
         "    }\n"
     )
     stubs = (
-        f"$frontdoorCmdPath = '{tmp_path}\\.tensor-grep\\bin\\tg.cmd'\n"
-        f"$frontdoorPs1Path = '{tmp_path}\\.tensor-grep\\bin\\tg.ps1'\n"
-        f"$frontdoorBashPath = '{tmp_path}\\.tensor-grep\\bin\\tg'\n"
         # A different case and a trailing separator must still match the skipped directory.
         f"$originalProcessPath = '{tmp_path}\\BIN\\;{tmp_path}\\{extra_path};{tmp_path}\\other'\n"
         f"$userPath = '{tmp_path}\\.local\\bin;{tmp_path}\\bin'\n"
@@ -348,7 +347,6 @@ def _ps_cleanup_tail(tmp_path: Path, extra_path: str = "other") -> str:
     functions = "\n".join(
         _ps_function(name)
         for name in (
-            "Resolve-LinkedDirectory",
             "Remove-StalePythonPackageLauncher",
             "Remove-StalePathLauncher",
         )
@@ -385,15 +383,15 @@ def test_c20_e01_ps1_cleanup_leaves_skipped_dir_alone(
             _home(b'& "C:\\u\\.tensor-grep\\bin\\tg.ps1" @args\r\n', tmp_path)
         )
     before = {p.name: p.read_bytes() for p in shim_dir.iterdir()}
-    control = tmp_path / "other" / "tg.cmd"
-    control.parent.mkdir()
-    control.write_bytes(ANSWERS_AS_TG)
+    other = tmp_path / "other" / "tg.cmd"
+    other.parent.mkdir()
+    other.write_bytes(b"@echo another tg")
 
     output = _run_ps_shim_loop(shell_name, tmp_path, tail=_ps_cleanup_tail(tmp_path))
 
     assert {p.name: p.read_bytes() for p in shim_dir.iterdir()} == before, output
-    # Positive control: the cleanup really ran and still removes a launcher elsewhere on PATH.
-    assert not control.exists(), output
+    # Positive control: the cleanup really ran and saw the launcher elsewhere on PATH.
+    assert "other\\tg.cmdwasleftuntouched" in "".join(output.split()), output
 
 
 # Every distinct shim body in the history of install.ps1, rendered from that history.
@@ -641,77 +639,6 @@ def test_c20_e01_sh_upgrade_works_with_a_grep_without_gnu_options(tmp_path: Path
     assert shim.read_bytes() == FRONTDOOR, proc.stderr
 
 
-def _volume_path(path: Path) -> str:
-    import ctypes
-
-    buffer = ctypes.create_unicode_buffer(64)
-    assert ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(path.anchor, buffer, 64)
-    return buffer.value + str(path)[len(path.anchor) :]
-
-
-@pytest.mark.parametrize("layout", ["junction-on-path", "shim-dir-is-junction", "volume-junction"])
-@pytest.mark.parametrize("shell_name", SHELLS)
-def test_c20_e01_ps1_cleanup_sees_through_junctions(
-    tmp_path: Path, shell_name: str, layout: str
-) -> None:
-    if not _IS_WINDOWS:
-        pytest.skip("junctions are Windows-only")
-    shim_dir = tmp_path / "bin"
-    if layout != "shim-dir-is-junction":
-        link, target, extra = tmp_path / "alias", shim_dir, "alias"
-    else:
-        link, target, extra = shim_dir, tmp_path / "realbin", "realbin"
-    target.mkdir()
-    destination = str(target)
-    if layout == "volume-junction":
-        # PowerShell reports this target as Volume{GUID}\..., without the \\?\ prefix.
-        destination = _volume_path(target)
-    subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(link), destination],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
-    (shim_dir / "tg.cmd").write_bytes(ANSWERS_AS_TG)
-
-    output = _run_ps_shim_loop(shell_name, tmp_path, tail=_ps_cleanup_tail(tmp_path, extra))
-
-    assert (shim_dir / "tg.cmd").read_bytes() == ANSWERS_AS_TG, output
-
-
-@pytest.mark.parametrize("shell_name", SHELLS)
-def test_c20_e01_ps1_skipped_dir_on_a_network_path(tmp_path: Path, shell_name: str) -> None:
-    if not _IS_WINDOWS:
-        pytest.skip("UNC paths are Windows-only")
-    home = Path(f"\\\\localhost\\{tmp_path.drive[0]}$" + str(tmp_path)[len(tmp_path.drive) :])
-    if not home.is_dir():
-        pytest.skip(f"admin share is unreachable, UNC home not exercised: {home}")
-    wrapper = home / "bin" / "tg.cmd"
-    wrapper.parent.mkdir()
-    wrapper.write_bytes(ANSWERS_AS_TG)
-    (home / "other").mkdir()
-
-    # _run_ps asserts exit code 0: an exception here aborts the installer half way.
-    output = _run_ps_shim_loop(shell_name, home, tail=_ps_cleanup_tail(home))
-
-    assert wrapper.read_bytes() == ANSWERS_AS_TG, output
-
-
-@pytest.mark.parametrize("shell_name", SHELLS)
-def test_c20_e01_ps1_link_resolution_stops_at_a_share_root(tmp_path: Path, shell_name: str) -> None:
-    # No admin share needed: walking the components of a missing UNC path never opens it.
-    script = (
-        "$ErrorActionPreference = 'Stop'\n"
-        + _ps_function("Resolve-LinkedDirectory")
-        + "\nResolve-LinkedDirectory -Path '\\\\localhost\\no-such-share\\bin'\n"
-    )
-
-    output = _run_ps(shell_name, script, tmp_path)
-
-    assert "\\\\localhost\\no-such-share\\bin" in output, output
-
-
 @pytest.mark.parametrize("flavor", ["cpu", "nvidia"])
 def test_c20_e01_sh_recognises_the_front_door_it_writes_today(tmp_path: Path, flavor: str) -> None:
     content = _script("install.sh")
@@ -761,80 +688,6 @@ def test_c20_e01_ps1_recognises_the_shims_it_writes_today(
     assert "Leaving" not in output, output
 
 
-MOUNTVOL_FAILURES = {
-    "throws": "function mountvol { throw \"Program 'mountvol.exe' failed to run: x\" }\n",
-    "not-found": "function mountvol { & 'mountvol-is-not-installed' }\n",
-    "prints-nothing": "function mountvol { }\n",
-}
-
-
-@pytest.mark.parametrize("failure", list(MOUNTVOL_FAILURES))
-@pytest.mark.parametrize("shell_name", SHELLS)
-def test_c20_e01_ps1_failing_mountvol_neither_aborts_nor_deletes(
-    tmp_path: Path, shell_name: str, failure: str
-) -> None:
-    if not _IS_WINDOWS:
-        pytest.skip("junctions are Windows-only")
-    shim_dir = tmp_path / "bin"
-    target = tmp_path / "realbin"
-    target.mkdir()
-    subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(shim_dir), _volume_path(target)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
-    (shim_dir / "tg.cmd").write_bytes(ANSWERS_AS_TG)
-
-    # A second route to the same directory, which cannot be matched without mountvol.
-    subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(tmp_path / "alias"), str(target)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
-
-    output = _run_ps_shim_loop(
-        shell_name,
-        tmp_path,
-        extra=MOUNTVOL_FAILURES[failure],
-        tail=_ps_cleanup_tail(tmp_path, "alias"),
-    )
-
-    assert (shim_dir / "tg.cmd").read_bytes() == ANSWERS_AS_TG, output
-    assert "Skippingstale-launchercleanup" in "".join(output.split()), output
-
-
-@pytest.mark.parametrize("shell_name", SHELLS)
-def test_c20_e01_ps1_silent_mountvol_leaves_the_link_unresolved(
-    tmp_path: Path, shell_name: str
-) -> None:
-    if not _IS_WINDOWS:
-        pytest.skip("junctions are Windows-only")
-    link, target = tmp_path / "bin", tmp_path / "realbin"
-    target.mkdir()
-    subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(link), _volume_path(target)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
-    script = (
-        "$ErrorActionPreference = 'Stop'\n"
-        + _ps_function("Resolve-LinkedDirectory")
-        + "\n"
-        + MOUNTVOL_FAILURES["prints-nothing"]
-        + f"Resolve-LinkedDirectory -Path '{link}'\n"
-    )
-
-    output = _run_ps(shell_name, script, tmp_path)
-
-    assert "Volume{" in output, output
-
-
 OLD_UNQUOTED = [name for name in WINDOWS_GENERATIONS if name.split("-")[0] in ("10", "12", "14")]
 
 
@@ -858,3 +711,145 @@ def test_c20_e01_ps1_old_shim_under_an_awkward_home_is_ours(
 
     assert "Leaving" not in output, output
     assert old.read_bytes() != body
+
+
+# Each leaves a trace when run.
+_TRACE = b'@echo off\r\necho ran>"%~dp0ran.txt"\r\n'
+FOREIGN_WRAPPERS = {
+    "answers-as-tg": _TRACE + b"echo tensor-grep 1.0.0\r\n",
+    "forwards-with-an-option": _TRACE + b'"C:\\u\\.tensor-grep\\bin\\tg.cmd" --hidden %*\r\n',
+}
+
+
+@pytest.mark.parametrize("kind", list(FOREIGN_WRAPPERS))
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_ps1_tg_elsewhere_on_path_is_neither_run_nor_deleted(
+    tmp_path: Path, shell_name: str, kind: str
+) -> None:
+    wrapper = tmp_path / "other" / "tg.cmd"
+    wrapper.parent.mkdir()
+    body = _home(FOREIGN_WRAPPERS[kind], tmp_path)
+    wrapper.write_bytes(body)
+    (tmp_path / "other" / "tg").mkdir()
+
+    output = _run_ps_shim_loop(shell_name, tmp_path, tail=_ps_cleanup_tail(tmp_path))
+
+    assert wrapper.read_bytes() == body, output
+    assert not (wrapper.parent / "ran.txt").exists(), output
+    flat = "".join(output.split())
+    assert flat.count("other\\tg.cmdwasleftuntouched") == 1, output
+    assert "other\\tgwas" not in flat, output
+
+
+@pytest.mark.parametrize("folder", ["bin", ".tensor-grep\\bin"])
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_ps1_our_own_folder_by_another_route_is_kept_and_not_reported(
+    tmp_path: Path, shell_name: str, folder: str
+) -> None:
+    if not _IS_WINDOWS:
+        pytest.skip("junctions are Windows-only")
+    target = tmp_path / folder
+    target.mkdir(parents=True)
+    front = tmp_path / ".tensor-grep" / "bin"
+    front.mkdir(parents=True, exist_ok=True)
+    for name in ("tg.exe", "tg.cmd", "tg.ps1", "tg"):
+        (front / name).write_bytes(f"the new front door {name}".encode())
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(tmp_path / "alias"), str(target)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+
+    venv_scripts = tmp_path / ".tensor-grep" / ".venv" / "Scripts"
+    venv_scripts.mkdir(parents=True)
+    (venv_scripts / "tg.exe").write_bytes(b"the console script of this installation")
+    tail = _ps_cleanup_tail(tmp_path, f"alias;{venv_scripts}")
+    if (
+        folder != "bin"
+    ):  # one own file that cannot be read must not hide the match in another folder
+        locked = tmp_path / "bin" / "tg.cmd"
+        tail = f"$lock = [System.IO.File]::Open('{locked}', 'Open', 'Read', 'None')\n{tail}"
+    output = _run_ps_shim_loop(shell_name, tmp_path, tail=tail)
+
+    # The loop wrote these; the cleanup then saw them through the alias.
+    assert {"tg", "tg.cmd", "tg.ps1"} <= {p.name for p in (tmp_path / "bin").iterdir()}, output
+    assert {p.name for p in front.iterdir()} == {"tg.exe", "tg.cmd", "tg.ps1", "tg"}, output
+    assert "leftuntouched" not in "".join(output.split()), output
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_ps1_unusable_path_entries_do_not_stop_the_cleanup(tmp_path: Path, shell_name: str) -> None:
+    other = tmp_path / "other" / "tg.cmd"
+    other.parent.mkdir()
+    other.write_bytes(ANSWERS_AS_TG)
+    parts = ["QQ:\\gone", "\\\\localhost\\no-such-share\\bin", "a|b*", "~\\bin", str(other.parent)]
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        + _ps_function("Remove-StalePythonPackageLauncher")
+        + "\n"
+        + _ps_function("Remove-StalePathLauncher")
+        + f"\n$lock = [System.IO.File]::Open('{other}', 'Open', 'Read', 'None')"
+        + f"\nRemove-StalePathLauncher -effectivePathParts @({', '.join(repr(p) for p in parts)})\n"
+        + "Remove-StalePathLauncher -effectivePathParts $null\n"
+    )
+
+    output = _run_ps(shell_name, script.replace("\\\\", "\\"), tmp_path)
+
+    assert "other\\tg.cmdwasleftuntouched" in "".join(output.split()), output
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_ps1_pip_uninstalls_tensor_grep_only_while_its_launcher_is_still_ours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell_name: str
+) -> None:
+    """A real pip and a stand-in package named tensor-grep, in a throwaway environment."""
+    if not _IS_WINDOWS:
+        pytest.skip("Scripts launchers are Windows-only")
+    root = tmp_path / "py"
+    subprocess.run([sys.executable, "-m", "venv", root], check=True, timeout=120)
+    # A normal installation keeps python.exe one level above Scripts; this copy needs help finding pip.
+    shutil.copy2(root / "Scripts" / "python.exe", root / "python.exe")
+    monkeypatch.setenv("PYTHONPATH", str(root / "Lib" / "site-packages"))
+    info = "tensor_grep-0.0.1.dist-info"
+    wheel = tmp_path / "tensor_grep-0.0.1-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("tensor_grep/__init__.py", "def main(): pass\n")
+        archive.writestr(
+            f"{info}/METADATA", "Metadata-Version: 2.1\nName: tensor-grep\nVersion: 0.0.1\n"
+        )
+        archive.writestr(
+            f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        )
+        archive.writestr(f"{info}/entry_points.txt", "[console_scripts]\ntg = tensor_grep:main\n")
+        archive.writestr(f"{info}/RECORD", "")
+    subprocess.run(
+        [root / "Scripts" / "python.exe", "-m", "pip", "install", "-q", "--no-index", wheel],
+        check=True,
+        timeout=120,
+    )
+    launcher = root / "Scripts" / "tg.exe"
+    ours = launcher.read_bytes()
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        + _ps_function("Remove-StalePythonPackageLauncher")
+        + f"\n\"removed: $(Remove-StalePythonPackageLauncher -candidatePath '{launcher}')\"\n"
+    )
+
+    python_ran = tmp_path / "python-ran"
+    (root / "Lib" / "site-packages" / "sitecustomize.py").write_text(
+        f"open({str(python_ran)!r}, 'w').close()\n", encoding="utf-8"
+    )
+
+    launcher.write_bytes(b"another program that took the name")
+    output = _run_ps(shell_name, script, tmp_path)
+    assert not python_ran.exists(), output
+    assert launcher.read_bytes() == b"another program that took the name", output
+    assert (root / "Lib" / "site-packages" / "tensor_grep").is_dir(), output
+
+    launcher.write_bytes(ours)
+    output = _run_ps(shell_name, script, tmp_path)
+    assert python_ran.exists(), output
+    assert not launcher.exists(), output
+    assert not (root / "Lib" / "site-packages" / "tensor_grep").exists(), output
