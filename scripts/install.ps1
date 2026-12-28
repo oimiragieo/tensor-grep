@@ -46,6 +46,11 @@ try {
 } catch {
     # Ignore if ServicePointManager is unavailable; Invoke-HttpsDownload also sets -SslProtocol on PS 7+.
 }
+if ($PSVersionTable.PSEdition -ne "Core") {
+    # Started below PowerShell 7, Windows PowerShell finds 7's modules first. Then Get-FileHash is missing,
+    # and so is Expand-Archive under the default script policy.
+    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility", "$PSHOME\Modules\Microsoft.PowerShell.Archive"
+}
 
 function Convert-ToMsysPath {
     param([Parameter(Mandatory = $true)][string]$Path)
