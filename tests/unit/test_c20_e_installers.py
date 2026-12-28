@@ -853,3 +853,37 @@ def test_ps1_pip_uninstalls_tensor_grep_only_while_its_launcher_is_still_ours(
     assert python_ran.exists(), output
     assert not launcher.exists(), output
     assert not (root / "Lib" / "site-packages" / "tensor_grep").exists(), output
+
+
+def test_ps1_can_check_and_unpack_downloads_when_started_below_powershell_7(tmp_path: Path) -> None:
+    """Below PowerShell 7, Windows PowerShell looks in 7's module folder first."""
+    pwsh, powershell = shutil.which("pwsh"), shutil.which("powershell")
+    if not (_IS_WINDOWS and pwsh and powershell):
+        pytest.skip("needs PowerShell 7 and Windows PowerShell")
+    run = {"stdin": subprocess.DEVNULL, "capture_output": True, "text": True, "timeout": 60}
+    home = subprocess.run([pwsh, "-NoProfile", "-Command", "$PSHOME"], check=True, **run)
+    env = {k: v for k, v in _env(tmp_path).items() if k.upper() != "PSMODULEPATH"}
+    env["PSModulePath"] = f"{home.stdout.strip()}\\Modules"
+    archive = tmp_path / "download.zip"
+    with zipfile.ZipFile(archive, "w") as content:
+        content.writestr("uv.exe", "uv")
+    script = _script("install.ps1")
+    start = script.index("try {\n    if ([Enum]::IsDefined([Net.SecurityProtocolType]")
+    body = tmp_path / "body.txt"
+    body.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        + script[start : script.index("function Convert-ToMsysPath")]
+        + f"(Get-FileHash -LiteralPath '{archive}').Algorithm\n"
+        + f"Expand-Archive -LiteralPath '{archive}' -DestinationPath '{tmp_path}\\out'\n",
+        encoding="utf-8",
+    )
+    # As `irm ... | iex` does it, under the script policy a new Windows client has.
+    command = f"[IO.File]::ReadAllText('{body}') | Invoke-Expression"
+    proc = subprocess.run(
+        [powershell, "-NoProfile", "-ExecutionPolicy", "Restricted", "-Command", command],
+        env=env,
+        **run,
+    )
+
+    assert proc.stdout.strip() == "SHA256", proc.stdout + proc.stderr
+    assert (tmp_path / "out" / "uv.exe").read_text() == "uv", proc.stdout + proc.stderr
