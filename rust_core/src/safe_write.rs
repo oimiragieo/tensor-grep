@@ -553,8 +553,7 @@ impl AnchoredTarget {
 
     /// Atomically publishes a secret leaf with owner-only permissions on Unix.
     ///
-    /// The temporary file is created as `0600`, so the contents are never exposed
-    /// under a broader mode before the atomic publication step.
+    /// The temporary file is `0600`, so contents are never broader before publication.
     pub fn publish_atomic_owner_only(&self, bytes: &[u8]) -> Result<(), AtomicPublishError> {
         self.atomic_write_inner(bytes, |_| Ok(()), true, false, true, true, |_| Ok(()))
     }
@@ -880,17 +879,7 @@ impl AnchoredTarget {
 
     #[cfg(unix)]
     fn copy_existing_permissions_to(&self, destination: &File) -> anyhow::Result<()> {
-        let source = match self.open_leaf_read() {
-            Ok(file) => file,
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                return Ok(())
-            }
-            Err(error) => return Err(error),
-        };
+        let source = self.open_leaf_read()?; // Replacing: a missing target is an error.
         let metadata = source.metadata()?;
         require_regular_file(&metadata, &self.display_path)?;
         mode::copy_mode(&metadata, destination)?;
@@ -1345,6 +1334,7 @@ mod unix {
         H: FnMut(AtomicPublishStage) -> anyhow::Result<()>,
     {
         let parent_fd = target.parent.raw_fd();
+        let owner_only = owner_only || (preserve_permissions && replace_existing);
         let (temp_name, temp_path, mut temp_file) = match create_temp(target, owner_only) {
             Ok(temp) => temp,
             Err(error) => {
@@ -1368,7 +1358,7 @@ mod unix {
                 .flush()
                 .with_context(|| format!("failed to flush temp file {}", temp_path.display()))?;
             stage_hook(AtomicPublishStage::Flush)?;
-            if preserve_permissions {
+            if preserve_permissions && replace_existing {
                 target.copy_existing_permissions_to(&temp_file)?;
             }
             if durable {
