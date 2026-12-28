@@ -35,6 +35,7 @@ from tensor_grep.cli.repo_map_rust_modules import (
     _rust_path_from_file_module,
     _rust_relative_files,
     _rust_scan_modules,
+    _rust_strip_use_visibility,
     _RustModuleScan,
 )
 from tensor_grep.cli.repo_map_rust_modules import (
@@ -1265,6 +1266,7 @@ def _rust_imports_with_lines(path: Path) -> list[dict[str, Any]]:
         return []
 
     entries: list[dict[str, Any]] = []
+    lines = _rust_strip_use_visibility(lines)
     # Same regex and line joining as `_regex_imports_and_symbols`.
     for line_number, line in enumerate(_rust_join_use_lines(lines), start=1):
         use_match = re.match(r"^\s*use\s+([^;]+);", line)

@@ -267,7 +267,8 @@ def test_health_freshness_check_uses_work_deadline_from_admission(
             admitted_at = next(iter(server._handler_admissions.values()))
         captured["expected"] = admitted_at + budget
         assert deadline_monotonic == captured["expected"]
-        return {"root": path, "repo_map": {}, "snapshot": []}, "miss"
+        current = session_store._EXTRACTOR_VERSION
+        return {"root": path, "repo_map": {}, "snapshot": [], "extractor": current}, "miss"
 
     def observe_staleness(
         payload: dict[str, Any], *, detect_added_files: bool, deadline_monotonic: float | None

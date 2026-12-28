@@ -876,7 +876,7 @@ def resolve_warm_prepare_capsule(
                     data = json.loads(payload_json)
                     if (
                         isinstance(data, dict)
-                        and data.get("version") == 1
+                        and data.get("version") == _prepare_service._PREPARE_CACHE_SCHEMA
                         and data.get("view_name") == view_name
                         and data.get("artifact_rel_path") == artifact_rel_posix
                         and data.get("merkle_root") == merkle_root
@@ -931,7 +931,7 @@ def resolve_warm_prepare_capsule(
         ]:
             existing_entries.pop(oldest, None)
     payload_obj = {
-        "version": 1,
+        "version": _prepare_service._PREPARE_CACHE_SCHEMA,
         "view_name": view_name,
         "artifact_rel_path": artifact_rel_posix,
         "merkle_root": merkle_root,

@@ -22,6 +22,7 @@ from typing import Any
 
 import tensor_grep.cli.session_daemon as session_daemon
 from tensor_grep.cli.main import _render_doctor_payload
+from tensor_grep.cli.symbols_cache import _EXTRACTOR_VERSION
 
 
 def _serve(server: session_daemon._ThreadedSessionDaemon) -> threading.Thread:
@@ -91,7 +92,7 @@ def _stub_dispatch(monkeypatch: Any, root: Path) -> None:
         session_daemon,
         "_load_payload_with_status_retry",
         lambda cache, session_id, path, *, deadline_monotonic=None: (
-            {"root": str(root), "repo_map": {}},
+            {"root": str(root), "repo_map": {}, "extractor": _EXTRACTOR_VERSION},
             "miss",
         ),
     )
@@ -540,7 +541,7 @@ def test_client_pid_does_not_fragment_response_cache(tmp_path: Path, monkeypatch
         session_daemon,
         "_load_payload_with_status_retry",
         lambda cache, session_id, path, *, deadline_monotonic=None: (
-            {"root": str(root), "repo_map": {}},
+            {"root": str(root), "repo_map": {}, "extractor": _EXTRACTOR_VERSION},
             "miss",
         ),
     )

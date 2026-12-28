@@ -57,9 +57,11 @@ def _remembered(key: tuple[str, ...], build: Callable[[], _Built]) -> _Built:
     return built
 
 
+# An unclosed comment or string runs to the end: rescanning from each later opener is quadratic.
 # shortcut: block comments are not nested-aware; use the tree-sitter parse if that ever matters.
 _RUST_NON_CODE = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|(?<!\w)b?r(\#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.[^'\n]*|[^\\'\n])'""",
+    r"""//[^\n]*|/\*.*?(?:\*/|\Z)|(?<!\w)b?r(\#*)".*?(?:"\1|\Z)|"(?:\\.|[^"\\])*(?:"|\\?\Z)"""
+    r"""|'(?:\\.[^'\n]*|[^\\'\n])'""",
     re.DOTALL,
 )
 _RUST_MOD_OR_BRACE = re.compile(
@@ -69,6 +71,21 @@ _RUST_MOD_OR_BRACE = re.compile(
 
 def _rust_code_only(source: str) -> str:
     return _RUST_NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), source)
+
+
+_RUST_PUB_USE = re.compile(r"^(\s*)pub(?:\s*\([^)]*\)\s*|\s+)(?=use\s)")
+
+
+def _rust_strip_use_visibility(lines: list[str]) -> list[str]:
+    """``lines`` with the `pub` taken off a re-export, so the `use` scanners read it."""
+    if not any(_RUST_PUB_USE.match(line) for line in lines):
+        return lines
+    # Only where it is code: a `pub use` inside a comment or a string stays unread.
+    code = _rust_code_only("\n".join(lines)).split("\n")
+    return [
+        _RUST_PUB_USE.sub(r"\1", line) if _RUST_PUB_USE.match(real) else line
+        for line, real in zip(lines, code, strict=True)
+    ]
 
 
 # (file-backed module declarations, `a::b` when `mod b;` sits inside inline `mod a {}`;
