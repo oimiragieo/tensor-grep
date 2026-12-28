@@ -1341,22 +1341,12 @@
   },
   {
     "module": "backends/ast_wrapper_backend.py",
-    "lineno": 885,
+    "lineno": 887,
     "enclosing_symbol": "search_many",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
     "evidence": "backends/ast_wrapper_backend.py:447 except Exception as e: raise BackendExecutionError(f\"AstGrepWrapperBackend failed: {e}\") from e after re-raising BackendExecutionError around _build_command/_run_ast_grep_command/_parse_result for multi-file search_many. Invert/word refusals and availability checks live above; this arm is the residual hard failure.",
-    "reason": "INTENTIONAL-BOUNDARY: multi-file wrapper residual. Same raise-not-empty shape as search idx 0; a swallowed Exception would return a clean SearchResult and violate the Backend Fail-Closed Contract on the batch path.",
-    "hardened_in": null
-  },
-  {
-    "module": "backends/ast_wrapper_backend.py",
-    "lineno": 919,
-    "enclosing_symbol": "search",
-    "handler_index_within_symbol": 0,
-    "category": "INTENTIONAL-BOUNDARY",
-    "evidence": "backends/ast_wrapper_backend.py:481 except Exception as e: raise BackendExecutionError(f\"AstGrepWrapperBackend failed: {e}\") from e after re-raising BackendExecutionError around the single-file _build_command/_run_ast_grep_command/_parse_result path. Precedes only by availability and -v/-w refusals that already raise BackendExecutionError.",
-    "reason": "INTENTIONAL-BOUNDARY: single-file wrapper search residual. Callers must see BackendExecutionError on unexpected wrapper failure, never a silent empty match list that reads as \"no AST hits\".",
+    "reason": "INTENTIONAL-BOUNDARY: multi-file wrapper residual. A swallowed Exception would return a clean SearchResult and violate the Backend Fail-Closed Contract on the batch path.",
     "hardened_in": null
   },
   {

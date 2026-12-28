@@ -1,12 +1,14 @@
 """Without native tg, `tg run` must search the files its rewrite plan would change."""
 
 import json
+from pathlib import Path
 
 import pytest
 
 from tensor_grep.backends.ast_wrapper_backend import AstGrepWrapperBackend
 from tensor_grep.backends.base import BackendExecutionError
 from tensor_grep.cli.ast_workflows import run_command
+from tensor_grep.cli.mcp_server import tg_ast_search
 from tensor_grep.cli.runtime_paths import resolve_native_tg_binary
 from tensor_grep.core.config import SearchConfig
 
@@ -126,3 +128,47 @@ def test_a_folder_of_only_tsx_files_does_not_hide_an_error(
     config = SearchConfig(ast=True, lang="typescript", ast_selector=selector)
     with pytest.raises(BackendExecutionError, match="exit 8"):
         AstGrepWrapperBackend().search_many(["."], "foo($A)", config)
+
+
+def test_mcp_ast_search_reads_every_python_suffix(python_only, tmp_path, monkeypatch):
+    names = {"a.py", "b.pyw", "C.PY", "d.pyi"}
+    _write(tmp_path, *names, text="print(1)\n")
+    monkeypatch.setenv("TG_MCP_ROOT", str(tmp_path))
+
+    payload = json.loads(tg_ast_search("print($A)", "python", str(tmp_path), structured_json=True))
+
+    assert {Path(match["file"]).name for match in payload["matches"]} == names, payload
+    assert payload["total_matches"] == payload["total_files"] == 4
+    assert payload["result_incomplete"] is False
+
+
+@pytest.mark.parametrize(
+    ("name", "lang", "expected"),
+    [
+        ("plain.py", "python", 1),
+        ("UPPER.PY", "python", 1),
+        ("window.pyw", "python", 1),
+        ("view.tsx", "typescript", 1),
+        ("notes.txt", "python", 0),
+        ("no_suffix", "python", 0),
+    ],
+)
+def test_search_of_a_named_file(python_only, tmp_path, name, lang, expected):
+    _write(tmp_path, name)
+    config = SearchConfig(ast=True, lang=lang, query_pattern="foo($A)")
+
+    result = AstGrepWrapperBackend().search(name, "foo($A)", config)
+
+    assert [(m.file, m.line_number) for m in result.matches] == [(name, 1)] * expected
+    assert result.matched_file_paths == [name] * expected
+    assert (result.total_files, result.total_matches) == (expected, expected)
+
+
+def test_search_of_a_tsx_file_that_the_project_maps_to_typescript(python_only, tmp_path):
+    _write(tmp_path, "view.tsx")
+    (tmp_path / "sgconfig.yml").write_text(
+        "ruleDirs: []\nlanguageGlobs:\n  typescript: ['*.tsx']\n", encoding="utf-8"
+    )
+    config = SearchConfig(ast=True, lang="typescript", query_pattern="foo($A)")
+
+    assert AstGrepWrapperBackend().search("view.tsx", "foo($A)", config).total_matches == 1
