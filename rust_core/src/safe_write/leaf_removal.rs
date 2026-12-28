@@ -160,13 +160,46 @@ impl AnchoredTarget {
             return Ok(());
         };
 
+        // Read before the rename, after which the handle may no longer be readable.
+        let pinned_identity = self
+            .pinned_leaf
+            .lock()
+            .map_err(|_| std::io::Error::other("target file handle lock poisoned"))?
+            .as_ref()
+            .map(leaf_identity::from_file)
+            .transpose()
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+
         for _ in 0..64 {
             let nonce = TEMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let quarantine_name =
-                OsString::from(format!(".tg_remove_{:x}_{nonce:x}", std::process::id()));
+            // Two WSL distros or containers on one mount can share a process id.
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let quarantine_name = OsString::from(format!(
+                ".tg_remove_{:x}_{nonce:x}_{:x}",
+                std::process::id(),
+                u64::from_ne_bytes(random)
+            ));
             let quarantine = CString::new(quarantine_name.as_os_str().as_bytes())
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-            match rename_noreplace_at(self.parent.raw_fd(), &name, &quarantine) {
+            // A WSL `/mnt/<drive>` mount has no no-replace rename. The quarantine name is this
+            // call's own, so a plain rename still moves the leaf aside in one step.
+            let parent_fd = self.parent.raw_fd();
+            let moved_aside = rename_noreplace_at(parent_fd, &name, &quarantine).or_else(|error| {
+                if error.kind() != std::io::ErrorKind::Unsupported {
+                    return Err(error);
+                }
+                let result = unsafe {
+                    libc::renameat(parent_fd, name.as_ptr(), parent_fd, quarantine.as_ptr())
+                };
+                if result == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+            match moved_aside {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -175,6 +208,18 @@ impl AnchoredTarget {
                     return Ok(());
                 }
                 Err(error) => return Err(error),
+            }
+
+            // As in publication: a WSL `/mnt/<drive>` mount cannot look up the renamed file while
+            // the handle opened under its old name is open.
+            {
+                let mut pinned = self
+                    .pinned_leaf
+                    .lock()
+                    .map_err(|_| std::io::Error::other("target file handle lock poisoned"))?;
+                if pinned.as_ref().is_some_and(super::unix::lost_after_rename) {
+                    *pinned = None;
+                }
             }
 
             let fd = unsafe {
@@ -222,14 +267,6 @@ impl AnchoredTarget {
                     ));
                 }
             };
-            let pinned_identity = self
-                .pinned_leaf
-                .lock()
-                .map_err(|_| std::io::Error::other("target file handle lock poisoned"))?
-                .as_ref()
-                .map(leaf_identity::from_file)
-                .transpose()
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
             if actual_identity != expected_identity || pinned_identity != Some(actual_identity) {
                 return Err(restore_quarantined_leaf(
                     self.parent.raw_fd(),
@@ -331,12 +368,23 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
+#[cfg(all(unix, test))]
+thread_local! {
+    /// Stands in for a mount that has no no-replace rename.
+    pub(super) static NO_NOREPLACE_RENAME: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 #[cfg(unix)]
 fn rename_noreplace_at(
     parent_fd: std::os::unix::io::RawFd,
     source: &std::ffi::CString,
     destination: &std::ffi::CString,
 ) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_NOREPLACE_RENAME.get() {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
     #[cfg(target_os = "linux")]
     let result = unsafe {
         libc::renameat2(
@@ -387,10 +435,25 @@ fn restore_quarantined_leaf(
     name: &std::ffi::CString,
     cause: std::io::Error,
 ) -> std::io::Error {
-    match rename_noreplace_at(parent_fd, quarantine, name) {
+    // Without a no-replace rename, a hard link still refuses to overwrite a successor.
+    let restored = rename_noreplace_at(parent_fd, quarantine, name).or_else(|error| {
+        if error.kind() != std::io::ErrorKind::Unsupported {
+            return Err(error);
+        }
+        let (from, to) = (quarantine.as_ptr(), name.as_ptr());
+        if unsafe { libc::linkat(parent_fd, from, parent_fd, to, 0) } != 0
+            || unsafe { libc::unlinkat(parent_fd, from, 0) } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    });
+    match restored {
         Ok(()) => cause,
         Err(restore) => std::io::Error::other(format!(
-            "{cause}; quarantined leaf could not be restored safely ({restore})"
+            "{cause}; quarantined leaf could not be restored safely ({restore}); look for {} in the \
+             same folder",
+            quarantine.to_string_lossy()
         )),
     }
 }

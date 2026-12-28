@@ -1224,3 +1224,143 @@ fn the_leftover_temp_message_names_both_places() {
         "{message}"
     );
 }
+
+/// Another process replaces the published file before `tg` records it. The record must come from
+/// the handle held since the file was written, not from whatever holds the name now: a freed inode
+/// can be given to the replacement.
+#[cfg(unix)]
+#[test]
+fn a_file_swapped_in_after_the_rename_is_never_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    std::fs::write(&path, b"before").unwrap();
+    let target = AnchoredTarget::open(&path).unwrap();
+    target
+        .atomic_write_inner(
+            b"after",
+            |_| Ok(()),
+            false,
+            true,
+            false,
+            true,
+            |stage| {
+                if stage == AtomicPublishStage::Renamed {
+                    std::fs::remove_file(&path)?;
+                    std::fs::write(&path, b"intruder")?;
+                }
+                Ok(())
+            },
+        )
+        .expect("the file that was written is still the one on record");
+    assert!(target.validate_leaf_matches_expected().is_err());
+}
+
+/// The fallback reopens the file by name, which must work for a mode its owner cannot read, as
+/// the new file has after rewriting one that was readable only through group or other rights.
+#[cfg(unix)]
+#[test]
+fn the_reopen_fallback_works_for_a_file_its_owner_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    std::fs::write(&path, b"before").unwrap();
+    let target = AnchoredTarget::open(&path).unwrap();
+
+    super::unix::LOSE_RENAMED_HANDLE.set(true);
+    let unreadable = |temp: &Path| -> anyhow::Result<()> {
+        std::fs::set_permissions(temp, std::fs::Permissions::from_mode(0o044))?;
+        Ok(())
+    };
+    let result =
+        target.atomic_write_inner(b"after", unreadable, false, false, false, true, |_| Ok(()));
+    super::unix::LOSE_RENAMED_HANDLE.set(false);
+
+    result.expect("the rewrite succeeded on disk, so it is reported as such");
+    #[cfg(target_os = "linux")]
+    target.validate_leaf_matches_expected().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn removal_works_when_the_handle_is_lost_after_the_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    std::fs::write(&path, b"lock").unwrap();
+    let target = AnchoredTarget::open(&path).unwrap();
+
+    super::unix::LOSE_RENAMED_HANDLE.set(true);
+    let result = target.remove_file();
+    super::unix::LOSE_RENAMED_HANDLE.set(false);
+
+    result.unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// `remove_file` where the mount has no no-replace rename, with `hook` run on the moved-aside file.
+#[cfg(unix)]
+fn remove_without_noreplace_rename(
+    path: &Path,
+    hook: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let target = AnchoredTarget::open(path).unwrap();
+    super::leaf_removal::NO_NOREPLACE_RENAME.set(true);
+    let result = target.remove_file_with_hook(hook);
+    super::leaf_removal::NO_NOREPLACE_RENAME.set(false);
+    result
+}
+
+#[cfg(unix)]
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+#[test]
+fn removal_uses_a_plain_rename_where_no_replace_is_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    std::fs::write(&path, b"lock").unwrap();
+
+    remove_without_noreplace_rename(&path, || Ok(())).unwrap();
+
+    assert!(names_in(dir.path()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_removal_is_restored_where_no_replace_is_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    std::fs::write(&path, b"lock").unwrap();
+
+    remove_without_noreplace_rename(&path, || Err(std::io::Error::other("refused")))
+        .expect_err("the hook refuses");
+
+    assert_eq!(names_in(dir.path()), ["target"]);
+    assert_eq!(std::fs::read(&path).unwrap(), b"lock");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restore_never_overwrites_a_successor_and_names_the_file_left_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target");
+    std::fs::write(&path, b"lock").unwrap();
+
+    let error = remove_without_noreplace_rename(&path, || {
+        std::fs::write(&path, b"successor")?;
+        Err(std::io::Error::other("refused"))
+    })
+    .expect_err("the hook refuses");
+
+    assert_eq!(std::fs::read(&path).unwrap(), b"successor");
+    let names = names_in(dir.path());
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(error.to_string().contains(&names[0]), "{error} {names:?}");
+    assert_eq!(std::fs::read(dir.path().join(&names[0])).unwrap(), b"lock");
+}
