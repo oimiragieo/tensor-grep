@@ -58,10 +58,13 @@ uv pip sync --python .sbom-python-tools/bin/python --require-hashes \\
         "Validate release SBOM identity": """uv run --no-project --python 3.12 -- python scripts/validate_release_sbom_identity.py \\
 --rust-sbom artifacts/sbom-rust.json --python-sbom artifacts/sbom-python.json \\
 --expected-version \"$RELEASE_VERSION\"""",
-        "Validate release asset matrix and generate checksums": """uv run --no-project --python 3.12 -- python scripts/validate_release_binary_artifacts.py \\
+        "Validate release asset matrix and generate checksums": """cp scripts/install.ps1 scripts/install.sh artifacts/
+uv run --no-project --python 3.12 -- python scripts/validate_release_binary_artifacts.py \\
 --artifacts-dir artifacts --checksums-out artifacts/CHECKSUMS.txt \\
 --additional-checksum-asset artifacts/sbom-rust.json \\
 --additional-checksum-asset artifacts/sbom-python.json \\
+--additional-checksum-asset artifacts/install.ps1 \\
+--additional-checksum-asset artifacts/install.sh \\
 --expected-profile \"$RELEASE_NATIVE_ASSET_PROFILE\"""",
         "Build package-manager publish bundle": """uv run --no-project --python 3.12 --with pyyaml==6.0.3 -- python scripts/prepare_package_manager_release.py \\
 --output-dir artifacts/package-manager-bundle --release-checksums artifacts/CHECKSUMS.txt""",
@@ -258,6 +261,16 @@ def test_release_security_contract_rejects_second_publisher() -> None:
             "validate_release_binary",
         ),
         ("Prepare release asset path list", "--github-output", "prepare_release_asset_paths.py"),
+        (
+            "Validate release asset matrix and generate checksums",
+            "cp scripts/install.ps1 scripts/install.sh artifacts/",
+            "validate_release_binary",
+        ),
+        (
+            "Validate release asset matrix and generate checksums",
+            "--additional-checksum-asset artifacts/install.sh",
+            "validate_release_binary",
+        ),
         ("Verify SLSA provenance", "--repository", "verify_release_subject_attestations.py"),
         (
             "Verify GitHub release asset coverage",

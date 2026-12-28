@@ -235,6 +235,8 @@ PACKAGE_MANAGER_ASSETS = [
 
 SBOM_ASSETS = ["sbom-rust.json", "sbom-python.json"]
 
+INSTALLER_ASSETS = ["install.ps1", "install.sh"]
+
 BINARY_ASSET_PROFILES = {
     "full": FULL_BINARY_ASSETS,
     "native-frontdoor": NATIVE_FRONTDOOR_BINARY_ASSETS,
@@ -243,8 +245,9 @@ BINARY_ASSET_PROFILES = {
 
 
 def _release_asset_sets(expected_profile: str) -> tuple[list[str], list[str]]:
-    checksum_required = [*BINARY_ASSET_PROFILES[expected_profile], *SBOM_ASSETS, "CHECKSUMS.txt"]
-    signatures = [f"{name}.sigstore.json" for name in checksum_required]
+    signed = [*BINARY_ASSET_PROFILES[expected_profile], *SBOM_ASSETS, "CHECKSUMS.txt"]
+    signatures = [f"{name}.sigstore.json" for name in signed]
+    checksum_required = [*signed, *INSTALLER_ASSETS]
     return [*checksum_required, *PACKAGE_MANAGER_ASSETS, *signatures], checksum_required
 
 

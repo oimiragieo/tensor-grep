@@ -401,6 +401,7 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
             ),
         ),
         "Validate release asset matrix and generate checksums": (
+            ("cp", "scripts/install.ps1", "scripts/install.sh", "artifacts/"),
             (
                 "uv",
                 "run",
@@ -418,6 +419,10 @@ def validate_ci_release_security_contract(*, ci_workflow: str) -> list[str]:
                 "artifacts/sbom-rust.json",
                 "--additional-checksum-asset",
                 "artifacts/sbom-python.json",
+                "--additional-checksum-asset",
+                "artifacts/install.ps1",
+                "--additional-checksum-asset",
+                "artifacts/install.sh",
                 "--expected-profile",
                 "$RELEASE_NATIVE_ASSET_PROFILE",
             ),

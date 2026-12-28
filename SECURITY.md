@@ -43,7 +43,7 @@ Public issue triage is automated and intentionally conservative. If a public iss
 
 Every tagged release (`vX.Y.Z`) publishes:
 
-1. **SHA-256 Checksums**: `CHECKSUMS.txt` covering all native binaries and SBOMs.
+1. **SHA-256 Checksums**: `CHECKSUMS.txt` covering all native binaries, SBOMs and install scripts. The install scripts have no Sigstore bundle or attestation of their own; the signed `CHECKSUMS.txt` covers them.
 2. **Sigstore / Cosign Keyless Bundles**: `*.sigstore.json` signed by GitHub Actions OIDC (`https://token.actions.githubusercontent.com`).
 3. **SLSA Build Provenance**: GitHub Artifact Attestations via `actions/attest-build-provenance`.
 4. **CycloneDX SBOMs**: `sbom-rust.json` (Rust crate graph) and `sbom-python.json` (locked Python dependency graph).

@@ -283,6 +283,40 @@ def test_validate_release_assets_payload_should_pass_for_native_frontdoor_asset_
     assert errors == []
 
 
+def test_release_asset_sets_require_checksummed_but_unsigned_install_scripts():
+    module = _load_module()
+    expected, checksum_required = module._release_asset_sets("native-frontdoor")
+    for name in ("install.ps1", "install.sh"):
+        assert name in expected
+        assert name in checksum_required
+        assert f"{name}.sigstore.json" not in expected
+    assert len(expected) == 22
+
+
+@pytest.mark.parametrize("fault", ["missing", "changed", "unlisted"])
+def test_install_script_fault_is_rejected(fault: str):
+    module = _load_module()
+    expected, checksum_required = ["install.sh", "CHECKSUMS.txt"], ["install.sh"]
+    assert set(expected[:1]) <= set(module._release_asset_sets("native-frontdoor")[1])
+    checksums = "" if fault == "unlisted" else f"{'a' * 64}  install.sh\n"
+    digest = ("b" if fault == "changed" else "a") * 64
+    release_data = {"assets": [{"name": "CHECKSUMS.txt"}]}
+    if fault != "missing":
+        release_data["assets"].append({
+            "name": "install.sh",
+            "size": 1,
+            "digest": f"sha256:{digest}",
+        })
+    _set_manifest_metadata(release_data, "CHECKSUMS.txt", checksums)
+    errors = module.validate_release_assets_payload(
+        release_data=release_data,
+        checksums_content=checksums,
+        expected_assets=expected,
+        checksum_required_assets=checksum_required,
+    )
+    assert any("install.sh" in error for error in errors)
+
+
 def test_should_expose_gpu_ready_native_frontdoor_release_asset_profile():
     module = _load_module()
     assert module.BINARY_ASSET_PROFILES["native-frontdoor-gpu"] == [
@@ -698,9 +732,9 @@ def test_release_asset_sets_include_exact_profile_signatures():
         "sbom-python.json",
         "CHECKSUMS.txt",
     ]
-    assert checksummed == subjects
+    assert checksummed == [*subjects, "install.ps1", "install.sh"]
     assert expected == [
-        *subjects,
+        *checksummed,
         *module.PACKAGE_MANAGER_ASSETS,
         *(f"{name}.sigstore.json" for name in subjects),
     ]
