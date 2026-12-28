@@ -135,14 +135,22 @@ pub fn exit_gpu_sidecar_error_if_structured(
 pub fn exit_gpu_cpu_fallback_flag_unhonorable(
     flag_name: &str,
     rg_available: bool,
+    effective_rg: bool,
     json: bool,
     ndjson: bool,
 ) -> ! {
-    let message = if rg_available {
+    let message = if effective_rg {
         format!(
             "error: {flag_name} is not supported by native GPU-fallback CPU search, and ripgrep's \
              output shape cannot represent structured --json/--ndjson output here; refusing rather \
              than silently ignoring {flag_name}. Drop --json/--ndjson, or drop {flag_name}."
+        )
+    } else if rg_available {
+        format!(
+            "error: {flag_name} is not supported by native GPU-fallback CPU search, and ripgrep \
+             cannot apply a per-root .gitignore outside a git repository to this request; refusing \
+             rather than silently ignoring {flag_name}. Run from inside that root, pass \
+             --no-ignore-vcs to search ignored files too, or drop {flag_name}."
         )
     } else {
         format!(
