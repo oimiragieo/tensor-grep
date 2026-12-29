@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import stat
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -26,6 +27,15 @@ _ACTIVATION_WORKER_PROGRAM = (
     "raise SystemExit(_activate_managed_generation_after_parent("
     "int(sys.argv[1]),int(sys.argv[2]),Path(sys.argv[3]),sys.argv[4],sys.argv[5]))"
 )
+# Written by the staged version's worker and read by the version still running: keep it stable.
+_ACTIVATION_FAILURE = re.compile(
+    r"activation (?:failed|pending after selector publication attempt) "
+    r"for ([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}): (.*)"
+)
+
+
+def _one_line(text: str) -> str:
+    return "".join(char if char.isprintable() else " " for char in text)
 
 
 def _frontdoor() -> ModuleType:
@@ -486,29 +496,58 @@ def activate_managed_generation_after_parent(
                     if selector_attempted[0]
                     else "failed"
                 )
+                summary = _one_line(
+                    f"activation {state} for {version}: {type(exc).__name__}: {str(exc)[:300]}"
+                )
                 if status_path is not None:
                     try:
-                        frontdoor.atomic_write_bytes_anchored(
-                            status_path,
-                            f"activation {state}: {type(exc).__name__}\n".encode(),
-                        )
+                        frontdoor.atomic_write_bytes_anchored(status_path, f"{summary}\n".encode())
                         winsec.normalize_elevated_owner_checked(status_path, target_owner)
                     except OSError as log_exc:
                         if sys.stderr is not None:
                             print(
-                                f"activation {state}: {type(exc).__name__}; failed to write "
-                                f"activation status log {status_path}: "
-                                f"{type(log_exc).__name__}: {log_exc}",
+                                f"{summary}; failed to write activation status log "
+                                f"{status_path}: {type(log_exc).__name__}: {log_exc}",
                                 file=sys.stderr,
                                 flush=True,
                             )
                 elif sys.stderr is not None:
-                    print(
-                        f"activation {state}: {type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                    print(summary, file=sys.stderr, flush=True)
                 return 1
+
+
+def failed_activation_warning(running_version: str) -> str | None:
+    """Warn when the newest activation log says a version newer than this one did not activate."""
+    frontdoor = _frontdoor()
+    try:
+        root = frontdoor.managed_windows_install_root(sys.executable)
+        if root is None:
+            return None
+        logs = [
+            (path.lstat(), path)
+            for path in (root / "logs").glob("activation-*.log")
+            if not path.name.endswith(".stderr.log")
+        ]
+        if not logs:
+            return None
+        info, newest = max(logs, key=lambda entry: entry[0].st_mtime)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        # A Python environment younger than the log was installed after the failure.
+        environment = Path(sys.prefix) / "pyvenv.cfg"
+        if environment.is_file() and environment.stat().st_mtime > info.st_mtime:
+            return None
+        with newest.open("rb") as stream:
+            first_line = stream.read(4096).decode("utf-8", "replace").split("\n", 1)[0]
+    except (OSError, RuntimeError, ValueError):
+        return None
+    found = _ACTIVATION_FAILURE.match(first_line)
+    if found is None or not frontdoor._is_version_newer(found[1], running_version):
+        return None
+    return _one_line(
+        f"`tg update` could not activate tensor-grep {found[1]}, so this install is still "
+        f"{running_version}. Reason: {found[2][:400]} -- run `tg update` again. Log: {newest}"
+    )
 
 
 def stage_managed_windows_runtime(

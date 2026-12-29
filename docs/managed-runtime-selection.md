@@ -71,7 +71,7 @@ Guarded Windows native downloads, including ordinary launcher installs, require 
 
 For a fresh generation, the native executable is published through its verified temporary handle without replacing an existing destination. A collision fails staging and leaves the existing object and selector in place. Staging checks the published object's identity and checksum again and retains a read pin through activation or the deferred worker's readiness handshake. A later failure can leave an unselected candidate. Stable dispatcher replacement and metadata publication are separate operations.
 
-The synchronous staging and deferred activation paths share this ordering. Staging raises on dispatcher repair failure; deferred activation returns failure and records the exception type in its activation log. See `test_ManagedStage_WhenStableDispatcherRepairFails_PreservesPreviousSelector` and `test_ActivationWorker_WhenStableDispatcherRepairFails_PreservesPreviousSelector`.
+The synchronous staging and deferred activation paths share this ordering. Staging raises on dispatcher repair failure; deferred activation returns failure and records the version, exception type and message in its activation log, which `tg doctor` reports. See `test_ManagedStage_WhenStableDispatcherRepairFails_PreservesPreviousSelector` and `test_ActivationWorker_WhenStableDispatcherRepairFails_PreservesPreviousSelector`.
 
 Two runtime-upgrade hardening guarantees were added for Windows managed installs:
 
