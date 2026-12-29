@@ -17,16 +17,16 @@ The managed install script is the simplest choice for most individual users. It 
 **Windows PowerShell:**
 
 ```powershell
-irm https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.23/scripts/install.ps1 | iex
+irm https://github.com/oimiragieo/tensor-grep/releases/latest/download/install.ps1 | iex
 ```
 
 **Linux or macOS Bash:**
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/oimiragieo/tensor-grep/v2.1.23/scripts/install.sh | bash
+curl -LsSf https://github.com/oimiragieo/tensor-grep/releases/latest/download/install.sh | bash
 ```
 
-The commands above pin a release tag from the repository's `scripts/` directory (they download the copy of each script in the git tag from `raw.githubusercontent.com`). Substitute any newer release tag from [GitHub Releases](https://github.com/oimiragieo/tensor-grep/releases).
+The commands above run the install script attached to the newest release and install the newest version. To install one version, name it: `$env:TENSOR_GREP_VERSION = '2.1.36'` before the command in PowerShell, or `| TENSOR_GREP_VERSION=2.1.36 bash` at its end in Bash. To pin the script as well, replace `latest/download` with `download/v2.1.36`; releases before `v2.1.35` have no attached scripts.
 
 Starting in `v2.1.12`, the installers (`install.ps1`, `install.sh`, and `npm/install.js`) enforce `https://` with an explicit TLS 1.2+ floor and validate every redirect hop's scheme and host before following it. They compare downloaded bytes with the release's `CHECKSUMS.txt` (failing closed on a missing or mismatched SHA-256 digest) and print an explicit warning when `cosign` is not installed so you know Sigstore verification did not run automatically. `CHECKSUMS.txt` checks consistency with that manifest; for independent Sigstore/Cosign or SLSA attestation verification (including air-gapped environments), follow [SECURITY.md](https://github.com/oimiragieo/tensor-grep/blob/main/SECURITY.md#supply-chain--air-gapped-verification-guide).
 
@@ -68,7 +68,7 @@ For example:
 python -m pip install "tensor-grep[ast,scan]"
 ```
 
-The managed install script and Python package paths both support `tg update` (alias `tg upgrade`) starting in `v2.1.6+` on macOS/Linux and `v2.1.9+` on Windows managed installs. If you are upgrading from an older managed install (`v2.1.5` or earlier on macOS/Linux, or `v2.1.8` or earlier on Windows managed installs where the older native launcher's Job Object blocked detached activation), run the latest tag-pinned install script once; future `tg update` runs will then work natively. If you installed a raw release binary directly, replace it manually or switch to the managed script or `pip`/`uv`.
+The managed install script and Python package paths both support `tg update` (alias `tg upgrade`) starting in `v2.1.6+` on macOS/Linux and `v2.1.9+` on Windows managed installs. If you are upgrading from an older managed install (`v2.1.5` or earlier on macOS/Linux, or `v2.1.8` or earlier on Windows managed installs where the older native launcher's Job Object blocked detached activation), run the install script above once; future `tg update` runs will then work natively. If you installed a raw release binary directly, replace it manually or switch to the managed script or `pip`/`uv`.
 
 ## Install a release binary directly
 

@@ -105,7 +105,7 @@ Before calling a release enterprise-ready, confirm the exact release commit has:
    PY
    ```
    `python -m pip index versions tensor-grep` can lag because of client/cache behavior.
-10. If the installer or update path changed, verify public installer availability via HTTP `HEAD` against the repo tag URLs (`https://raw.githubusercontent.com/oimiragieo/tensor-grep/vX.Y.Z/scripts/install.ps1` and `install.sh`) and that the release's own `install.ps1` and `install.sh` are identical to them before sharing upgrade commands.
+10. If the installer or update path changed, verify public installer availability via HTTP `HEAD` against the repo tag URLs (`https://raw.githubusercontent.com/oimiragieo/tensor-grep/vX.Y.Z/scripts/install.ps1` and `install.sh`) and that the release's own `install.ps1` and `install.sh` are identical to them, also through the documented `https://github.com/oimiragieo/tensor-grep/releases/latest/download/` address, before sharing upgrade commands.
 11. On main CI, confirm GitHub release asset verification passes before accepting the release:
    - `publish-github-release-assets`
    - step `Verify GitHub release native asset coverage`
