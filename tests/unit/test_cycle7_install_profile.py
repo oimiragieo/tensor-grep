@@ -548,6 +548,48 @@ def test_install_sh_status_matches_the_tg_a_live_bash_runs(
     assert (flag is None) == (winner == "USER"), (winner, flag)
 
 
+@pytest.mark.parametrize(
+    "rest,code", [("true", 1), ("exit 7", 7), ("INSTALL_DONE=1", 0)], ids=("early", "error", "done")
+)
+def test_install_sh_reports_success_only_at_its_end(rest: str, code: int) -> None:
+    # A download that was cut off, or a syntax error on Bash 3.2, ends the script with status 0.
+    script = _read_install_sh()
+    on_exit = re.search(r"^restore_original_dir\(\) \{\n.*?^\}\n", script, re.DOTALL | re.MULTILINE)
+    assert on_exit is not None
+    assert script.rstrip().splitlines()[-1].endswith("; INSTALL_DONE=1")
+    lines = (
+        "set -e",
+        'ORIGINAL_DIR="$(pwd)"',
+        on_exit.group(0),
+        "trap restore_original_dir EXIT",
+        rest,
+    )
+    env = {name: value for name, value in os.environ.items() if name != "INSTALL_DONE"}
+    proc = subprocess.run(
+        [_find_working_bash(), "--noprofile", "--norc"],
+        input="\n".join(lines).encode(),
+        capture_output=True,
+        env=env,
+        timeout=20,
+    )
+    assert proc.returncode == code, proc.stderr
+    assert (b"stopped before it was finished" in proc.stderr) == (code == 1)
+
+
+@pytest.mark.parametrize("args,code", [((), 1), (("--help",), 0)], ids=("cut_off", "help"))
+def test_install_sh_cut_off_near_its_start_is_an_error(args: tuple[str, ...], code: int) -> None:
+    script = _read_install_sh()
+    start = script[: script.index("\nnormalize_home_dir() {")]
+    proc = subprocess.run(
+        [_find_working_bash(), "--noprofile", "--norc", "-s", "--", *args],
+        input=start.encode(),
+        capture_output=True,
+        env={**os.environ, "INSTALL_DONE": "1"},
+        timeout=20,
+    )
+    assert proc.returncode == code, proc.stderr
+
+
 def test_install_sh_has_no_here_document_inside_a_command_substitution() -> None:
     # Bash 3.2, which macOS still ships, misreads quotes there and stops in the middle of an install.
     inside = re.compile(r"\$\((?:[^\n)]*\\?\n)?(?:[^\n]*\\\n)*[^\n)]*<<")
