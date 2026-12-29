@@ -1701,3 +1701,263 @@ if [ "$DECOY_SWAPPED" -eq 1 ]; then
 fi
 """)
     _assert_sh_ok(proc)
+
+
+_SELECTION = "runtime-selection.json"
+_REPLACED = ".tg-previous-runtime-selection.json"
+
+
+def _selection_case(tmp_path: Path) -> tuple[Path, Path, Path, str]:
+    inst = tmp_path / ".tensor-grep"
+    stg = tmp_path / ".tensor-grep.installing"
+    bak = tmp_path / ".tensor-grep.previous"
+    _seed_tree(inst, {".venv/old.txt": "v1", "bin/old.txt": "v1", "runtimes/g/kept.txt": "g"})
+    _seed_tree(stg, {".venv/new.txt": "v2", "bin/new.txt": "v2"})
+    commit = (
+        f"Commit-StagedManagedInstall -installDir '{inst}' -stagingInstallDir '{stg}' "
+        f"-backupInstallDir '{bak}'"
+    )
+    return inst, stg, bak, commit
+
+
+def _run_selection_harness(tmp_path: Path, body: str) -> str:
+    proc = _run_ps1_harness(tmp_path, body)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    return proc.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_reinstall_drops_the_selection_an_update_made(tmp_path: Path) -> None:
+    inst, _stg, bak, commit = _selection_case(tmp_path)
+    (inst / _SELECTION).write_text("updated", encoding="utf-8")
+
+    _run_selection_harness(tmp_path, commit)
+
+    assert not (inst / _SELECTION).exists()
+    assert (inst / ".venv" / "new.txt").is_file()
+    assert (inst / "runtimes" / "g" / "kept.txt").is_file()
+    assert not bak.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_failed_promotion_restores_the_selection(tmp_path: Path) -> None:
+    inst, stg, bak, commit = _selection_case(tmp_path)
+    (inst / _SELECTION).write_text("updated", encoding="utf-8")
+
+    out = _run_selection_harness(
+        tmp_path,
+        f"""
+function Move-Item {{
+    [CmdletBinding()]
+    param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+    if ($LiteralPath -eq '{stg / "bin"}') {{
+        Write-Output ("AT-PROMOTION:" + (Test-Path -LiteralPath '{inst / _SELECTION}'))
+        throw 'simulated'
+    }}
+    Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+}}
+try {{ {commit} }} catch {{ Write-Output 'FAILED' }}
+""",
+    )
+
+    assert "AT-PROMOTION:False" in out
+    assert "FAILED" in out
+    assert (inst / _SELECTION).read_text(encoding="utf-8") == "updated"
+    assert (inst / ".venv" / "old.txt").is_file()
+    assert not bak.exists()
+
+
+# A kill is `[Environment]::Exit`: no `finally` runs, as when the installer's process is ended.
+_KILLS = {
+    # After the selection has moved, before the marker says "promote".
+    "moved": """
+function Get-Item {{
+    [CmdletBinding()] param([string]$LiteralPath, [switch]$Force)
+    if ($LiteralPath -like '*.tg-activation-in-progress' -and
+        (Test-Path -LiteralPath '{bak}\\bin\\{kept}')) {{ [Environment]::Exit(9) }}
+    Microsoft.PowerShell.Management\\Get-Item @PSBoundParameters
+}}
+""",
+    "promoting": """
+function Move-Item {{
+    [CmdletBinding()] param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+    if ($LiteralPath -eq '{stg}\\bin') {{ [Environment]::Exit(9) }}
+    Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+}}
+""",
+    "committed": """
+function New-Item {{
+    [CmdletBinding()] param([string]$ItemType, [string]$Path, [switch]$Force)
+    if ($Path -like '*.claim.*') {{ [Environment]::Exit(9) }}
+    Microsoft.PowerShell.Management\\New-Item @PSBoundParameters
+}}
+""",
+}
+
+
+def _kill_reinstall(tmp_path: Path, point: str, *, had_bin: bool = True) -> tuple[Path, Path]:
+    inst, stg, bak, commit = _selection_case(tmp_path)
+    if not had_bin:
+        shutil.rmtree(inst / "bin")
+    (inst / _SELECTION).write_text("updated", encoding="utf-8")
+    hook = _KILLS[point].format(bak=bak, stg=stg, kept=_REPLACED)
+    proc = _run_ps1_harness(tmp_path, f"{hook}\n{commit}")
+    assert proc.returncode == 9, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert not (inst / _SELECTION).exists()
+    return inst, bak
+
+
+def _recover(tmp_path: Path, inst: Path, bak: Path, hook: str = "") -> str:
+    return _run_selection_harness(
+        tmp_path,
+        f"{hook}\nRecover-IncompleteManagedActivation -installDir '{inst}' -backupInstallDir '{bak}'",
+    )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+@pytest.mark.parametrize("had_bin", [True, False])
+@pytest.mark.parametrize("point", ["moved", "promoting", "committed"])
+def test_install_ps1_killed_reinstall_is_recovered_by_any_installer(
+    tmp_path: Path, point: str, had_bin: bool
+) -> None:
+    inst, bak = _kill_reinstall(tmp_path, point, had_bin=had_bin)
+    # Published installers refuse a backup that holds anything else, on every later run.
+    assert {p.name for p in bak.iterdir()} <= {".venv", "bin", ".tg-activation-in-progress"}
+
+    _recover(tmp_path, inst, bak)
+
+    assert (inst / _SELECTION).exists() == (point != "committed")
+    assert not (inst / "bin" / _REPLACED).exists()
+    assert not bak.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+@pytest.mark.parametrize("point", ["moved", "promoting"])
+def test_install_ps1_recovery_killed_before_the_selection_is_back(
+    tmp_path: Path, point: str
+) -> None:
+    inst, bak = _kill_reinstall(tmp_path, point)
+    hook = f"""
+function Get-Item {{
+    [CmdletBinding()] param([string]$LiteralPath, [switch]$Force)
+    if ($LiteralPath -eq '{inst}\\bin\\{_REPLACED}') {{ [Environment]::Exit(9) }}
+    Microsoft.PowerShell.Management\\Get-Item @PSBoundParameters
+}}
+"""
+    proc = _run_ps1_harness(
+        tmp_path,
+        f"{hook}\nRecover-IncompleteManagedActivation -installDir '{inst}' -backupInstallDir '{bak}'",
+    )
+    assert proc.returncode == 9, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+    _recover(tmp_path, inst, bak)
+
+    assert (inst / _SELECTION).read_text(encoding="utf-8") == "updated"
+    assert not (inst / "bin" / _REPLACED).exists()
+    assert not bak.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_recovery_keeps_a_selection_published_after_the_kill(tmp_path: Path) -> None:
+    inst, bak = _kill_reinstall(tmp_path, "moved")
+    (inst / _SELECTION).write_text("newer", encoding="utf-8")
+
+    _recover(tmp_path, inst, bak)
+
+    assert (inst / _SELECTION).read_text(encoding="utf-8") == "newer"
+    assert not (inst / "bin" / _REPLACED).exists()
+    assert not bak.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_planted_copy_in_bin_never_becomes_the_selection(tmp_path: Path) -> None:
+    inst, stg, bak, commit = _selection_case(tmp_path)
+    (inst / "bin" / _REPLACED).write_text("planted", encoding="utf-8")
+    (inst / "bin" / _REPLACED).chmod(0o444)  # read-only
+
+    _run_selection_harness(
+        tmp_path,
+        f"""
+function Move-Item {{
+    [CmdletBinding()] param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+    if ($LiteralPath -eq '{stg}\\bin') {{ throw 'simulated' }}
+    Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+}}
+try {{ {commit} }} catch {{ Write-Output 'FAILED' }}
+""",
+    )
+
+    assert not (inst / "bin" / _REPLACED).exists()
+    assert not (inst / _SELECTION).exists()
+    assert not bak.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_bin_created_during_activation_is_refused(tmp_path: Path) -> None:
+    inst, stg, bak, commit = _selection_case(tmp_path)
+
+    out = _run_selection_harness(
+        tmp_path,
+        f"""
+function Move-Item {{
+    [CmdletBinding()] param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+    Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+    if ($LiteralPath -eq '{stg}\\.venv') {{ [void][IO.Directory]::CreateDirectory('{inst}\\bin') }}
+}}
+try {{ {commit} }} catch {{ Write-Output 'FAILED' }}
+""",
+    )
+
+    assert "FAILED" in out
+    assert (inst / "bin" / "old.txt").is_file()
+    assert not (inst / "bin" / "bin").exists()
+    assert not bak.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+@pytest.mark.parametrize("marker", ["backup", None])
+def test_install_ps1_temporary_marker_left_by_a_kill_does_not_block(
+    tmp_path: Path, marker: str | None
+) -> None:
+    inst, _stg, bak, commit = _selection_case(tmp_path)
+    _seed_tree(bak, {".tg-marker-0123456789abcdef0123456789abcdef": "promote"})
+    if marker:
+        (bak / ".tg-activation-in-progress").write_text(marker, encoding="utf-8")
+
+    _run_selection_harness(tmp_path, commit)
+
+    assert (inst / ".venv" / "new.txt").is_file()
+    assert not bak.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_selection_held_open_fails_and_changes_nothing(tmp_path: Path) -> None:
+    inst, _stg, bak, commit = _selection_case(tmp_path)
+    (inst / _SELECTION).write_text("updated", encoding="utf-8")
+
+    out = _run_selection_harness(
+        tmp_path,
+        f"""
+$held = [IO.File]::Open('{inst / _SELECTION}', 'Open', 'Read', 'Read')
+try {{ {commit} }} catch {{ Write-Output 'FAILED' }} finally {{ $held.Dispose() }}
+""",
+    )
+
+    assert "FAILED" in out
+    assert (inst / _SELECTION).read_text(encoding="utf-8") == "updated"
+    assert (inst / ".venv" / "old.txt").is_file()
+    assert (inst / "bin" / "old.txt").is_file()
+    assert not bak.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell execution")
+def test_install_ps1_selection_that_is_a_folder_is_refused_untouched(tmp_path: Path) -> None:
+    inst, _stg, bak, commit = _selection_case(tmp_path)
+    _seed_tree(inst, {f"{_SELECTION}/mine.txt": "mine"})
+
+    out = _run_selection_harness(tmp_path, f"try {{ {commit} }} catch {{ Write-Output 'FAILED' }}")
+
+    assert "FAILED" in out
+    assert (inst / _SELECTION / "mine.txt").is_file()
+    assert (inst / ".venv" / "old.txt").is_file()
+    assert not bak.exists()
