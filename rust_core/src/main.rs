@@ -117,6 +117,16 @@ fn main_inner() -> anyhow::Result<()> {
         return print_native_top_level_help();
     }
 
+    // `-iS`, `-cl`, `-i -i`: only the `search` parser takes these. Only an argv that the bare
+    // form cannot parse is changed, so a search that works today is untouched.
+    let mut raw_args = raw_args;
+    if should_use_positional_cli(&raw_args)
+        && normalize_top_level_search_args(&raw_args).is_none()
+        && PositionalCli::try_parse_from(&raw_args).is_err()
+    {
+        raw_args.insert(1, OsString::from("search"));
+    }
+
     // C3: plain `--json` combined with a render-only flag (e.g. -b/--passthru/--heading)
     // cannot be honored by the aggregate JSON path and must be rejected by the native
     // binary itself — NEVER delegated to the Python sidecar, which deadlocks/fork-bombs
