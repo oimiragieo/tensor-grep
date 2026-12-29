@@ -1121,12 +1121,10 @@ case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) command -v cygpath >/dev/null 2>&1 && PROFILE_TARGET_FOR_PY="$(cygpath -w -- "$PROFILE_FILE")" ;;
 esac
 
-PROFILE_UPDATE_OUT="$(
-    PYTHONUTF8=1 \
-    TG_PROFILE_TARGET="$PROFILE_TARGET_FOR_PY" \
-    TG_BIN_PATH="$INSTALL_DIR/bin/tg" \
-    TG_PATH_LOCAL="$PATH_EXPORT_LOCAL" \
-    TG_PATH_BIN="$PATH_EXPORT_BIN" \
+# A function: Bash 3.2 (macOS) misreads the quotes of a here-document inside $(...).
+update_profile() {
+    PYTHONUTF8=1 TG_PROFILE_TARGET="$PROFILE_TARGET_FOR_PY" TG_BIN_PATH="$INSTALL_DIR/bin/tg" \
+    TG_PATH_LOCAL="$PATH_EXPORT_LOCAL" TG_PATH_BIN="$PATH_EXPORT_BIN" \
     "$PROFILE_PYTHON" -X utf8 - << 'TG_PROFILE_PY'
 import errno, os, posixpath, re, secrets, shlex, stat, sys
 
@@ -1472,7 +1470,8 @@ updated_flag = _write_temp_and_replace_posix(target_path) if use_posix else _wri
 if updated_flag is None: print(f"WARNING: your own tg definition in {target_path} was left as it is and may run instead of the new tg. Remove it from that file to use the new tg, or run {tg_bin_quoted} directly.", file=sys.stderr)
 print(f"{2 if updated_flag is None else int(updated_flag)}\n{tg_bin_quoted}")
 TG_PROFILE_PY
-)"
+}
+PROFILE_UPDATE_OUT="$(update_profile)"
 alias_updated="${PROFILE_UPDATE_OUT%%$'\n'*}"
 TG_BIN_QUOTED="${PROFILE_UPDATE_OUT#*$'\n'}"
 
