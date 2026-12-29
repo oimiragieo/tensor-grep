@@ -548,6 +548,28 @@ def test_install_sh_status_matches_the_tg_a_live_bash_runs(
     assert (flag is None) == (winner == "USER"), (winner, flag)
 
 
+def test_install_sh_has_no_here_document_inside_a_command_substitution() -> None:
+    # Bash 3.2, which macOS still ships, misreads quotes there and stops in the middle of an install.
+    inside = re.compile(r"\$\((?:[^\n)]*\\?\n)?(?:[^\n]*\\\n)*[^\n)]*<<")
+    assert inside.search("X=\"$(\n    A=1 \\\n    python - << 'PY'\n")
+    assert inside.search(_read_install_sh()) is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs the Bash 3.2 of macOS")
+def test_install_sh_parses_with_the_bash_of_macos() -> None:
+    bash = Path("/bin/bash")
+    if not bash.is_file():
+        pytest.skip("/bin/bash is missing")
+    proc = subprocess.run(
+        [str(bash), "-n", str(ROOT / "scripts" / "install.sh")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (proc.returncode, proc.stderr) == (0, "")
+
+
 def test_c7_06_install_sh_pure_lf_and_line_budget() -> None:
     raw = (ROOT / "scripts" / "install.sh").read_bytes()
     assert b"\r" not in raw
