@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-set -e
+set -e; INSTALL_DONE=0; trap '[ $? -ne 0 ] || [ $INSTALL_DONE = 1 ] || exit 1' EXIT
 
 ORIGINAL_DIR="$(pwd)"
 PINNED_RELEASE_VERSION="2.1.36"
@@ -37,7 +37,7 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        -h|--help) show_help; exit 0 ;;
+        -h|--help) show_help; INSTALL_DONE=1; exit 0 ;;
         -v|--version)
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then
                 echo "ERROR: --version requires a value (e.g. 2.1.36)" >&2
@@ -178,6 +178,7 @@ PROFILE_DIR="$(dirname -- "$PROFILE_FILE")"
 validate_profile_ancestors "$PROFILE_DIR"
 
 restore_original_dir() {
+    local status=$?
     if [ "${ACTIVATION_IN_PROGRESS:-0}" = "1" ] && [ "${ACTIVATION_COMMITTED:-0}" != "1" ]; then
         if [ "${ACTIVATION_PROMOTION_STARTED:-0}" = "1" ]; then
             restore_previous_install 0 || echo "ERROR: Failed to restore previous install after interruption." >&2
@@ -190,11 +191,9 @@ restore_original_dir() {
     if [ -n "${STAGING_INSTALL_DIR:-}" ] && [ -d "$STAGING_INSTALL_DIR" ]; then
         rm -rf "$STAGING_INSTALL_DIR"
     fi
-    if [ -n "${UV_TMP_DIR:-}" ] && [ -d "$UV_TMP_DIR" ]; then
-        rm -rf "$UV_TMP_DIR"
-    fi
-    cd "$ORIGINAL_DIR" || return
-    echo "Returned to original directory: $ORIGINAL_DIR"
+    if [ -n "${UV_TMP_DIR:-}" ] && [ -d "$UV_TMP_DIR" ]; then rm -rf "$UV_TMP_DIR"; fi
+    if cd "$ORIGINAL_DIR"; then echo "Returned to original directory: $ORIGINAL_DIR"; fi
+    if [ "$status" -eq 0 ] && [ "${INSTALL_DONE:-0}" != "1" ]; then echo "ERROR: The installer stopped before it was finished. Run it again." >&2; exit 1; fi
 }
 
 trap 'exit 130' INT
@@ -1496,4 +1495,4 @@ printf 'To activate tg in your current shell, run: source %q\n' "$PROFILE_FILE"
 echo "=========================================================="
 echo " Installation complete! Try running: tg search \"ERROR\" ."
 "$INSTALL_DIR/bin/tg" --version || true
-echo "=========================================================="
+echo "=========================================================="; INSTALL_DONE=1
