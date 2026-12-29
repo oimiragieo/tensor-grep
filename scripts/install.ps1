@@ -839,6 +839,13 @@ function Restore-PreviousManagedInstall {
                 Move-Item -LiteralPath $backupSub -Destination $targetSub -Force -ErrorAction Stop
             }
         }
+        # The replaced selection came back inside bin. One published since then is newer and stays.
+        $selectionPath = Join-Path $installDir "runtime-selection.json"
+        $keptSelection = Join-Path $installDir "bin\.tg-previous-runtime-selection.json"
+        if ($null -ne (Get-Item -LiteralPath $keptSelection -Force -ErrorAction SilentlyContinue)) {
+            if ($null -eq (Get-Item -LiteralPath $selectionPath -Force -ErrorAction SilentlyContinue)) { [IO.File]::Move($keptSelection, $selectionPath) }
+            else { Remove-Item -LiteralPath $keptSelection -Force -ErrorAction Stop }
+        }
         $mi = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
         if ($null -ne $mi) {
             if ($mi.PSIsContainer -or (($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $mi.LinkType) { throw "Refusing rollback cleanup because activation marker is not a regular file: $markerPath" }
@@ -864,6 +871,7 @@ function Recover-IncompleteManagedActivation {
         [Environment]::CurrentDirectory = $backupInstallDir
         $pinned = Get-Item -LiteralPath $backupInstallDir -Force -ErrorAction Stop
         if (-not $pinned.PSIsContainer -or (($pinned.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ([IO.Path]::GetFullPath($pinned.FullName).TrimEnd('\') -ne [Environment]::CurrentDirectory.TrimEnd('\'))) { throw "Refusing recovery because backup directory identity changed: $backupInstallDir" }
+        foreach ($tmp in @(Get-ChildItem -LiteralPath $backupInstallDir -Force | Where-Object { $_.Name -like ".tg-marker-*" -and -not $_.PSIsContainer })) { Remove-Item -LiteralPath $tmp.FullName -Force -ErrorAction Stop }
         $markerItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
         if ($null -ne $markerItem) {
             if ($markerItem.PSIsContainer -or (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $markerItem.LinkType) { throw "Refusing recovery because activation marker is not a regular file: $markerPath" }
@@ -936,7 +944,12 @@ function Commit-StagedManagedInstall {
         [System.IO.Directory]::Delete($backupInstallDir, $false)
     }
     if (Test-Path -LiteralPath $backupInstallDir) { throw "Refusing to activate staged install because previous backup directory could not be removed: $backupInstallDir" }
+    # `tg update` names its runtime here, so this install takes effect only without it.
+    $selectionPath = Join-Path $installDir "runtime-selection.json"
+    if (Test-Path -LiteralPath $selectionPath -PathType Container) { throw "Refusing activation because the runtime selection is a folder, not a file: $selectionPath" }
     if (!(Test-Path -LiteralPath $installDir)) { New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null }
+    $staleSelection = Join-Path $installDir "bin\.tg-previous-runtime-selection.json"
+    if ($null -ne (Get-Item -LiteralPath $staleSelection -Force -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $staleSelection -Force -ErrorAction Stop }
     $bakParent = Split-Path -Parent $backupInstallDir
     if ($bakParent -and !(Test-Path -LiteralPath $bakParent)) { New-Item -ItemType Directory -Path $bakParent -Force -ErrorAction Stop | Out-Null }
     New-Item -ItemType Directory -Path $backupInstallDir -ErrorAction Stop | Out-Null
@@ -956,12 +969,21 @@ function Commit-StagedManagedInstall {
             $currentSub = Join-Path $installDir $sub; $backupSub = Join-Path $backupInstallDir $sub
             if (Test-Path -LiteralPath $currentSub) { Move-Item -LiteralPath $currentSub -Destination $backupSub -ErrorAction Stop }
         }
+        # A rename, never a copy: it moves a link itself and fails if the file is held.
+        if ($null -ne (Get-Item -LiteralPath $selectionPath -Force -ErrorAction SilentlyContinue)) {
+            # Inside bin: published installers refuse a backup folder with any other entry.
+            $keptDir = Join-Path $backupInstallDir "bin"
+            [void][IO.Directory]::CreateDirectory($keptDir)
+            [IO.File]::Move($selectionPath, (Join-Path $keptDir ".tg-previous-runtime-selection.json"))
+        }
         $mi = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
         if ($null -eq $mi -or $mi.PSIsContainer -or (($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $mi.LinkType) { throw "Refusing promotion because activation marker is not a regular file: $markerPath" }
         & $writeMarker $backupInstallDir $markerPath "promote"
         $script:activationPromotionStarted = $true
         foreach ($sub in $managedSubdirs) {
             $stagedSub = Join-Path $stagingInstallDir $sub; $targetSub = Join-Path $installDir $sub
+            # Move-Item would put the folder inside one that something else has created meanwhile.
+            if (Test-Path -LiteralPath $targetSub) { throw "Refusing promotion because it was created during activation: $targetSub" }
             if (Test-Path -LiteralPath $stagedSub) { Move-Item -LiteralPath $stagedSub -Destination $targetSub -ErrorAction Stop }
         }
         $mi = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
