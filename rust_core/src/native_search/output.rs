@@ -401,7 +401,7 @@ pub(super) fn emit_json_matches(config: &NativeSearchConfig, stats: &SearchStats
     }
     let mut match_counts_by_file: BTreeMap<String, usize> = BTreeMap::new();
     for (raw_path, count) in match_counts_by_raw_path {
-        let key = structured_output_path_str(raw_path)?;
+        let key = structured_output_path_str(&as_given(&config.linked_inputs, raw_path))?;
         match_counts_by_file.insert(key, count);
     }
     let matched_file_paths = match_counts_by_file.keys().cloned().collect::<Vec<_>>();
@@ -434,7 +434,7 @@ pub(super) fn emit_json_matches(config: &NativeSearchConfig, stats: &SearchStats
         matches: stats
             .matches
             .iter()
-            .map(native_match_to_json)
+            .map(|matched| native_match_to_json(matched, &config.linked_inputs))
             .collect::<Result<Vec<_>>>()?,
         // Task #276 slice B2. Emitted ONLY when the walk actually skipped something, so a
         // complete envelope stays byte-identical to every prior release.
@@ -474,7 +474,7 @@ pub(super) fn append_ndjson_match_bytes(
     matched: &NativeSearchMatch,
 ) -> Result<()> {
     let line = native_match_line_number(matched)?;
-    let file = structured_output_path_str(&matched.path)?;
+    let file = structured_output_path_str(&as_given(&config.linked_inputs, &matched.path))?;
     let proof_fields = gpu_proof_fields(
         &config.requested_gpu_device_ids,
         config.routing_backend,
@@ -507,10 +507,13 @@ pub(super) fn append_ndjson_match_bytes(
     Ok(())
 }
 
-pub(super) fn native_match_to_json(matched: &NativeSearchMatch) -> Result<NativeJsonMatch> {
+pub(super) fn native_match_to_json(
+    matched: &NativeSearchMatch,
+    linked: &BTreeMap<PathBuf, (usize, PathBuf)>,
+) -> Result<NativeJsonMatch> {
     let (text, bytes) = native_json_text_fields(&matched.raw);
     Ok(NativeJsonMatch {
-        file: structured_output_path_str(&matched.path)?,
+        file: structured_output_path_str(&as_given(linked, &matched.path))?,
         line: native_match_line_number(matched)?,
         text: text.map(str::to_string),
         bytes,

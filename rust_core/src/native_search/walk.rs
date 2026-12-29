@@ -50,6 +50,45 @@ fn is_excluded_explicit_file(path: &Path, excluded: &std::collections::BTreeSet<
     !excluded.is_empty() && excluded.contains(&canonical_search_input_identity(path))
 }
 
+/// Output only: names a file by the argument that reaches it, as the user wrote it. A named file
+/// goes first, then the earliest argument among its folders. `linked` is empty without a link.
+pub(super) fn as_given<'a>(
+    linked: &BTreeMap<PathBuf, (usize, PathBuf)>,
+    path: &'a Path,
+) -> Cow<'a, Path> {
+    let found = linked.get_key_value(path).or_else(|| {
+        path.ancestors()
+            .filter_map(|folder| linked.get_key_value(folder))
+            .min_by_key(|(_, (position, _))| *position)
+    });
+    match found {
+        Some((opened, (_, given))) if opened != given => match path.strip_prefix(opened) {
+            // `join("")` would add a separator to a linked file.
+            Ok(rest) if rest.as_os_str().is_empty() => Cow::Owned(given.clone()),
+            Ok(rest) => Cow::Owned(given.join(rest)),
+            Err(_) => Cow::Borrowed(path),
+        },
+        _ => Cow::Borrowed(path),
+    }
+}
+
+/// Orders by the printed name. Renames only for callers that print the returned matches
+/// themselves; other callers get the opened paths.
+pub(super) fn name_as_given(config: &NativeSearchConfig, matches: &mut [NativeSearchMatch]) {
+    let linked = &config.linked_inputs;
+    if linked.is_empty() {
+        return;
+    }
+    matches.sort_by_cached_key(|m| (as_given(linked, &m.path).into_owned(), m.line_number));
+    if config.collect_structured_matches {
+        for matched in matches {
+            if let Cow::Owned(path) = as_given(linked, &matched.path) {
+                matched.path = path;
+            }
+        }
+    }
+}
+
 pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchInputs> {
     let mut inputs = SearchInputs {
         read_stdin: config.read_stdin,
@@ -58,7 +97,8 @@ pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchI
     let mut seen_files = std::collections::BTreeSet::new();
     let mut seen_roots = std::collections::BTreeSet::new();
 
-    for path in &config.paths {
+    let mut any_link = false;
+    for (position, path) in config.paths.iter().enumerate() {
         if path == Path::new("-") {
             inputs.read_stdin = true;
             continue;
@@ -78,16 +118,23 @@ pub(super) fn split_search_inputs(config: &NativeSearchConfig) -> Result<SearchI
             }
             raw
         };
-        if selected_meta.is_file() {
-            if seen_files.insert(canonical_key) {
-                inputs.files.push(push_root(selected_root));
-            }
+        any_link |= selected_root != *path;
+        let (seen, targets) = if selected_meta.is_file() {
+            (&mut seen_files, &mut inputs.files)
         } else {
             crate::search_file_open::verify_directory_ancestry_nofollow(&selected_root)?;
-            if seen_roots.insert(canonical_key) {
-                inputs.roots.push(push_root(selected_root));
-            }
+            (&mut seen_roots, &mut inputs.roots)
+        };
+        if seen.insert(canonical_key) {
+            let opened = push_root(selected_root);
+            inputs
+                .linked
+                .insert(opened.clone(), (position, path.clone()));
+            targets.push(opened);
         }
+    }
+    if !any_link {
+        inputs.linked.clear();
     }
 
     inputs.files.sort_unstable();
@@ -924,8 +971,13 @@ pub(super) fn collect_walked_files_excluding(
         .clone();
     walked_files.sort_unstable();
     if roots.len() > 1 {
+        // Of two spellings of one file, keep the one under the earliest argument.
+        if !config.linked_inputs.is_empty() {
+            walked_files.sort_by_key(|path| roots.iter().position(|root| path.starts_with(root)));
+        }
         let mut seen_identities = std::collections::HashSet::with_capacity(walked_files.len());
         walked_files.retain(|path| seen_identities.insert(canonical_search_input_identity(path)));
+        walked_files.sort_unstable();
     } else {
         walked_files.dedup();
     }

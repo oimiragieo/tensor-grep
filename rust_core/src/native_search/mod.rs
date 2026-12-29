@@ -277,6 +277,8 @@ pub struct NativeSearchConfig {
     pub chunk_parallelism_threads: Option<usize>,
     pub track_binary_match_paths: bool,
     pub output_target: NativeOutputTarget,
+    /// Opened path to (position, path as written) of each argument, when one of them is a link.
+    pub linked_inputs: BTreeMap<PathBuf, (usize, PathBuf)>,
 }
 
 impl Default for NativeSearchConfig {
@@ -325,6 +327,7 @@ impl Default for NativeSearchConfig {
             chunk_parallelism_threads: None,
             track_binary_match_paths: false,
             output_target: NativeOutputTarget::Stdout,
+            linked_inputs: BTreeMap::new(),
         }
     }
 }
@@ -522,6 +525,7 @@ struct SearchInputs {
     roots: Vec<PathBuf>,
     explicit_file_identities: std::collections::BTreeSet<PathBuf>,
     read_stdin: bool,
+    linked: BTreeMap<PathBuf, (usize, PathBuf)>,
 }
 
 #[derive(Debug)]
@@ -1030,6 +1034,7 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
     let inputs = split_search_inputs(&config)?;
     let mut effective_config = config;
     effective_config.read_stdin |= inputs.read_stdin;
+    effective_config.linked_inputs = inputs.linked.clone();
     effective_config.track_binary_match_paths |= effective_config.json
         || effective_config.ndjson
         || effective_config.collect_structured_matches;
@@ -1067,7 +1072,7 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
             all_files.extend(walked.files);
             walk_errors = walked.walk_errors;
         }
-        all_files.sort_unstable();
+        all_files.sort_by_cached_key(|path| as_given(&inputs.linked, path).into_owned());
         all_files.dedup();
         if !all_files.is_empty()
             && !(effective_config.quiet
@@ -1139,6 +1144,7 @@ pub fn run_native_search(config: NativeSearchConfig) -> Result<SearchStats> {
     }
 
     sort_search_matches(&mut stats.matches);
+    name_as_given(&effective_config, &mut stats.matches);
 
     if effective_config.json && !effective_config.collect_structured_matches {
         emit_json_matches(&effective_config, &stats)?;
@@ -1206,7 +1212,7 @@ pub fn run_native_fixed_multi_pattern_search_with_stats(
         collect_fixed_multi_pattern_file_matches(
             &matcher,
             patterns,
-            &file_path,
+            &as_given(&inputs.linked, &file_path),
             &mmap,
             &mut matches,
         );
