@@ -50,7 +50,9 @@ def test_PythonTestCommand_DurationsEnabled_PreservesCoverageArguments() -> None
     assert "--cov=tensor_grep" in step["run"]
     assert f"--ignore={timing_module}" in step["run"]
     timing = _step(_job(workflow, "test-python"), "Run timing checks without coverage")
-    assert timing["if"] in step["run"]
+    condition, shard = timing["if"].rsplit(" && ", 1)
+    assert condition in step["run"]
+    assert shard == "matrix.shard == 1"
     assert timing["run"] == f"uv run pytest {timing_module} --maxfail=0"
 
 

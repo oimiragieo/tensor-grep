@@ -478,7 +478,8 @@ fn concurrent_python_and_native_creation_keep_both_index_records() {
         let mut output = String::new();
         let _ = output_tx.send(stdout.read_to_string(&mut output).map(|_| output));
     });
-    let ready = match ready_rx.recv_timeout(Duration::from_secs(5)) {
+    // Starting Python and importing tensor_grep took over 5s on a busy CI machine.
+    let ready = match ready_rx.recv_timeout(Duration::from_secs(60)) {
         Ok(Ok(ready)) => ready,
         Ok(Err(error)) => {
             let _ = child.kill();
@@ -488,7 +489,7 @@ fn concurrent_python_and_native_creation_keep_both_index_records() {
         Err(error) => {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("Python checkpoint child did not become ready within 5s: {error}");
+            panic!("Python checkpoint child did not become ready within 60s: {error}");
         }
     };
     assert_eq!(ready.trim(), "READY");

@@ -585,8 +585,6 @@ jobs:
         shard: [1, 2, 3]
         exclude:
           - os: ubuntu-latest
-            shard: 2
-          - os: ubuntu-latest
             shard: 3
           - os: macos-latest
             shard: 2
@@ -711,12 +709,12 @@ jobs:
         # job rather than repeating the claim as settled.
         # Override the local fail-fast default so one matrix run reports all regressions.
         env:
-          TG_WINDOWS_SHARD: ${{ matrix.os == 'windows-latest' && matrix.shard || '' }}
-          TG_WINDOWS_SHARD_COUNT: ${{ matrix.os == 'windows-latest' && '3' || '' }}
+          TG_WINDOWS_SHARD: ${{ matrix.os != 'macos-latest' && matrix.shard || '' }}
+          TG_WINDOWS_SHARD_COUNT: ${{ matrix.os == 'windows-latest' && '3' || matrix.os == 'ubuntu-latest' && '2' || '' }}
         run: >-
           uv run pytest tests -v --tb=short -m "not eval" --maxfail=0 --durations=30 --durations-min=1
           --junitxml=pytest-timings.xml -o junit_family=xunit1
-          ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && '--cov=tensor_grep --cov-report=term --cov-fail-under=0 --cov-report=json --ignore=tests/unit/test_k4_log_typicality.py' || '' }}
+          ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && '--cov=tensor_grep --cov-report= --cov-fail-under=0 --ignore=tests/unit/test_k4_log_typicality.py' || '' }}
 
       # Input for scripts/refresh_shard_durations.py.
       - name: Upload test timings
@@ -729,21 +727,19 @@ jobs:
           overwrite: true
 
       - name: Run timing checks without coverage
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && matrix.shard == 1
         run: uv run pytest tests/unit/test_k4_log_typicality.py --maxfail=0
 
-      - name: Record coverage and enforce the measured floor
+      # Each shard measured only its own tests; test-python-coverage combines them.
+      - name: Upload coverage data
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
-        env:
-          FLOOR: ${{ vars.COVERAGE_FLOOR || '0' }}
-        run: |
-          python - <<'PY'
-          import json, os
-          percent = json.load(open("coverage.json"))["totals"]["percent_covered"]
-          print(f"Coverage {percent:.2f}%")
-          if percent < float(os.environ["FLOOR"]):
-              raise SystemExit("Coverage below established floor")
-          PY
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: coverage-data-shard${{ matrix.shard }}
+          path: .coverage
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
 
       # The other half of the `-m "not eval"` exclusion above (audit finding TEST-005).
       # Excluding tests/eval/ from the BLANKET run is correct and stays: collection sorts
@@ -757,8 +753,47 @@ jobs:
       # continue-on-error: a non-gating accuracy gate is decorative. Single matrix leg:
       # ~2m20s of real `tg prepare` subprocess calls, and ranking is platform-independent.
       - name: Agent-accuracy eval gate (tests/eval)
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' && matrix.shard == 2
         run: uv run pytest tests/eval -v --tb=short -m eval
+
+  test-python-coverage:
+    name: test-python-coverage (py3.12)
+    needs: [changes, test-python]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+        with:
+          version: "0.13.4"
+          enable-cache: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: coverage-data-shard*
+          path: ${{ runner.temp }}/coverage
+      # Both files are named so that a missing shard fails here instead of lowering the total.
+      # No version: the shards install the newest coverage too, and the data format must match.
+      - name: Combine shard coverage
+        run: |
+          set -euo pipefail
+          cov() { uvx --python 3.12 coverage "$@"; }
+          cov combine "$RUNNER_TEMP/coverage/coverage-data-shard1/.coverage" "$RUNNER_TEMP/coverage/coverage-data-shard2/.coverage"
+          cov report --fail-under=0
+          cov json --fail-under=0
+      - name: Record coverage and enforce the measured floor
+        env:
+          FLOOR: ${{ vars.COVERAGE_FLOOR || '0' }}
+        run: |
+          python - <<'PY'
+          import json, os
+          percent = json.load(open("coverage.json"))["totals"]["percent_covered"]
+          print(f"Coverage {percent:.2f}%")
+          if percent < float(os.environ["FLOOR"]):
+              raise SystemExit("Coverage below established floor")
+          PY
 
   test-rust-core:
     name: test-rust-core (${{ matrix.os }}, ${{ matrix.rust_channel }})
@@ -1637,7 +1672,7 @@ jobs:
 
   ci-required:
     if: always()
-    needs: [changes, landing-audit, ci-cost-os-gate, release-intent, repo-hygiene, smoke, docs-governance, release-readiness, package-manager-readiness, static-analysis, npm-launcher, agent-readiness, windows-agent-readiness, test-python, test-rust-core, cuda-feature-check, search-golden-parity, native-build-smoke, test-gpu-linux, benchmark-regression]
+    needs: [changes, landing-audit, ci-cost-os-gate, release-intent, repo-hygiene, smoke, docs-governance, release-readiness, package-manager-readiness, static-analysis, npm-launcher, agent-readiness, windows-agent-readiness, test-python, test-python-coverage, test-rust-core, cuda-feature-check, search-golden-parity, native-build-smoke, test-gpu-linux, benchmark-regression]
     timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions: {}
@@ -1659,7 +1694,7 @@ jobs:
           if os.environ["GITHUB_EVENT_NAME"] != "pull_request":
               optional.add("release-intent")
           if flags["code"] == "false":
-              optional.update("agent-readiness windows-agent-readiness test-python test-rust-core cuda-feature-check search-golden-parity native-build-smoke test-gpu-linux".split())
+              optional.update("agent-readiness windows-agent-readiness test-python test-python-coverage test-rust-core cuda-feature-check search-golden-parity native-build-smoke test-gpu-linux".split())
               if flags["docs"] == "false":
                   optional.update(["docs-governance", "static-analysis"])
           if flags["benchmark"] == "false":
