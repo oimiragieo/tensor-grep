@@ -28,12 +28,15 @@ This suite proves:
 
 from __future__ import annotations
 
+import json
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
-from tensor_grep.cli import repo_map
+from tensor_grep.cli import repo_map, repo_map_cache
 from tensor_grep.cli.repo_map_cache import request_graph_memo
+from tensor_grep.cli.repo_map_input_provenance import resolved_input_path
 
 
 def _write(path: Path, content: str) -> Path:
@@ -212,3 +215,98 @@ def test_clear_all_source_caches_also_clears_repo_contexts():
     repo_map._clear_all_source_caches()
     assert len(repo_map._JS_TS_REPO_CONTEXTS) == 0
     assert len(repo_map._RUST_REPO_CONTEXTS) == 0
+
+
+# ---------------------------------------------------------------------------
+# resolved_input_path, the resolver every evidence builder uses, shares the same per-request memo.
+# ---------------------------------------------------------------------------
+
+
+def _count_resolves(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
+    seen: Counter[str] = Counter()
+    real = Path.resolve
+
+    def counting(self: Path, strict: bool = False) -> Path:
+        seen[str(self)] += 1
+        return real(self, strict)
+
+    monkeypatch.setattr(Path, "resolve", counting)
+    return seen
+
+
+def test_callers_resolves_a_rust_file_only_a_few_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = [f"user_{index}" for index in range(6)]
+    _write(tmp_path / "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\n')
+    _write(tmp_path / "src" / "lib.rs", "".join(f"mod {n};\n" for n in ["target", *names]))
+    _write(tmp_path / "src" / "target.rs", "pub fn wanted() {}\n")
+    for name in names:
+        _write(
+            tmp_path / "src" / f"{name}.rs",
+            "use crate::target::wanted;\npub fn run() {\n    wanted();\n}\n",
+        )
+    seen = _count_resolves(monkeypatch)
+
+    result = repo_map.build_symbol_callers("wanted", str(tmp_path))
+
+    assert len(_caller_files(result)) == len(names)
+    counts = {path: count for path, count in seen.items() if path.endswith(".rs")}
+    assert counts and max(counts.values()) <= 4, counts
+
+
+def test_callers_output_is_the_same_without_the_memo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _build_ts_repo(tmp_path)["root"]
+    _write(root / "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\n')
+    _write(root / "src" / "lib.rs", "mod target;\nmod user;\n")
+    _write(root / "src" / "target.rs", "pub fn QueryEngine() {}\n")
+    _write(root / "src" / "user.rs", "use crate::target::QueryEngine;\nfn f() { QueryEngine(); }\n")
+    with_memo = repo_map.build_symbol_callers("QueryEngine", str(root))
+
+    monkeypatch.setattr(repo_map_cache, "get_request_graph_memo", lambda: None)
+    without_memo = repo_map.build_symbol_callers("QueryEngine", str(root))
+
+    assert json.dumps(with_memo, sort_keys=True) == json.dumps(without_memo, sort_keys=True)
+
+
+def test_resolved_input_path_asks_once_per_request_and_again_in_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder link that changes between two requests of a running daemon is seen."""
+    for name in ("old", "new"):
+        _write(tmp_path / name / "mod.rs", "")
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(tmp_path / "old", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted on this platform")
+    expected_old = (tmp_path / "old" / "mod.rs").resolve()
+    expected_new = (tmp_path / "new" / "mod.rs").resolve()
+    seen = _count_resolves(monkeypatch)
+
+    with request_graph_memo():
+        assert resolved_input_path(link / "mod.rs") == expected_old
+        assert resolved_input_path(str(link / "mod.rs")) == expected_old
+    assert seen[str(link / "mod.rs")] == 1
+
+    link.unlink()
+    link.symlink_to(tmp_path / "new", target_is_directory=True)
+    with request_graph_memo():
+        assert resolved_input_path(link / "mod.rs") == expected_new
+
+
+def test_resolved_input_path_follows_the_current_folder_and_home_within_a_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+
+    with request_graph_memo():
+        for name in ("one", "two"):
+            monkeypatch.chdir(tmp_path / name)
+            monkeypatch.setenv("HOME", str(tmp_path / name))
+            monkeypatch.setenv("USERPROFILE", str(tmp_path / name))
+            assert resolved_input_path("x.rs") == (tmp_path / name).resolve() / "x.rs"
+            assert resolved_input_path("~/y.rs") == (tmp_path / name).resolve() / "y.rs"
