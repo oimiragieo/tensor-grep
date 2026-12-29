@@ -7,7 +7,10 @@ Moved unchanged out of ``cli.apply_policy``, which imports these names back. Kep
 from __future__ import annotations
 
 import os
+import stat
 import sys
+import threading
+from collections.abc import Sequence
 from pathlib import Path
 
 _realpath = os.path.realpath  # seam: tests stand in for what a drive letter or link resolves to
@@ -250,12 +253,157 @@ def _spellings(path: str) -> list[Path]:
     return [Path(path), Path(os.path.realpath(path))]
 
 
+_MAX_LINKS = 1000  # ends a loop; Python follows longer chains than the system does
+
+
+def _is_link(path: str) -> bool:
+    found = os.lstat(path)
+    # 0xA0000003: a Windows junction, which is not reported as a link.
+    return stat.S_ISLNK(found.st_mode) or getattr(found, "st_reparse_tag", 0) == 0xA0000003
+
+
+def _link_folders(path: str) -> list[str]:
+    """The folder holding each link that ``path`` passes, followed one step at a time.
+
+    Not normalised first: ``link/..`` is the parent of where the link leads, and each link in a
+    chain has a folder of its own. A step that cannot be read adds the folder it was reached from.
+    """
+    folders: list[str] = []
+    try:
+        current, *parts = Path(
+            path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+        ).parts
+    except (OSError, ValueError):
+        return folders
+    while parts and len(folders) <= _MAX_LINKS:
+        part = parts.pop(0)
+        if part == "..":
+            current = os.path.dirname(current)
+            continue
+        step = os.path.join(current, part)
+        try:
+            if not _is_link(step):
+                current = step
+                continue
+            folders.append(current)
+            target = Path(_strip_extended_length_prefix(os.readlink(step)))
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            break
+        except OSError:  # cannot tell where it goes
+            folders.append(current)
+            break
+        if target.anchor:
+            current = os.path.join(current, target.anchor)
+            parts = [*target.parts[1:], *parts]
+        else:
+            parts = [*target.parts, *parts]
+    return folders
+
+
+# Folders the user's names stand for, when a later root may not show them; kept for the process.
+# shortcut: a long-lived LSP server keeps them across workspaces; to scope them, carry them with
+# each workspace root into the lookup.
+_NAMED: set[str] = set()
+# Typed names, and whether each is a config: looked at only when a tool is looked up.
+_TYPED: list[tuple[str, bool]] = []
+_TYPED_LOCK = threading.Lock()
+
+
+def _remember(name: str) -> None:
+    """Keep the folders ``name`` stands for, so that many files in one folder stay one entry."""
+    for spelling in (name, os.path.realpath(name)):
+        if os.path.exists(spelling):  # not a loop or a dangling link
+            _NAMED.add(os.path.dirname(spelling) if os.path.isfile(spelling) else spelling)
+    trees = (_worktree_root(Path(folder)) for folder in _link_folders(name))
+    _NAMED.update(str(tree) for tree in trees if tree is not None)
+
+
+def _as_written(path: str | os.PathLike[str]) -> str:
+    """``path`` made absolute without collapsing ``..``."""
+    return os.path.join(os.getcwd(), path)
+
+
+def keep_distrusting(path: str | os.PathLike[str]) -> None:
+    """Refuse the programs under ``path`` as written, whatever root a later lookup is given."""
+    if os.path.lexists(path):
+        _remember(_as_written(path))
+
+
+def _keep_distrusting_link(path: str | os.PathLike[str]) -> bool:
+    """Whether ``path`` exists and passes no link; remembered when it does pass one."""
+    if not os.path.lexists(path):  # a search pattern, say: leave it alone
+        return False
+    name = _as_written(path)
+    # A mapped drive leads elsewhere without a link; a chain may end where it began.
+    if _link_folders(name) or os.path.normcase(os.path.realpath(name)) != os.path.normcase(
+        os.path.abspath(name)
+    ):
+        _remember(name)
+        return False
+    return True
+
+
+def resolve_named(path: str | os.PathLike[str]) -> Path:
+    """``Path(path).resolve()``, remembering ``path`` when that goes somewhere else."""
+    _keep_distrusting_link(path)
+    return Path(path).resolve()
+
+
+def keep_distrusting_arguments(arguments: Sequence[str]) -> None:
+    """``keep_distrusting`` for every ``--config``, and for every path that goes through a link.
+
+    Nothing is read here: most runs look up no tool, and an argument may be a search pattern.
+    """
+    try:
+        here = os.getcwd()
+    except OSError:  # the current folder is gone; absolute names still count
+        here = ""
+    previous = ""
+    for argument in arguments:
+        attached = argument.startswith(("-c", "--config="))
+        value = argument.partition("=")[2] if argument.startswith("-") else argument
+        if argument.startswith("-c") and not value:
+            value = argument[2:]
+        config = attached or previous in ("-c", "--config")
+        previous = argument
+        # On Windows a pattern such as `\\w+` reads as the name of another computer.
+        local = _strip_extended_length_prefix(value.replace("/", "\\"))
+        if value and not (os.name == "nt" and local.startswith("\\\\")):
+            _TYPED.append((os.path.join(here, os.path.expanduser(value)), config))
+
+
+def _look_at_typed_names() -> None:
+    plain: set[str] = set()  # folders without a link on the way: thousands of files share one
+    with _TYPED_LOCK:
+        while _TYPED:
+            name, config = _TYPED.pop()
+            if config:
+                keep_distrusting(name)
+                continue
+            folder = os.path.dirname(name)
+            try:
+                if folder in plain and not _is_link(name):
+                    continue
+            except (OSError, ValueError):  # not there: a search pattern, say
+                continue
+            if _keep_distrusting_link(name):
+                plain.add(folder)
+
+
 def _distrusted_directories(cwd: str | None, target: str | None) -> set[Path]:
     """The directories that may not supply a program to run against ``target``."""
-    targets = [] if target is None else _spellings(target)
+    _look_at_typed_names()
+    remembered = [*_NAMED]
+    named = remembered if target is None else [target, *remembered]
+    targets = [spelling for path in named for spelling in _spellings(path)]
     targets = [t.parent if t.is_file() else t for t in targets]  # a file's folder is the target
     repositories = set(targets)
     repositories.update(tree for t in targets if (tree := _worktree_root(t)) is not None)
+    # A link into another repository hides the checkout around it, so look above each typed name
+    # and at the folder holding each link on the way.
+    above = [folder for name in remembered for folder in Path(name).parents]
+    above += [] if target is None else map(Path, _link_folders(target))
+    repositories.update(tree for f in above if (tree := _worktree_root(f)) is not None)
     for spelling in [] if cwd is None else _spellings(cwd):
         tree = _worktree_root(spelling)
         # An unrelated repository the caller happens to stand in is not distrusted.

@@ -18,6 +18,7 @@ from tensor_grep.cli.runtime_paths import (
 # `bootstrap.resolve_native_tg_binary`, and ~90 tests monkeypatch this name.
 from tensor_grep.cli.runtime_paths import resolve_native_tg_binary as resolve_native_tg_binary
 from tensor_grep.cli.subprocess_policy import run_subprocess as run_subprocess
+from tensor_grep.io.trusted_paths import keep_distrusting_arguments
 
 # perf/#48: `tensor_grep.io.directory_scanner` is deliberately NOT imported at module level.
 # bootstrap.py only needs its 4 constants (BROAD_WORKSPACE_MARKED_ROOT_CHILD_THRESHOLD,
@@ -1267,6 +1268,7 @@ def main_entry() -> None:
 
     _force_utf8_streams()
     argv = sys.argv[1:]
+    keep_distrusting_arguments(argv)
     if argv and len(argv) <= 3 and ("--version" in argv or "-V" in argv):
         from tensor_grep.cli.version_info import version_invocation_verbose
 

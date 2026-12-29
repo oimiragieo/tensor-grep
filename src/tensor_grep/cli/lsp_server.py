@@ -98,6 +98,7 @@ from tensor_grep.cli.lsp_position_encoding import (
 from tensor_grep.cli.lsp_provider_setup import canonical_language, supported_lsp_languages
 from tensor_grep.cli.lsp_rename_spans import ConfinedDocument, NativeRenamePlan
 from tensor_grep.cli.navigation.lsp_provider import _provider_language_for_path
+from tensor_grep.io.trusted_paths import resolve_named
 
 # audit I3: max entries per LRU cache dict.
 _DOCUMENTS_CACHE_MAX = 512
@@ -179,9 +180,9 @@ def _uri_to_path(uri: str, *, resolve: bool = True) -> Path:
         # file_uri: `assert True is False`).
         if os.name == "nt" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
             path = path[1:]
-        return Path(path).resolve() if resolve else Path(path)
+        return resolve_named(path) if resolve else Path(path)
     expanded = Path(uri).expanduser()
-    return expanded.resolve() if resolve else expanded
+    return resolve_named(expanded) if resolve else expanded
 
 
 def _path_to_uri(path: str | Path) -> str:

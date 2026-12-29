@@ -142,6 +142,7 @@ from tensor_grep.cli.managed_runtime_activation import failed_activation_warning
 from tensor_grep.cli.version_info import (
     native_embeddings_ready as _native_embeddings_ready,
 )
+from tensor_grep.io.trusted_paths import keep_distrusting
 
 
 def _normalize_managed_dir_key(path: Path) -> str:
@@ -308,7 +309,11 @@ def _build_doctor_payload(
     checkout_environment = diagnose_checkout_environment(root)
     if config:
         config_p = Path(config)
-        resolved_config = config_p if config_p.is_absolute() else (root / config_p).resolve()
+        named_config = config_p if config_p.is_absolute() else root / config_p
+        resolved_config = config_p if config_p.is_absolute() else named_config.resolve()
+        if os.path.lexists(named_config):  # the root moves to the config: keep both names
+            keep_distrusting(path)
+            keep_distrusting(named_config)
         root = resolved_config.parent
     else:
         resolved_config = root / "sgconfig.yml"
