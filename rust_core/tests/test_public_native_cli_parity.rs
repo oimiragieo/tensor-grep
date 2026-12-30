@@ -1005,14 +1005,25 @@ fn c20_r2_clusters_holding_n_run_without_python() {
         &["search", "--json", "-iN"],
         &["-in"],
     ] {
-        let output = std::process::Command::new(&exe)
+        let mut command = std::process::Command::new(&exe);
+        command
             .current_dir(dir.path())
             .env("PATH", "")
             .env_remove("TG_SIDECAR_PYTHON")
             .args(args)
-            .args(["needle", "a.txt"])
-            .output()
-            .unwrap();
+            .args(["needle", "a.txt"]);
+        // On Linux a process that another test just started can still hold the new copy open.
+        let mut result = command.output();
+        for _ in 0..50 {
+            match &result {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    result = command.output();
+                }
+                _ => break,
+            }
+        }
+        let output = result.unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
     }
 }
