@@ -79,7 +79,12 @@ def test_post_index_change_hook_not_run(tmp_path: Path, read: str, hook_kind: st
     marker.unlink()
 
     _make_index_stale(repo)
-    assert _READS[read](repo)
+    if (read, hook_kind) == ("diff", "config"):
+        # A hook the project's config defines: `diff` is refused.
+        with pytest.raises(diff_impact.DiffError, match="would run a program"):
+            _READS[read](repo)
+    else:
+        assert _READS[read](repo)
 
     assert not marker.exists()
 

@@ -1272,10 +1272,16 @@ def test_classify_worktree_content_against_the_diffs_post_image_id(
     assert dig.classify_worktree_content(raw, oid[:12]) == expected
 
 
+@pytest.fixture(autouse=True)
+def _own_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user's own config: tg runs filters defined there, not ones a project defines."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "user.gitconfig"))
+
+
 def _filter_repo(tmp_path: Path, clean_cmd: str, attributes: str = "*.py filter=f\n") -> Path:
     repo = tmp_path / "repo"
     _init_repo(repo)
-    _git(repo, "config", "filter.f.clean", clean_cmd)
+    _git(repo, "config", "--file", os.environ["GIT_CONFIG_GLOBAL"], "filter.f.clean", clean_cmd)
     (repo / ".gitattributes").write_bytes(attributes.encode())
     _commit_app(repo, b"def a():\n    return 1\n")
     (repo / "app.py").write_bytes(b"def a():\n    return 2\n")
@@ -1414,7 +1420,14 @@ def test_drop_filter_that_removes_the_changed_function_is_incomplete_exit_2(
 ) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
-    _git(repo, "config", "filter.f.clean", "sed '/^# DROP$/d'")
+    _git(
+        repo,
+        "config",
+        "--file",
+        os.environ["GIT_CONFIG_GLOBAL"],
+        "filter.f.clean",
+        "sed '/^# DROP$/d'",
+    )
     (repo / ".gitattributes").write_bytes(b"*.py filter=f\n")
     _commit_app(repo, b"# DROP\ndef a():\n    return 1\n")
     (repo / "app.py").write_bytes(b"# DROP\ndef a():\n    return 2\n")

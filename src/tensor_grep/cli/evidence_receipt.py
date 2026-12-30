@@ -42,7 +42,7 @@ from tensor_grep.cli.audit_manifest import (
     _resolve_root,
     _utc_now_iso,
 )
-from tensor_grep.cli.diff_impact_git import git_executable
+from tensor_grep.cli.diff_impact_git import git_env, git_executable
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     deadline_capped_timeout_seconds,
@@ -194,7 +194,8 @@ def _repo_revision_identity(
 
     try:
         commit_result = run_subprocess(
-            [git_executable(root), "-C", str(root), "rev-parse", "HEAD"],
+            [git_executable(root, "rev-parse"), "-C", str(root), "rev-parse", "HEAD"],
+            env=git_env(),
             timeout_seconds=commit_call_timeout,
             capture_output=True,
             text=False,
@@ -245,6 +246,7 @@ def _repo_revision_identity(
                 "--porcelain=v1",
                 "-b",
             ],
+            env=git_env(),
             timeout_seconds=status_call_timeout,
             capture_output=True,
             text=False,
@@ -392,6 +394,7 @@ def _repo_revision_identity_excluding(
             ])
         status_result = run_subprocess(
             status_args,
+            env=git_env(),
             timeout_seconds=timeout_seconds,
             capture_output=True,
             text=False,

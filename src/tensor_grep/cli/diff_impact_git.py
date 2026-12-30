@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any
 
+from tensor_grep.cli.git_project_config import GitRefused, inspect_project, pinned_env
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     deadline_capped_timeout_seconds,
@@ -58,7 +59,13 @@ def git_env() -> dict[str, str]:
     }
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["LC_ALL"] = "C"
-    return env
+    # Of the injected config only the user's `safe.directory` entries come back (pinned_env).
+    env.update({
+        k.upper(): v
+        for k, v in os.environ.items()
+        if k.upper() == "GIT_CONFIG_COUNT" or k.upper().startswith(_GIT_ENV_STRIP_PREFIXES)
+    })
+    return pinned_env(env)
 
 
 class BlobUnavailable(Exception):
@@ -77,16 +84,46 @@ _LOGGER = logging.getLogger(__name__)
 OID_RE = re.compile(r"^[0-9a-f]{4,64}$")
 
 
-def git_executable(root: str | Path | None = None) -> str:
+# These run no filter or hook unless given one of the options below.
+_NO_WORKTREE_COMMANDS = frozenset({"rev-parse", "ls-files", "cat-file", "log"})
+_WORKTREE_OPTIONS = frozenset({
+    "-m",
+    "--modified",
+    "-d",
+    "--deleted",
+    "--filters",
+    "--textconv",
+    "-p",
+})
+
+
+def _reads_no_worktree(args: tuple[str, ...]) -> bool:
+    rest = list(args)
+    while rest and rest[0].startswith("-"):
+        del rest[: 2 if rest[0] in ("-C", "-c") else 1]
+    return bool(rest) and rest[0] in _NO_WORKTREE_COMMANDS and _WORKTREE_OPTIONS.isdisjoint(rest)
+
+
+def git_executable(root: str | Path | None = None, *args: str) -> str:
     """The git to spawn against ``root``: see ``apply_policy.resolve_git``.
 
     With none to run this is an absolute path that does not exist, so the spawn raises
     ``FileNotFoundError`` exactly as when git is not installed.
+
+    ``args`` say what git is asked to do. Raises ``GitRefused`` when the project's own settings
+    forbid it (``git_project_config``); without ``args`` the command is taken to read the working
+    tree.
     """
     from tensor_grep.cli.apply_policy import resolve_git
 
     found, notice = resolve_git(root)
     if found is not None:
+        if root is not None:
+            stop, no_worktree = inspect_project(found, root, git_env())
+            reason = stop or (None if _reads_no_worktree(args) else no_worktree)
+            if reason:
+                _LOGGER.warning(reason)
+                raise GitRefused(reason)
         return found
     if notice is not None:
         _LOGGER.warning(notice)
@@ -97,13 +134,22 @@ def git_failure(root: str | Path, exc: BaseException) -> str:
     """The message for a git spawn that failed: names an ignored git when that is why."""
     from tensor_grep.cli.apply_policy import resolve_git
 
+    if isinstance(exc, GitRefused):
+        return str(exc)
     return resolve_git(root)[1] or str(exc)
 
 
 def git_cmd(*args: str, root: str | Path | None = None) -> list[str]:
     if root is None and "-C" in args:
         root = args[args.index("-C") + 1]
-    return [git_executable(root), "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", *args]
+    return [
+        git_executable(root, *args),
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        *args,
+    ]
 
 
 def spawn_git(root: Path, args: list[str]) -> subprocess.Popen[bytes]:

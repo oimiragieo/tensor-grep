@@ -620,8 +620,8 @@ def _run_git_rev_parse(
     )
     if timeout is None:
         raise DiffError("deadline_exceeded")
-    cmd = _dig.git_cmd("rev-parse", *args, root=root)
     try:
+        cmd = _dig.git_cmd("rev-parse", *args, root=root)
         return run_subprocess(
             cmd,
             cwd=str(root),
@@ -667,6 +667,10 @@ def extract_diff_hunks_from_git(
     Returns dict mapping file Path to 1-indexed (start_line, end_line) ranges.
     Raises DiffError (never returns an empty dict) when git cannot produce the diff.
     """
+    try:
+        _dig.git_executable(root)  # a refusal is reported like a failed diff
+    except OSError as exc:
+        raise DiffError("git_diff_failed", str(exc)) from exc
     cmd = [
         # core.fsmonitor=false: a repo-local .git/config (e.g. from an extracted archive) must not
         # get to run an fsmonitor hook during our read (council round 3, defence in depth).

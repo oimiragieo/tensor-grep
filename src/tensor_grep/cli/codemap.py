@@ -42,6 +42,7 @@ from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli.codemap_artifacts import CodemapOutputError
 from tensor_grep.cli.codemap_publication import LOCK_NAME, Publication, publication_lock
 from tensor_grep.cli.diff_impact_git import git_cmd, git_env
+from tensor_grep.cli.git_project_config import GitRefused
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     deadline_capped_timeout_seconds,
@@ -1152,6 +1153,13 @@ def _build_codemap_locked(
         unreadable_hit=post_walk_unreadable,
     )
 
+    # A refused git leaves untracked files in the map, so say so.
+    git_refusal = None
+    try:
+        git_cmd("-C", str(root), "ls-files")
+    except GitRefused as exc:
+        git_refusal = str(exc)
+
     raw_universe = sorted(set(rm.get("files", [])) | set(rm.get("tests", [])))
     universe = _filter_ignore(raw_universe, root, tuple(normalized_ignore))
 
@@ -1206,6 +1214,7 @@ def _build_codemap_locked(
         unreadable_sample = list(unreadable_paths.get("sample") or [])
     unreadable_hit = unreadable_count > 0
     partial = possibly_truncated or deadline_hit or unreadable_hit or not self_verify_ok
+    partial = partial or git_refusal is not None
 
     partial_reason: str | None = None
     remediation: str | None = None
@@ -1232,6 +1241,9 @@ def _build_codemap_locked(
                 f" The scan ALSO hit {budget_cause}; raising it will widen coverage but will not "
                 "recover the unreadable path(s)."
             )
+    elif git_refusal is not None:
+        partial_reason = "git_refused"
+        remediation = f"Untracked files could not be left out of the map: {git_refusal}"
     elif possibly_truncated:
         partial_reason = "scan_limit"
         remediation = (
