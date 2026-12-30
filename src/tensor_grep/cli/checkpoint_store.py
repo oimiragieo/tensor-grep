@@ -59,6 +59,7 @@ from tensor_grep.cli.checkpoint_undo_io import (
 )
 from tensor_grep.cli.diff_impact_git import git_cmd, git_env
 from tensor_grep.cli.subprocess_policy import configured_git_timeout_seconds, run_subprocess
+from tensor_grep.io.project_path import join_project_path
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -219,7 +220,8 @@ def _resolve_within_root(root: Path, root_resolved: Path, rel_path: str) -> Path
     a file outside the checkpoint root (audit S1).
     """
     candidate = Path(rel_path)
-    if candidate.is_absolute() or any(part == ".." for part in candidate.parts):
+    # `anchor`, not `is_absolute()`: `Z:name` is relative and still leaves the root's drive.
+    if candidate.anchor or any(part == ".." for part in candidate.parts):
         raise ValueError(f"Refusing checkpoint entry outside root: {rel_path!r}")
     resolved = (root / candidate).resolve()
     if resolved != root_resolved and root_resolved not in resolved.parents:
@@ -245,12 +247,7 @@ def _resolve_parent_within_root(
     helper must NOT copy ``_resolve_within_root``'s leaf-following ``resolve()``).
     """
     candidate = Path(rel_path)
-    if (
-        candidate.is_absolute()
-        or candidate.drive
-        or not candidate.name
-        or any(part == ".." for part in candidate.parts)
-    ):
+    if candidate.anchor or not candidate.name or any(part == ".." for part in candidate.parts):
         raise ValueError(f"Refusing checkpoint entry outside root: {rel_path!r}")
     parent_resolved = (root / candidate).parent.resolve()
     if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
@@ -500,7 +497,9 @@ def _read_cached_checkpoint_index_paths(
         raw_path = fingerprint.get("path")
         if not isinstance(raw_path, str):
             return None
-        index_path = Path(raw_path)
+        index_path = join_project_path(search_root, raw_path)
+        if index_path is None:
+            return None
         current = _fingerprint_index_path(index_path)
         if current is None:
             return None
@@ -545,7 +544,7 @@ def _write_cached_checkpoint_index_paths(
     _write_json_atomic(cache_path, payload)
 
 
-def _valid_cached_checkpoint_index_paths_from_entry(entry: Any) -> set[Path]:
+def _cached_index_paths_in_entry(entry: Any, search_root: Path) -> set[Path]:
     if not isinstance(entry, dict):
         return set()
     fingerprints = entry.get("index_paths")
@@ -559,8 +558,8 @@ def _valid_cached_checkpoint_index_paths_from_entry(entry: Any) -> set[Path]:
         raw_path = fingerprint.get("path")
         if not isinstance(raw_path, str):
             continue
-        index_path = Path(raw_path)
-        if _fingerprint_index_path(index_path) is not None:
+        index_path = join_project_path(search_root, raw_path)
+        if index_path and _fingerprint_index_path(index_path) is not None:
             index_paths.add(index_path)
     return index_paths
 
@@ -628,7 +627,7 @@ def _refresh_bounded_discovery_caches_for_root(root: Path) -> None:
 
         index_paths = {
             current
-            for current in _valid_cached_checkpoint_index_paths_from_entry(entries.get(key))
+            for current in _cached_index_paths_in_entry(entries.get(key), search_root)
             if _checkpoint_index_has_records(current)
         }
         if _checkpoint_index_has_records(index_path):
@@ -710,12 +709,13 @@ def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
         created_at = str(payload.get("created_at") or "")
         if not checkpoint_id or not created_at or checkpoint_id in evicted_ids:
             continue
+        recorded = join_project_path(root, str(payload.get("root") or root)) or root
         records.append(
             CheckpointRecord(
                 version=version,
                 checkpoint_id=checkpoint_id,
                 mode=str(payload.get("mode") or "filesystem-snapshot"),
-                root=str(Path(str(payload.get("root") or root)).expanduser().resolve()),
+                root=str(recorded.expanduser().resolve()),
                 created_at=created_at,
                 file_count=file_count,
                 label=checkpoint_labels.stored_checkpoint_label(payload.get("label")),

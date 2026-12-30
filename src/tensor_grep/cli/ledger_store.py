@@ -288,7 +288,7 @@ def _normalize_relative_file(root: Path, raw: str) -> str:
     the filesystem beyond ``.resolve()`` (lexical + existing-segment symlink resolution) -- a
     claim may legitimately name a file that does not exist yet (a planned new file)."""
     candidate = Path(raw)
-    if candidate.is_absolute() or any(part == ".." for part in candidate.parts):
+    if candidate.anchor or any(part == ".." for part in candidate.parts):
         raise LedgerTraversalError(f"Refusing claim --files entry outside repo root: {raw!r}")
     root_resolved = root.resolve()
     resolved = (root / candidate).resolve()

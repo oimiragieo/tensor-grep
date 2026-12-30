@@ -7,6 +7,7 @@ import stat
 from pathlib import Path
 
 from tensor_grep.io.confined import expand_system_link
+from tensor_grep.io.project_path import join_project_path
 
 _MAX_ASCENT = 24
 _MAX_GITDIR_FILE_BYTES = 4096
@@ -96,8 +97,9 @@ def _resolve_git_dir(repo_root: Path) -> Path | None:
             raw_target = first_line[7:].strip()
             if not raw_target:
                 return None
-            raw_path = Path(raw_target)
-            joined = raw_path if raw_path.is_absolute() else (candidate / raw_path)
+            joined = join_project_path(candidate, raw_target, other_drive=True)
+            if joined is None:
+                return None
             target = Path(os.path.normpath(joined))
             target_st = _lstat_if_exists(target)
             if target_st is None or not stat.S_ISDIR(target_st.st_mode):

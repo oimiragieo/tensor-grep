@@ -34,7 +34,11 @@ def _os_account_state_root() -> Path:
             free(allocated)
     import pwd
 
-    return Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local" / "state"
+    try:
+        account = pwd.getpwuid(os.geteuid())
+    except KeyError as exc:  # a user id with no passwd entry, as `docker run --user 1000`
+        raise OSError("machine key account directory unavailable") from exc
+    return Path(account.pw_dir) / ".local" / "state"
 
 
 def _machine_key_path() -> Path:

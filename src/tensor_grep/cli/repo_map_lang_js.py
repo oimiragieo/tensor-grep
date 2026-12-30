@@ -24,6 +24,7 @@ from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_ca
 from tensor_grep.cli.repo_map_cache import _resolved_path_str as _resolved_path_str
 from tensor_grep.cli.repo_map_shell_inert import Derived, DerivedFilter, Omission, render_command
 from tensor_grep.core.result import split_physical_lines
+from tensor_grep.io.project_path import join_project_path
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
 # `tensor_grep.cli.repo_map`, NOT this module: the test suite patches names there, and a
@@ -196,9 +197,10 @@ def _js_ts_module_candidates(
     if module_name.startswith("."):
         # Fix B: same (importer_path, module_name) pair recurs across many definition_file
         # iterations of caller_scan -- cache the resolve() by string.
-        base = Path(_resolved_path_str(str(importer_path.parent / module_name)))
+        joined = join_project_path(importer_path.parent, module_name)
+        paths = _js_ts_candidate_files(Path(_resolved_path_str(str(joined)))) if joined else []
         return {
-            "paths": _js_ts_candidate_files(base),
+            "paths": paths,
             "provenance": [],
             "confidence": 1.0,
         }
@@ -219,15 +221,19 @@ def _js_ts_module_candidates(
             expanded = _self._expand_js_ts_tsconfig_target(module_name, pattern, target)
             if expanded is None:
                 continue
+            target_base = join_project_path(base_dir, expanded)
+            if target_base is None:
+                continue
             return {
-                "paths": _js_ts_candidate_files(Path(_resolved_path_str(str(base_dir / expanded)))),
+                "paths": _js_ts_candidate_files(Path(_resolved_path_str(str(target_base)))),
                 "provenance": ["tsconfig-path-alias"],
                 "confidence": 0.88,
             }
 
-    if tsconfig.get("base_url"):
+    module_base = join_project_path(base_dir, module_name)
+    if tsconfig.get("base_url") and module_base is not None:
         return {
-            "paths": _js_ts_candidate_files(Path(_resolved_path_str(str(base_dir / module_name)))),
+            "paths": _js_ts_candidate_files(Path(_resolved_path_str(str(module_base)))),
             "provenance": ["tsconfig-base-url"],
             "confidence": 0.76,
         }

@@ -40,7 +40,7 @@ from tensor_grep.cli.rustup_proxy import (
     _rustup_proxy_has_component as _rustup_proxy_has_component,
 )
 from tensor_grep.cli.rustup_proxy import refused_rustup_toolchain, rustup_default_toolchain
-from tensor_grep.io.executable_paths import system_executable
+from tensor_grep.io.executable_paths import is_file_or_warn, system_executable
 from tensor_grep.io.trusted_paths import printable
 
 _MANAGED_PROVIDER_HOME_ENV_VAR = "TENSOR_GREP_LSP_PROVIDER_HOME"
@@ -1095,7 +1095,10 @@ def ignored_provider_notices(language: str, workspace_root: Path | None = None) 
 def binary_not_found_message(language: str, workspace_root: Path | None = None) -> str:
     """The "not found" error text, naming anything passed over."""
     notices = ignored_provider_notices(language, workspace_root)
-    return "; ".join([f"{PROVIDER_BINARY_BY_LANGUAGE[language]} binary not found", *notices])
+    return "; ".join([
+        f"{PROVIDER_BINARY_BY_LANGUAGE[language]} binary not found or not readable",
+        *notices,
+    ])
 
 
 def _swift_command(workspace_root: Path | None = None) -> list[str] | None:
@@ -1144,7 +1147,7 @@ def managed_provider_command(
         binary = _managed_bin_binary(root, "csharp-ls")
     else:
         return None
-    if not binary.is_file():
+    if not is_file_or_warn(binary, _MANAGED_PROVIDER_HOME_ENV_VAR):
         return None
     return _provider_args(str(binary.resolve()), normalized)
 

@@ -16,6 +16,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from tensor_grep.cli.symbols_cache_io import read_confined
+from tensor_grep.io.project_path import join_project_path
 
 _READ_LIMIT = 1024 * 1024
 _ENTRY_LIMIT = 512
@@ -112,7 +113,8 @@ def diagnose_checkout_environment(path: Path) -> dict[str, Any]:
         if len(origin) >= 3 and origin[0] == "/" and origin[2] == ":":
             origin = origin[1:]
         result["editable_origin"] = origin
-        if Path(origin).resolve() != root:
+        named = join_project_path(root, origin, other_drive=True)
+        if named is None or named.resolve() != root:
             result["status"] = "unrelated_environment"
             return result
         result["status"] = (

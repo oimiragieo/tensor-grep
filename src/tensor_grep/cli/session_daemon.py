@@ -385,7 +385,7 @@ def _nearby_daemon_roots(path: str = ".") -> list[Path]:
         if key in seen:
             continue
         seen.add(key)
-        if _daemon_metadata_path(resolved).exists():
+        if os.path.exists(_daemon_metadata_path(resolved)):
             roots.append(resolved)
     return roots
 

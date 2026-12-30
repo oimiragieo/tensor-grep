@@ -18,6 +18,7 @@ There are TWO resolutions here and confusing them has already caused one regress
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -25,6 +26,8 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+from tensor_grep.io.project_path import join_project_path
 
 _TG_DIRNAME = ".tensor-grep"
 _SESSIONS_SUBDIR = "sessions"
@@ -85,6 +88,19 @@ def _shared_temp_dirs() -> tuple[str, ...]:
     return (temp,)
 
 
+def _marker_exists(path: Path) -> bool:
+    """``path.exists()``, but raising when it cannot tell (Python 3.14 answers False there)."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:  # as ``exists()``: a link loop or a name Windows cannot hold
+        if exc.errno == errno.ELOOP or getattr(exc, "winerror", None) in (21, 123, 1921):
+            return False
+        raise
+    return True
+
+
 def _find_project_root(start: Path) -> Path | None:
     """Walk UP from `start` to the project root: the INNERMOST `.git`, else the nearest manifest.
 
@@ -132,14 +148,14 @@ def _find_project_root(start: Path) -> Path | None:
     for candidate in ladder:
         if candidate in shared:
             continue
-        if (candidate / ".git").exists():
+        if _marker_exists(candidate / ".git"):
             return candidate  # FIRST hit == innermost; see the nesting note above
 
     for candidate in ladder:
         if candidate in shared:
             continue
         for marker in _PROJECT_MANIFEST_MARKERS:
-            if (candidate / marker).exists():
+            if _marker_exists(candidate / marker):
                 return candidate
     return None
 
@@ -199,6 +215,8 @@ def _session_scan_target(payload: dict[str, Any], root: Path) -> Path:
     recorded = repo_map["path"]
     if not isinstance(recorded, str) or not recorded or not Path(recorded).is_absolute():
         raise ValueError("Session scan scope must be an absolute path")
+    if join_project_path(root, recorded) is None:
+        raise ValueError("Session scan scope is outside the project root")
     target = Path(recorded).resolve()
     if target != Path(recorded):
         raise ValueError("Session scan scope no longer resolves to its recorded path")
@@ -225,7 +243,7 @@ def _session_payload_path(root: Path, session_id: str) -> Path:
     # `..` ids and assert the resolved payload path stays inside the sessions dir before
     # any read/write. Generated ids (`session-<ts>-<root>-<hex>`) always pass.
     candidate = Path(session_id)
-    if candidate.is_absolute() or any(part == ".." for part in candidate.parts):
+    if candidate.anchor or any(part == ".." for part in candidate.parts):
         raise ValueError(f"Refusing session id outside sessions dir: {session_id!r}")
     sessions_dir = _sessions_dir(root)
     sessions_dir_resolved = sessions_dir.resolve()
@@ -303,3 +321,20 @@ def _carry_last_prepare(last_prepare: dict[str, Any], new_generation: str) -> di
         carried["decision_freshness"] = "historical"
     carried["current_generation"] = new_generation
     return carried
+
+
+def _names_another_drive(payload: object, root: Path) -> bool:
+    """Whether any file, path or root recorded anywhere in ``payload`` leaves ``root``'s drive."""
+    pending, names = [payload], set()
+    while pending:
+        current = pending.pop()
+        if isinstance(current, list):
+            pending.extend(current)
+        elif isinstance(current, dict):
+            for key, value in current.items():
+                if isinstance(value, str) and key in ("path", "file", "root"):
+                    names.add(value)
+                elif isinstance(value, list) and key in ("files", "tests", "related_paths"):
+                    names.update(item for item in value if isinstance(item, str))
+                pending.append(value)
+    return any(join_project_path(root, name) is None for name in names)

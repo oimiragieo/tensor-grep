@@ -47,6 +47,7 @@ from tensor_grep.cli.repo_map_input_provenance import (
     resolved_input_path,
 )
 from tensor_grep.cli.symbols_cache import content_receipts_active
+from tensor_grep.io.project_path import join_project_path
 
 # ---------------------------------------------------------------------------
 # Duplicated tiny helpers -- see the module docstring: no import from repo_map.py, to avoid an
@@ -492,7 +493,10 @@ def _prime_go_repo_context(root: Path) -> dict[str, Any]:
     go_work = normalized_root / "go.work"
     if is_file_with_receipt(go_work):
         for use_dir in _go_work_use_dirs(go_work):
-            candidate_dir = resolved_input_path(normalized_root / use_dir)
+            named_dir = join_project_path(normalized_root, use_dir)
+            if named_dir is None:
+                continue
+            candidate_dir = resolved_input_path(named_dir)
             candidate_mod = candidate_dir / "go.mod"
             if is_file_with_receipt(candidate_mod):
                 candidate_module_path = _parse_go_mod_module(candidate_mod)
@@ -551,6 +555,8 @@ def _go_import_path_to_dir(import_path: str, context: dict[str, Any]) -> Path | 
     remainder = import_path[len(best_prefix) :].lstrip("/")
     if not remainder:
         return base_dir
+    if join_project_path(base_dir, *remainder.split("/")) is None:
+        return None
     current = base_dir
     for part in remainder.split("/"):
         current = current / part

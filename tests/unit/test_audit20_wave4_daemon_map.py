@@ -3,7 +3,6 @@
 import importlib.util
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -257,23 +256,12 @@ def owned_junction(tmp_path, tmp_path_factory, request):
     destination = root if kind == "loop" else target
     assert link.parent.resolve().is_relative_to(fixture)
     assert destination.resolve().is_relative_to(fixture)
-    quoted_link = str(link).replace("'", "''")
-    quoted_destination = str(destination).replace("'", "''")
-    command = (
-        "New-Item -ItemType Junction -Path '"
-        + quoted_link
-        + "' -Target '"
-        + quoted_destination
-        + "' -ErrorAction Stop | Out-Null"
-    )
-    proc = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    if proc.returncode:
-        pytest.skip("BLOCKED_SETUP: junction creation refused: " + proc.stderr)
+    import _winapi
+
+    try:
+        _winapi.CreateJunction(str(destination), str(link))
+    except OSError as error:
+        pytest.skip(f"BLOCKED_SETUP: junction creation refused: {error}")
     try:
         assert os.path.isjunction(link), "BLOCKED_SETUP: creation did not produce junction"
         yield root, kind

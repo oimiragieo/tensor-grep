@@ -31,6 +31,7 @@ from tensor_grep.io.confined import (
     _confined_relative_parts,
     pin_confined_directory,
 )
+from tensor_grep.io.project_path import join_project_path
 
 MANIFEST_REL_PATH = Path(".tg_cache") / "manifest_v1.json"
 MANIFEST_SCHEMA_VERSION = 1
@@ -743,6 +744,8 @@ def symbols_view_matches_snapshot(
             (gen_scope, gen_id),
         ).fetchall()
         if len(rows) > 8192:
+            return False
+        if any(join_project_path(cache_root, str(p)) is None for p, _ in rows):
             return False
         stored: dict[str, str] = {str(Path(str(p)).resolve()): str(d) for p, d in rows}
     except (OSError, ValueError, sqlite3.Error):

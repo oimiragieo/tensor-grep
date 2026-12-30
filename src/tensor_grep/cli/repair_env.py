@@ -22,6 +22,7 @@ from typing import Any, NoReturn
 import typer
 
 from tensor_grep.cli import runtime_paths
+from tensor_grep.io.project_path import join_project_path
 
 
 def editable_install_points_at(repo_root: Path) -> tuple[bool, str]:
@@ -52,7 +53,12 @@ def editable_install_points_at(repo_root: Path) -> tuple[bool, str]:
     if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
         return False, version
     try:
-        local_path = Path(urllib.request.url2pathname(parsed.path)).resolve()
+        named = join_project_path(
+            Path.cwd(), urllib.request.url2pathname(parsed.path), other_drive=True
+        )
+        if named is None:
+            return False, version
+        local_path = named.resolve()
     except (OSError, ValueError):
         return False, version
     return local_path == repo_root.resolve(), version

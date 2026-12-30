@@ -25,6 +25,7 @@ from tensor_grep.cli.repo_map_cache import (
 from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_cache
 from tensor_grep.cli.repo_map_cache import _resolved_path_str as _resolved_path_str
 from tensor_grep.core.python_parse import parse_python
+from tensor_grep.io.project_path import join_project_path
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
 # `tensor_grep.cli.repo_map`, NOT this module: the test suite patches names there, and a
@@ -837,16 +838,12 @@ def _python_sys_path_arg_to_dir(
     one of the recognized static idioms."""
     if _python_sys_path_file_dir_expr(arg):
         return filedir
-    join_suffix = _python_sys_path_join_suffix(arg, here_names)
-    if join_suffix is not None:
-        return filedir / join_suffix
-    truediv_suffix = _python_sys_path_truediv_suffix(arg)
-    if truediv_suffix is not None:
-        return filedir / truediv_suffix
-    literal = _python_sys_path_static_str(arg)
-    if literal is not None:
-        return filedir / literal
-    return None
+    suffix = _python_sys_path_join_suffix(arg, here_names)
+    if suffix is None:
+        suffix = _python_sys_path_truediv_suffix(arg)
+    if suffix is None:
+        suffix = _python_sys_path_static_str(arg)
+    return None if suffix is None else join_project_path(filedir, suffix)
 
 
 @_mtime_aware_cache(maxsize=1024)  # #152 fix: mtime+size in key; one AST walk per file, shared
@@ -1058,7 +1055,7 @@ def _compute_python_module_candidates(
     level: int = 0,
 ) -> dict[str, Any]:
     parts = _python_module_parts(module_name)
-    if not parts:
+    if not parts or join_project_path(importer_path.parent, *parts) is None:
         return {"paths": [], "provenance": [], "confidence": 0.0, "path_provenance": {}}
 
     # opt10 F4.3 speed fast-path: skip the multi-root candidate-path construction below (2

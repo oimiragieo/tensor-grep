@@ -21,6 +21,7 @@ from tensor_grep.cli.symbols_cache import (
     authenticated_scan_paths,
     content_build_memo,
 )
+from tensor_grep.io.project_path import join_project_path
 
 if TYPE_CHECKING:
     from tensor_grep.cli import repo_map as _self
@@ -381,5 +382,8 @@ def _rust_own_library_entry(
     name = str(library.get("name") or package.get("name") or "")
     if _self._normalize_rust_crate_name(name) != crate_name:
         return None
-    entry = _self._resolved_input_path(manifest.parent / str(library.get("path", "src/lib.rs")))
+    named = join_project_path(manifest.parent, str(library.get("path", "src/lib.rs")))
+    if named is None:
+        return None
+    entry = _self._resolved_input_path(named)
     return entry if _rust_is_file(entry) else None

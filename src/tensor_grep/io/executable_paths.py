@@ -1,4 +1,5 @@
 import os
+import stat
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -41,6 +42,23 @@ def batch_argument_refusal(program: str, values: Iterable[tuple[str, str]]) -> s
                 f"{text!r} as a command; rename it or use a program that is not a batch file"
             )
     return None
+
+
+def is_file_or_warn(path: str | Path, setting: str) -> bool:
+    """``os.path.isfile``, but a set ``setting`` that cannot be looked at is named on stderr."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError as exc:
+        value = os.environ.get(setting)
+        reason = f"{setting}={printable(value or '')}: {exc.strerror}"
+        if value and reason not in _reported:
+            import logging
+
+            _reported.add(reason)
+            logging.getLogger(__name__).warning("cannot use %s", reason)
+        return False
 
 
 def resolve_executable_path(binary_name: str) -> str | None:

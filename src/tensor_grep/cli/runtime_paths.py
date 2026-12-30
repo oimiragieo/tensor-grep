@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import sys
 from functools import lru_cache
 from pathlib import Path
 
-from tensor_grep.io.executable_paths import is_batch_file
+from tensor_grep.io.executable_paths import is_batch_file, is_file_or_warn
 from tensor_grep.io.executable_paths import resolve_executable_path as resolve_executable_path
 
 NATIVE_FRONTDOOR_METADATA_FILENAME = "tg-native-metadata.json"
@@ -316,13 +317,15 @@ def resolve_native_tg_binary() -> Path | None:
     if env_override:
         p = Path(env_override).expanduser()
         try:
-            if p.is_file():
+            if stat.S_ISREG(os.stat(p).st_mode):
                 # A batch file would pass search patterns and paths through cmd.exe.
                 if refusal := batch_override_error():
                     raise BatchOverrideError(refusal)
                 return p.resolve()
         except BatchOverrideError:
             raise
+        except (FileNotFoundError, NotADirectoryError):
+            pass
         except OSError as exc:
             raise FileNotFoundError(f"Configured binary {p} is not accessible.") from exc
         raise FileNotFoundError(f"Configured binary {p} not found.")
@@ -646,7 +649,7 @@ def _find_rg(cwd: str, search_path: str) -> Path | None:
                 env_override += ".exe"
             env_override = resolve_executable_path(env_override) or ""
         p = Path(env_override).expanduser()
-        if p.is_file():
+        if is_file_or_warn(p, "TG_RG_PATH"):
             resolved = p.resolve()
             if not is_batch_file(str(p)):
                 return resolved

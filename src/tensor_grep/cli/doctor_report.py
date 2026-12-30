@@ -92,7 +92,10 @@ def _doctor_session_daemon_status(path: str) -> dict[str, Any]:
     from tensor_grep.cli.session_daemon_start_diagnostics import daemon_start_reason_detail
     from tensor_grep.cli.session_daemon_trust import _daemon_secret_path, diagnose_user_secret
 
-    status = get_session_daemon_status(path)
+    try:
+        status = get_session_daemon_status(path)
+    except OSError as exc:  # the project root cannot be worked out
+        status = {"root": path, "running": False, "discovered": False, "root_error": str(exc)}
     reason_code = diagnose_user_secret()
     status["start_error"] = (
         {
@@ -495,14 +498,14 @@ def _doctor_dense_model_status() -> dict[str, Any]:
     from tensor_grep.core.retrieval_dense import default_model_dir
 
     model_dir = default_model_dir()
-    fetched = model_dir.is_dir()
+    fetched = os.path.isdir(model_dir)
     status: dict[str, Any] = {
         "schema_version": 1,
         "fetched": fetched,
         "dir": str(model_dir),
     }
     if not fetched:
-        status["install_hint"] = "run `tg install-dense` to fetch the dense-embedding model"
+        status["install_hint"] = "run `tg install-dense`, unless the folder is just not readable"
     return status
 
 
@@ -1032,7 +1035,7 @@ def _doctor_path_tg_candidates(path_value: str | None = None) -> list[dict[str, 
             if item is None:
                 continue
             candidate = directory / name
-            if not candidate.is_file():
+            if not os.path.isfile(candidate):
                 continue
             try:
                 resolved = candidate.resolve()
@@ -1458,7 +1461,7 @@ def _doctor_resident_worker_status(path: str) -> dict[str, Any]:
     root = Path(path).resolve()
     port_file = root / ".tg_cache" / "ast" / "worker_port.txt"
     status: dict[str, Any] = {"port_file_exists": False, "port": None, "responding": False}
-    if port_file.exists():
+    if os.path.exists(port_file):
         status["port_file_exists"] = True
         try:
             from tensor_grep.cli.doctor_ast import read_resident_worker_port

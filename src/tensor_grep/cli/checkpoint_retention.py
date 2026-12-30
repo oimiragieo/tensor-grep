@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tensor_grep.core.config import configured_positive_int
+from tensor_grep.io.project_path import join_project_path
 
 if TYPE_CHECKING:
     from tensor_grep.cli.checkpoint_store import CheckpointRecord
@@ -192,6 +193,8 @@ def select_latest_checkpoint_record(
                 continue
             raw_original = metadata.get("original_path")
             if not isinstance(raw_original, str) or not raw_original:
+                continue
+            if join_project_path(root, raw_original) is None:
                 continue
             if normalized_root_key(Path(raw_original)) != requested_key:
                 continue

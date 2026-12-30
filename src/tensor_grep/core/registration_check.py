@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.io.project_path import join_project_path
+
 _OPEN_TO_CLOSE = {"{": "}", "[": "]", "(": ")"}
 _DECL_RE_CACHE: dict[str, re.Pattern[str]] = {}
 
@@ -148,12 +150,18 @@ def extract_members(file_path: str, symbol: str) -> set[str]:
     return members
 
 
+def _site_path(root: Path, file: str) -> str:
+    if join_project_path(root, file, other_drive=True) is None:
+        raise ValueError(f"registration site is on another drive or host: {file}")
+    return file if Path(file).is_absolute() else str(root / file)
+
+
 def check_group(group: RegistrationGroup, *, repo_root: str | Path = ".") -> dict[str, Any]:
     """Diff a group's sites; report entities present in some-but-not-all sites."""
     root = Path(repo_root)
     members_by_site: dict[str, set[str]] = {}
     for site in group.sites:
-        path = site.file if Path(site.file).is_absolute() else str(root / site.file)
+        path = _site_path(root, site.file)
         members_by_site[f"{site.symbol} @ {site.file}"] = extract_members(path, site.symbol)
     union: set[str] = set().union(*members_by_site.values()) if members_by_site else set()
     missing: list[dict[str, Any]] = []
@@ -188,7 +196,7 @@ def check_entity(
     present_in: list[str] = []
     missing_from: list[str] = []
     for site in group.sites:
-        path = site.file if Path(site.file).is_absolute() else str(root / site.file)
+        path = _site_path(root, site.file)
         label = f"{site.symbol} @ {site.file}"
         (present_in if entity in extract_members(path, site.symbol) else missing_from).append(label)
     return {
@@ -203,7 +211,7 @@ def check_entity(
 def _empty_sites(group: RegistrationGroup, root: Path) -> list[str]:
     out: list[str] = []
     for site in group.sites:
-        path = site.file if Path(site.file).is_absolute() else str(root / site.file)
+        path = _site_path(root, site.file)
         if not extract_members(path, site.symbol):
             out.append(f"{site.symbol} @ {site.file}")
     return out

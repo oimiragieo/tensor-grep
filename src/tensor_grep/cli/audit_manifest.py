@@ -20,6 +20,7 @@ from tensor_grep.cli.subprocess_policy import (
     run_subprocess,
 )
 from tensor_grep.core import result as _json_version_contract
+from tensor_grep.io.project_path import join_project_path
 
 _AUDIT_INDEX_VERSION = 1
 _TG_DIRNAME = ".tensor-grep"
@@ -777,7 +778,10 @@ def _extract_manifest_targets(manifest: dict[str, Any]) -> tuple[list[Path], lis
             if not norm:
                 continue
             p = Path(norm).expanduser()
-            if p.is_absolute():
+            # Another drive can be another checkout; another host is never probed.
+            if join_project_path(Path.cwd(), str(p), other_drive=True) is None:
+                has_unconfined_target = True
+            elif p.is_absolute():
                 abs_files.append(p)
             elif not p.drive and not p.root and ".." not in p.parts and p.parts:
                 rel_files.append(p)
@@ -854,7 +858,7 @@ def _resolve_manifest_root(
             break
 
     manifest_root = _normalize_optional_str(manifest.get("path"))
-    if manifest_root is not None:
+    if manifest_root is not None and join_project_path(manifest_resolved.parent, manifest_root):
         candidate = Path(manifest_root).expanduser().resolve()
         # Audit HIGH (path traversal): manifest["path"] is attacker-controlled JSON. Only honor it
         # when the manifest file actually lives under the declared root (or IS that root) — a
@@ -1194,6 +1198,8 @@ def record_audit_manifest(
 
 
 def _load_signature_kind(file_path: str) -> str | None:
+    if join_project_path(Path.cwd(), file_path, other_drive=True) is None:
+        return None
     try:
         manifest = _read_manifest_object(Path(file_path))
     except (OSError, ValueError, json.JSONDecodeError):
