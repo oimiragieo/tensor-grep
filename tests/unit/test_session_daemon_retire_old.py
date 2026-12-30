@@ -197,3 +197,38 @@ def test_one_odd_read_does_not_retire(tmp_path: Path, selector: dict[str, str | 
         selector["once"] = "99.0.0"
         assert ticks.passes(4), "retired on a single differing read"
         assert "once" not in selector and serving.is_alive()
+
+
+@pytest.mark.parametrize(
+    ("direct", "ends"),
+    [
+        (["99.0.0"], True),  # reinstalled with another version
+        (["own"], False),  # the same version reinstalled
+        ([], False),  # .venv not there yet
+        ([None], False),  # half written: no METADATA
+        (["own", "99.0.0"], False),  # half replaced: two versions
+    ],
+)
+def test_reinstall_removes_the_selection(
+    tmp_path: Path,
+    selector: dict[str, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+    direct: list[str | None],
+    ends: bool,
+) -> None:
+    # A daemon from an updated generation: its own environment is not <root>/.venv.
+    own = selector["version"]
+    with _monitored_daemon(tmp_path.resolve()) as (_server, serving, ticks):
+        site = tmp_path / ".venv" / "Lib" / "site-packages"
+        site.mkdir(parents=True)
+        for version in direct:
+            if version is None:
+                (site / "tensor_grep-99.0.0.dist-info").mkdir()
+            else:
+                _dist_info(site, str(own) if version == "own" else version)
+        monkeypatch.setattr(managed_runtime_reader, "read_managed_runtime", lambda **_: None)
+        if ends:
+            serving.join(30)
+            assert not serving.is_alive(), "still serving after the reinstall"
+        else:
+            assert ticks.passes(4) and serving.is_alive()

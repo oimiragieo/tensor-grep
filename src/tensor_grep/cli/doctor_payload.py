@@ -138,6 +138,7 @@ from tensor_grep.cli.doctor_report import (
 from tensor_grep.cli.doctor_report import (
     evaluate_lsp_warm_pool_proof as _evaluate_lsp_warm_pool_proof,
 )
+from tensor_grep.cli.managed_runtime_activation import failed_activation_warning
 from tensor_grep.cli.version_info import (
     native_embeddings_ready as _native_embeddings_ready,
 )
@@ -807,6 +808,7 @@ def _build_doctor_payload(
         stale_managed_bridges,
         installed_version=installed_version,
     )
+    payload["failed_activation_warning"] = failed_activation_warning(installed_version)
     payload["installation_health"] = _doctor_installation_health(
         shadow_launchers,
         installed_version=installed_version,
@@ -1035,6 +1037,8 @@ def _render_doctor_payload(payload: dict[str, Any]) -> str:
         )
     if stale_bridges_warning:
         lines.append(f"warning: {stale_bridges_warning}")
+    if activation_warning := payload.get("failed_activation_warning"):
+        lines.append(f"warning: {activation_warning}")
     native_tg_binary = payload.get("native_tg_binary")
     lines.append(f"native_tg_binary: {native_tg_binary or 'missing'}")
     if error := payload.get("native_tg_binary_error"):

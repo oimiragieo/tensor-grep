@@ -10,6 +10,7 @@ from tensor_grep.cli import main as cli_main
 from tensor_grep.cli import managed_runtime_candidate, native_frontdoor
 from tensor_grep.cli import session_daemon_trust as trust
 from tensor_grep.cli import session_daemon_winsec as winsec
+from tensor_grep.cli.managed_runtime_activation import failed_activation_warning
 from tensor_grep.cli.managed_runtime_reader import read_managed_runtime
 from tensor_grep.cli.managed_runtime_selection import ManagedRuntimeSelection, encode_selection
 
@@ -132,7 +133,7 @@ def test_ActivationWorker_WhenStableDispatcherRepairFails_PreservesPreviousSelec
 
     def fail_repair(_version, _path, **kwargs):
         assert kwargs == {"verify_destination": False, "_managed_source": True}
-        raise RuntimeError("stable dispatcher repair failed")
+        raise RuntimeError("stable dispatcher repair failed\x1b[2J\nin \udcff" + "y" * 900)
 
     _prepare_worker(monkeypatch, profile, fail_repair)
     parent_handle = _exited_parent_handle(request)
@@ -147,8 +148,13 @@ def test_ActivationWorker_WhenStableDispatcherRepairFails_PreservesPreviousSelec
     assert (
         (root / "logs" / f"activation-{generation}.log")
         .read_text()
-        .startswith("activation failed: RuntimeError")
+        .startswith("activation failed for 1.2.3: RuntimeError: ")
     )
+    logged = (root / "logs" / f"activation-{generation}.log").read_bytes().decode("utf-8")
+    message = "stable dispatcher repair failed [2J in  " + "y" * 900
+    assert logged == f"activation failed for 1.2.3: RuntimeError: {message[:300]}\n"
+    monkeypatch.setattr(native_frontdoor, "managed_windows_install_root", lambda _exe: root)
+    assert message[:300] in str(failed_activation_warning("1.1.0"))
 
 
 def test_ActivationWorker_WhenCandidateIsOlder_SkipsStableRepairAndPreservesSelection(
@@ -186,7 +192,7 @@ def test_ActivationWorker_WhenCandidateIsOlder_SkipsStableRepairAndPreservesSele
     assert (
         (root / "logs" / f"activation-{generation}.log")
         .read_text()
-        .startswith("activation failed: RuntimeError")
+        .startswith("activation failed for 1.2.3: RuntimeError: ")
     )
 
 
@@ -206,7 +212,7 @@ def test_ActivationWorker_WhenParentHandleIsInvalid_LogsFailureWithoutPublishing
     status = root / "logs" / f"activation-{generation}.log"
     assert result == 1
     assert not (root / "runtime-selection.json").exists()
-    assert status.read_text().startswith("activation failed: RuntimeError")
+    assert status.read_text().startswith("activation failed for 1.2.3: RuntimeError: ")
 
 
 def test_ActivationWorker_WhenRootDiffersFromProfile_DoesNotCreateLogs(monkeypatch, tmp_path):

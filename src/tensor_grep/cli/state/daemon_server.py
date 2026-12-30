@@ -401,6 +401,12 @@ def _active_tg_version(managed_root: Path | None) -> str | None:
             managed = managed_runtime_reader.read_managed_runtime(trusted_root=managed_root)
             if managed is not None:
                 return managed.selection.version
+            # No selection: the direct .venv is active, and this daemon may run from another one.
+            from importlib.metadata import distributions
+
+            site = managed_root / ".venv" / "Lib" / "site-packages"
+            found = [dist.version for dist in distributions(name="tensor-grep", path=[str(site)])]
+            return found[0] if len(found) == 1 else None
         # Uncached: an in-place pip/uv upgrade changes the installed metadata under us.
         version = runtime_paths._expected_tg_version.__wrapped__()
     except Exception:  # an escaping error would also kill idle/max-uptime shutdown

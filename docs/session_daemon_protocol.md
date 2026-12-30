@@ -211,7 +211,8 @@ another tg version has become the active one for its installation. The last chec
 30 s, needs two matching reads, waits for requests in flight, and still runs when both limits are
 disabled:
 
-- Windows managed runtime: the version selected by `runtime-selection.json`.
+- Windows managed runtime: the version selected by `runtime-selection.json`; without that file, the
+  package metadata in the installation's own `.venv`, whichever environment the daemon runs from.
 - pip/uv installation: the installed package metadata, read fresh.
 - Source checkout: the version in `pyproject.toml`.
 

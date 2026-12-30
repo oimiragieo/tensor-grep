@@ -2841,7 +2841,7 @@
   },
   {
     "module": "cli/state/daemon_server.py",
-    "lineno": 406,
+    "lineno": 412,
     "enclosing_symbol": "_active_tg_version",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
