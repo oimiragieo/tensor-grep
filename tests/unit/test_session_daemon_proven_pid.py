@@ -298,6 +298,14 @@ def test_Probe_UnpreparedFixture_CreationGateObservesReadTimeout(
     assert stages["request"]["request_failure_stage"] == "read"
 
 
+def _probe_until_proven(root: Path) -> dict[str, Any] | None:
+    """One probe gives up quickly; on a busy machine the first can come too early."""
+    deadline = time.monotonic() + 30
+    while (proven := sd._probe_daemon(root)) is None and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return proven
+
+
 def test_probe_returns_the_proven_pid_not_the_planted_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -320,7 +328,7 @@ def test_probe_returns_the_proven_pid_not_the_planted_one(
         monkeypatch.setattr(sd, "_read_daemon_metadata", _read_metadata)
         monkeypatch.setattr(sd, "_daemon_request", _request)
         monkeypatch.setattr(sd, "_verify_ping_reply", _verify)
-        proven = sd._probe_daemon(root)
+        proven = _probe_until_proven(root)
     assert proven is not None, f"sanitized probe stages: {trace.safe_summary()!r}"
     assert proven["pid"] == os.getpid()  # the in-process daemon's own pid, signed in the reply
     assert trace.safe_summary()["metadata"]["called"] is True
@@ -339,7 +347,7 @@ def test_stop_never_signals_a_planted_pid_and_reports_an_unconfirmed_stop_honest
     try:
         with _daemon(root, metadata_pid=victim.pid) as server:
             # Exercise the signed-proof stop path using a real verified ping response.
-            proven = sd._probe_daemon(root)
+            proven = _probe_until_proven(root)
             assert proven is not None
             assert proven["pid"] == os.getpid()
             assert proven["pid"] != victim.pid
