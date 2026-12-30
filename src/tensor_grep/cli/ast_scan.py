@@ -373,7 +373,7 @@ def _ruleset_suppression_timestamp() -> str:
 
 def _resolve_ruleset_source_path(file_path: str, root_dir: Path) -> Path:
     candidate = Path(file_path)
-    if candidate.is_absolute():
+    if candidate.anchor or (os.name == "nt" and ":" in file_path):  # no other drive or host
         return candidate
     return (root_dir / candidate).resolve()
 

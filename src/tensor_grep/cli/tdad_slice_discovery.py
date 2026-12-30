@@ -15,6 +15,7 @@ from typing import Any
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.repo_map_fast_cache import resolve_canonical_cache_root
 from tensor_grep.io.confined import validate_confined_parent_prefix
+from tensor_grep.io.project_path import join_project_path
 
 _RG_MAX_STDOUT_BYTES = 256 * 1024
 _RG_MAX_STDOUT_LINES = 256
@@ -31,7 +32,7 @@ def _norm_path(path_value: str | Path, *, repo_root: Path | None = None) -> str:
     raw = str(path_value)
     if repo_root is not None:
         p = Path(path_value)
-        if p.is_absolute():
+        if p.is_absolute() and join_project_path(repo_root, raw):
             try:
                 rel = p.resolve().relative_to(repo_root.resolve())
                 if rel == Path("."):

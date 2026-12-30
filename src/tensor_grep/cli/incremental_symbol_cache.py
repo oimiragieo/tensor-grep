@@ -5,6 +5,8 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from tensor_grep.io.project_path import join_project_path
+
 
 @lru_cache(maxsize=8192)
 def _normalized_path_str(path_str: str) -> Path:
@@ -96,6 +98,8 @@ def resolve_python_import_target(
     importer = _normalized_path(importer_path)
     root = _normalized_path(repo_root) if repo_root is not None else None
     parts = [part for part in module_name.split(".") if part]
+    if join_project_path(importer.parent, *parts, *imported_names) is None:
+        return None
     clean_names = [name for name in imported_names if name and name != "*"]
 
     if level > 0:

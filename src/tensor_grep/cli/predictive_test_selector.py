@@ -13,6 +13,7 @@ from typing import Any
 
 from tensor_grep.cli.diff_impact_git import git_cmd, git_env
 from tensor_grep.cli.lang_suffixes import JS_TS_SUFFIXES as _JS_TS_SUFFIXES
+from tensor_grep.io.project_path import join_project_path
 
 _GIT_COCHANGE_CACHE_REL_PATH = Path(".tg_cache") / "prepare_v1" / "git_cochanges_v1.json"
 _GIT_COCHANGE_CACHE_MAX_BYTES = 1024 * 1024
@@ -54,7 +55,10 @@ def _git_head_token(validation_root: Path) -> str | None:
             if not text.startswith("gitdir:"):
                 return None
             raw_dir = text.split(":", 1)[1].strip()
-            git_dir = Path(raw_dir) if Path(raw_dir).is_absolute() else (validation_root / raw_dir)
+            # git writes absolute paths here, on any drive.
+            git_dir = join_project_path(validation_root, raw_dir, other_drive=True)
+            if git_dir is None:
+                return None
         elif dot_git.is_dir():
             git_dir = dot_git
         else:
@@ -64,15 +68,18 @@ def _git_head_token(validation_root: Path) -> str | None:
             ref_rel = head_text[4:].strip()
             if not ref_rel or ".." in Path(ref_rel).parts:
                 return None
-            ref_file = git_dir / ref_rel
+            ref_file = join_project_path(git_dir, ref_rel)
+            if ref_file is None:
+                return None
             if ref_file.is_file():
                 return ref_file.read_text(encoding="utf-8", errors="ignore").strip() or None
             common_dir = git_dir
             commondir_file = git_dir / "commondir"
             if commondir_file.is_file():
                 common_rel = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
-                if common_rel:
-                    common_dir = (git_dir / common_rel).resolve()
+                named = join_project_path(git_dir, common_rel, other_drive=True)
+                if common_rel and named is not None:
+                    common_dir = named.resolve()
                     common_ref = common_dir / ref_rel
                     if common_ref.is_file():
                         return (

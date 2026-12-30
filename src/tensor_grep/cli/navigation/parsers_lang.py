@@ -8,6 +8,7 @@ from typing import Any
 from tensor_grep.cli import predictive_test_selector as _predictive_test_selector
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli.repo_map_cache import _mtime_aware_cache
+from tensor_grep.io.project_path import join_project_path
 
 
 def _is_clean_symbol_name(name: str) -> bool:
@@ -72,7 +73,9 @@ def _parse_js_ts_tsconfig(root: _repo_map.Path) -> dict[str, Any]:
     payload["exists"] = True
     base_url = compiler_options.get("baseUrl")
     if isinstance(base_url, str) and base_url.strip():
-        payload["base_url"] = str(_repo_map._resolved_input_path(root / base_url))
+        base_dir = join_project_path(root, base_url)
+        if base_dir is not None:
+            payload["base_url"] = str(_repo_map._resolved_input_path(base_dir))
 
     raw_paths = compiler_options.get("paths", {})
     if isinstance(raw_paths, dict):
@@ -256,11 +259,12 @@ def _parse_rust_workspace_members(root: _repo_map.Path) -> dict[str, Any]:
     for member_pattern in member_patterns:
         if not isinstance(member_pattern, str) or not member_pattern.strip():
             continue
+        member = join_project_path(root, member_pattern)
+        if member is None:
+            continue
         has_glob = any(token in member_pattern for token in {"*", "?", "["})
         member_dirs = (
-            _repo_map._glob_dirs_with_receipt(root, member_pattern)
-            if has_glob
-            else [root / member_pattern]
+            _repo_map._glob_dirs_with_receipt(root, member_pattern) if has_glob else [member]
         )
         for member_dir in member_dirs:
             normalized_dir = _repo_map._resolved_input_path(member_dir)

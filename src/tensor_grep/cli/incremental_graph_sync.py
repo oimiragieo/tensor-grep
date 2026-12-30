@@ -17,6 +17,7 @@ from tensor_grep.io.confined import (
     read_confined,
     validate_confined_parent_prefix,
 )
+from tensor_grep.io.project_path import join_project_path
 
 GRAPH_SYNC_REL_PATH = Path(".tg_cache") / "graph_v1" / "incremental_edges.sqlite3"
 _GRAPH_DB_LIMIT = 64 * 1024 * 1024
@@ -143,6 +144,8 @@ def sync_graph_edges_from_paths(
             p
             for p in existing_hashes
             if p not in current_path_set
+            # A row naming another drive or host is left alone, not probed.
+            and join_project_path(resolved_root, p) is not None
             and (
                 resolved_scope is None
                 or (Path(p) if Path(p).is_absolute() else resolved_root / p)

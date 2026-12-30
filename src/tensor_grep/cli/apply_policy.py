@@ -14,6 +14,7 @@ from tensor_grep.cli.checkpoint_store import undo_checkpoint
 from tensor_grep.cli.process_containment import run_contained_command
 from tensor_grep.cli.rustup_proxy import _which_in_dir
 from tensor_grep.io.executable_paths import batch_argument_refusal
+from tensor_grep.io.project_path import join_project_path
 from tensor_grep.io.trusted_paths import (
     _abspath_beneath_or_equal as _abspath_beneath_or_equal,
 )
@@ -204,6 +205,11 @@ def _validate_ruleset_scan(
     baseline_payload: object | None = None
     if baseline is not None:
         raw_baseline_path = Path(baseline).expanduser()
+        if join_project_path(Path(policy_dir), str(raw_baseline_path)) is None:
+            raise _policy_validation_error({
+                "field": "ruleset_scan.baseline",
+                "message": "baseline must stay inside the policy directory",
+            })
         if baseline_input is not None:
             policy_dir = Path(os.path.abspath(policy_dir))
             expected_path = Path(

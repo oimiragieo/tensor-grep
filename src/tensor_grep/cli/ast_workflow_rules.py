@@ -22,6 +22,7 @@ from uuid import uuid4
 from tensor_grep.backends.ast_backend import is_native_ast_language, normalize_ast_language
 from tensor_grep.cli import terminal_output as _terminal_output
 from tensor_grep.cli._index_lock import atomic_write_bytes
+from tensor_grep.io.project_path import join_project_path
 
 # NOTE: `ast_workflows` is imported locally in callers below to avoid an import cycle.
 
@@ -132,9 +133,9 @@ def _path_confined_to_root(path_value: object, resolved_root: Path) -> bool:
         return False
     try:
         cleaned = _strip_windows_extended_prefix(path_value)
-        candidate = Path(cleaned)
-        if not candidate.is_absolute():
-            candidate = resolved_root / candidate
+        candidate = join_project_path(resolved_root, cleaned)
+        if candidate is None:
+            return False
         resolved_candidate = Path(
             _strip_windows_extended_prefix(str(candidate.resolve(strict=False)))
         )
@@ -147,7 +148,8 @@ def _path_confined_to_root(path_value: object, resolved_root: Path) -> bool:
 def _relative_subdir_confined_to_root(subdir: str, resolved_root: Path) -> bool:
     try:
         rel = Path(subdir)
-        if not subdir.strip() or rel.is_absolute() or rel.drive or rel.root or ".." in rel.parts:
+        named = join_project_path(resolved_root, subdir)
+        if not subdir.strip() or not named or rel.anchor or ".." in rel.parts:
             return False
         norm_root = Path(_strip_windows_extended_prefix(str(resolved_root.resolve())))
         resolved_target = Path(
@@ -161,7 +163,8 @@ def _relative_subdir_confined_to_root(subdir: str, resolved_root: Path) -> bool:
 def _confine_configured_subdir(base_dir: Path, rel_dir: str, kind: str) -> Path:
     """Resolve a configured rule/test subdirectory and fail closed if it escapes `base_dir`."""
     rel = Path(rel_dir)
-    if not rel_dir.strip() or rel.is_absolute() or rel.drive or rel.root or ".." in rel.parts:
+    named = join_project_path(base_dir, rel_dir)
+    if not rel_dir.strip() or not named or rel.anchor or ".." in rel.parts:
         raise ValueError(f"Configured {kind} directory escapes project root: {rel_dir!r}")
     norm_base = Path(_strip_windows_extended_prefix(str(base_dir.resolve())))
     resolved_target = Path(

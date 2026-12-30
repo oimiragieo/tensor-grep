@@ -28,6 +28,7 @@ from tensor_grep.cli.repo_map import (
     _looks_like_binary_file,
     _UnreadablePathFlag,
 )
+from tensor_grep.io.project_path import join_project_path
 
 # Path components that are NEVER product source a governing doc documents: tool state (.claude
 # worktrees/skills, tg indices), VCS, vendored/third-party trees, and build/cache output. Without
@@ -526,6 +527,8 @@ def build_docs_stale_references(
         doc_rel = _relative_posix(doc_path, resolved_root)
         for reference in sorted(_extract_doc_path_references(text)):
             if ignore and _matches_ignore(reference, reference.rsplit("/", 1)[-1], ignore):
+                continue
+            if join_project_path(resolved_root, reference) is None:
                 continue
             references_checked += 1
             candidates = (doc_path.parent / reference, resolved_root / reference)

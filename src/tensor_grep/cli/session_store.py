@@ -116,13 +116,6 @@ from tensor_grep.cli.session_response_cache import (
 from tensor_grep.cli.session_response_cache import (
     _SessionResponseCacheBase as _SessionResponseCacheBase,
 )
-
-# Project-root resolution lives in `session_root` (split out when the file-size ratchet
-# refused this file's growth). Re-exported here because `session_daemon`, `ledger_store`
-# and `evidence_receipt` import these names from `session_store`; moving them without the
-# re-export would be an invisible break for three modules. `X as X` is the EXPLICIT
-# re-export form -- mypy runs with implicit re-export disabled, so the plain spelling
-# fails CI for every consumer. The aliases are load-bearing; do not tidy them away.
 from tensor_grep.cli.session_root import (
     _MAX_PROJECT_ROOT_ASCENT as _MAX_PROJECT_ROOT_ASCENT,
 )
@@ -141,6 +134,14 @@ from tensor_grep.cli.session_root import (
 from tensor_grep.cli.session_root import (
     _index_path as _index_path,
 )
+
+# Project-root resolution lives in `session_root` (split out when the file-size ratchet
+# refused this file's growth). Re-exported here because `session_daemon`, `ledger_store`
+# and `evidence_receipt` import these names from `session_store`; moving them without the
+# re-export would be an invisible break for three modules. `X as X` is the EXPLICIT
+# re-export form -- mypy runs with implicit re-export disabled, so the plain spelling
+# fails CI for every consumer. The aliases are load-bearing; do not tidy them away.
+from tensor_grep.cli.session_root import _names_another_drive
 from tensor_grep.cli.session_root import (
     _nearby_lookup_enabled as _nearby_lookup_enabled,
 )
@@ -670,7 +671,7 @@ def _capture_snapshot(
 
 def _snapshot_path_key(raw_path: object) -> str:
     path = Path(str(raw_path)).expanduser()
-    if path.is_absolute():
+    if path.anchor:
         return str(path)
     return str(path.resolve())
 
@@ -1297,6 +1298,9 @@ def _get_session_unverified(session_id: str, path: str = ".") -> dict[str, Any]:
         raise SessionStaleError(str(exc)) from exc
     # audit S9: verify the payload was written for the directory we loaded it from, so a
     # payload that escaped (or was planted) under a mismatched root is not silently served.
+    # A refresh reads this payload before its seal is checked.
+    if _names_another_drive(payload, root):
+        raise SessionStaleError("session payload names another drive or host")
     recorded_root = payload.get("root")
     if recorded_root is not None:
         try:

@@ -10,6 +10,7 @@ from typing import Any, cast
 import typer
 
 from tensor_grep.core.result import split_physical_lines
+from tensor_grep.io.project_path import join_project_path
 
 
 def _explicit_rg_format_requested(
@@ -757,7 +758,9 @@ def serialize_workspace_citations(
             if isinstance(item, dict) and isinstance(item.get("path"), str):
                 item_path = Path(item["path"])
                 resolved_item: Path | None = None
-                if item_path.is_absolute():
+                if join_project_path(workspace_path, item["path"]) is None:
+                    pass  # another drive or host is never probed
+                elif item_path.is_absolute():
                     candidate = item_path.resolve()
                     if _is_contained(candidate, workspace_path):
                         resolved_item = candidate

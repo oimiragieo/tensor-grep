@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.io.project_path import join_project_path
+
 _SESSION_INDEX_LIMIT = 8 * 1024 * 1024
 _NON_CODE_SKIPPED_SAMPLE_LIMIT = 20
 _NON_CODE_SUFFIXES = frozenset({
@@ -225,7 +227,10 @@ def _ast_cache_entries(root: Path, floor: Path | None = None) -> dict[str, tuple
             raise sqlite3.DatabaseError("symbol cache file count exceeds limit")
         entries: dict[str, tuple[str, float]] = {}
         for path, digest, key, payload, receipt in rows:
-            candidate = Path(str(path)).resolve()
+            named = join_project_path(cache_root, str(path))
+            if named is None:
+                continue
+            candidate = named.resolve()
             if floor is not None and not _under_confinement(candidate, floor):
                 continue
             if not candidate.is_relative_to(root) or payload is None or receipt is None:

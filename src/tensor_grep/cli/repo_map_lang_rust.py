@@ -47,6 +47,7 @@ from tensor_grep.cli.repo_map_rust_modules import (
     _rust_module_file_for_declaration as _rust_module_file_for_declaration,
 )
 from tensor_grep.core.result import split_physical_lines
+from tensor_grep.io.project_path import join_project_path
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
 # `tensor_grep.cli.repo_map`, NOT this module: the test suite patches names there, and a
@@ -268,7 +269,7 @@ def _rust_build_module_candidates(
     repo_root: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     parts = [part.strip() for part in module_name.split("::") if part.strip()]
-    if not parts:
+    if not parts or join_project_path(Path(importer_path).parent, *parts) is None:
         return []
 
     normalized_root = _self._normalized_repo_root(repo_root)

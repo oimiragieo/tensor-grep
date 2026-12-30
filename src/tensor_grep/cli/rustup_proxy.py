@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from tensor_grep.io.executable_paths import is_file_or_warn
+from tensor_grep.io.project_path import join_project_path
 
 _RUSTUP_PROXY_CHUNK_BYTES = 64 * 1024
 _RUSTUP_PROXY_MAX_BYTES = 64 * 1024 * 1024
@@ -359,6 +360,9 @@ def _refused_toolchain_file(
                 path = table.get("path")
         if isinstance(path, str):
             binary_name = "rust-analyzer.exe" if _is_win() else "rust-analyzer"
+            # Refused before it is probed.
+            if join_project_path(Path(directory), path) is None:
+                return file, f"{path} is on another drive or host"
             binary = os.path.abspath(os.path.join(directory, path, "bin", binary_name))
             if not _program_filter(workspace_root)(binary):
                 folder = os.path.dirname(binary)

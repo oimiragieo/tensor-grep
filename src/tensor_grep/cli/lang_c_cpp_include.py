@@ -25,6 +25,7 @@ import re
 from pathlib import Path
 
 from tensor_grep.cli.repo_map_input_provenance import is_file_with_receipt, resolved_input_path
+from tensor_grep.io.project_path import join_project_path
 
 _INCLUDE_RE = re.compile(
     r'^[ \t]*#[ \t]*include[ \t]*(?:"([^"]+)"|<([^>]+)>)',
@@ -205,7 +206,10 @@ def resolve_include_target(
         if base_resolved in seen:
             continue
         seen.add(base_resolved)
-        candidate = resolved_input_path(base_resolved / target)
+        named = join_project_path(base_resolved, target)
+        if named is None:
+            return None
+        candidate = resolved_input_path(named)
         if root is not None:
             try:
                 candidate.relative_to(root)
