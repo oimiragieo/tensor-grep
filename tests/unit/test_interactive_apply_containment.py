@@ -203,3 +203,29 @@ def test_which_applies_require_the_full_process_tree(target, monkeypatch, case, 
         mcp_server.execute_rewrite_apply_json(**request, **options)
 
     assert seen == [full_tree]
+
+
+@pytest.mark.parametrize("answers", ["", "y\n", None])  # None: standard input is closed
+def test_end_of_input_stops_without_applying(target, monkeypatch, capsys, answers):
+    second = target.with_name("other.py")
+    second.write_bytes(b"return 1\n")
+
+    class AstGrepWrapperBackend:
+        def search_many(self, file_paths, pattern, config=None) -> SearchResult:
+            files = [str(target), str(second)]
+            return SearchResult(
+                matches=[MatchLine(line_number=1, text="return 1", file=f) for f in files],
+                matched_file_paths=files,
+                total_files=2,
+                total_matches=2,
+            )
+
+    monkeypatch.setattr(
+        ast_workflows, "_select_ast_backend_for_pattern", lambda c, p: AstGrepWrapperBackend()
+    )
+    monkeypatch.setattr("sys.stdin", None if answers is None else io.StringIO(answers))
+
+    assert _run(target, interactive=True) == 2
+
+    assert target.read_bytes() == second.read_bytes() == b"return 1\n"
+    assert "nothing was applied" in capsys.readouterr().err

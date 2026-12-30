@@ -141,8 +141,9 @@ fn execute_python_passthrough_command_inner(
     // audit H5: decide the exemption BEFORE `args` is moved into the child's argv builder
     // below -- see is_long_running_passthrough_command's doc comment for the exact,
     // explicit, auditable exemption list (mcp / session serve / lsp server mode / an
-    // interactive or policy `run`).
-    let is_daemon_launch = is_long_running_passthrough_command(command, &args);
+    // interactive or policy `run`), plus a `search` that reads what a person types.
+    let is_daemon_launch = is_long_running_passthrough_command(command, &args)
+        || crate::typed_stdin::reads_typed_stdin(command, &args);
     let breakaway_policy = passthrough_job_breakaway_policy(command, &args);
 
     let mut child = command_for_executable(&python);

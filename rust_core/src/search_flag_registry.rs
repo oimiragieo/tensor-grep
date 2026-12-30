@@ -285,6 +285,10 @@ pub(crate) fn search_args_contain_any_flag(args: &[String], flags: &[&str]) -> b
 }
 
 pub(crate) fn token_matches_any_flag(token: &str, flags: &[&str]) -> bool {
+    // Every flag starts with a dash. A long list of paths would otherwise be compared with them all.
+    if !token.starts_with('-') {
+        return false;
+    }
     flags.iter().any(|flag| {
         token == *flag
             || (flag.starts_with("--") && token.starts_with(&format!("{flag}=")))

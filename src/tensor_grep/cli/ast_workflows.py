@@ -645,11 +645,15 @@ def run_command(
             for m in file_matches:
                 _safe_stdout_line(f"  L{m.line_number}: {m.text.strip()}")
 
-            choice = (
-                input(f"Apply rewrite to {len(file_matches)} matches in this file? [y/n/a/q]: ")
-                .strip()
-                .lower()
-            )
+            try:
+                choice = (
+                    input(f"Apply rewrite to {len(file_matches)} matches in this file? [y/n/a/q]: ")
+                    .strip()
+                    .lower()
+                )
+            except (EOFError, RuntimeError):  # closed input too; never "": that means yes
+                print("\nInput ended: nothing was applied.", file=sys.stderr)
+                return 2
             if choice == "q":
                 break
             if choice == "a":
