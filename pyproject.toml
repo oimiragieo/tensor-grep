@@ -242,7 +242,7 @@ dependencies = [
 # transitive (fsspec via torch/cudf/huggingface-hub; multidict via aiohttp/yarl). Their floors are
 # declared in every extra that pulls them, not only in `[tool.uv] constraint-dependencies` (which is
 # lock-only, never published) -- the same A69 rule as aiohttp below.
-gpu = ["cudf-cu12", "kvikio-cu12", "torch>=2.0", "filelock>=4.3.0", "setuptools>=84.1.0; python_version >= '3.12'", "pyarrow>=23.0.1", "fsspec>=2026.6.0"]
+gpu = ["cudf-cu12", "kvikio-cu12", "torch>=2.0", "filelock>=4.3.0", "setuptools>=84.1.0; python_version >= '3.12'", "pyarrow>=26.0.1", "fsspec>=2026.6.0"]
 gpu-win = ["torch>=2.0", "filelock>=4.3.0", "setuptools>=84.1.0; python_version >= '3.12'", "fsspec>=2026.6.0"]
 # aiohttp is declared HERE, not only in `[tool.uv] constraint-dependencies`, on purpose.
 # `constraint-dependencies` governs LOCAL resolution (this repo's uv.lock) only -- it is NOT
