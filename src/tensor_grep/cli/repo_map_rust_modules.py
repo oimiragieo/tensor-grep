@@ -398,7 +398,10 @@ def _rust_own_library_entry(
     library, package = _toml_table(data.get("lib")), _toml_table(data.get("package"))
     name = str(library.get("name") or package.get("name") or "")
     if _self._normalize_rust_crate_name(name) != crate_name:
-        found = _rust_path_dependencies(manifest, data).get(crate_name)
+        named = package.get("build")  # `true` means the default
+        script = join_project_path(manifest.parent, named if isinstance(named, str) else "build.rs")
+        in_script = script is not None and importer == Path(os.path.normpath(script))
+        found = _rust_path_dependencies(manifest, data, in_script).get(crate_name)
         if found is None:
             return None
         manifest = found / "Cargo.toml"
@@ -413,15 +416,21 @@ def _rust_own_library_entry(
     return entry if _rust_is_file(entry) else None
 
 
-def _rust_path_dependencies(manifest: Path, data: dict[str, Any]) -> dict[str, Path]:
+def _rust_path_dependencies(
+    manifest: Path, data: dict[str, Any], in_script: bool
+) -> dict[str, Path]:
     """Name that code uses -> folder, for every dependency the manifest gives a path."""
 
     def build() -> dict[str, Path]:
         tables = [data, *map(_toml_table, _toml_table(data.get("target")).values())]
         names: dict[str, Path] = {}
         workspace: tuple[Path, dict[str, Any]] | None = None
-        # Build dependencies last: only a build script sees them.
-        for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+        # A build script sees only its own table. Other files get that one last: a module of
+        # the script is not recognised as such.
+        kinds: tuple[str, ...] = ("build-dependencies",)
+        if not in_script:
+            kinds = ("dependencies", "dev-dependencies", *kinds)
+        for kind in kinds:
             keys: dict[str, Path] = {}
             libraries: dict[str, Path] = {}
             for key, spec in (item for t in tables for item in _toml_table(t.get(kind)).items()):
@@ -445,7 +454,7 @@ def _rust_path_dependencies(manifest: Path, data: dict[str, Any]) -> dict[str, P
                 names.setdefault(name, folder)
         return names
 
-    return _remembered(("rust_path_dependencies", str(manifest)), build)
+    return _remembered(("rust_path_dependencies", str(manifest), str(in_script)), build)
 
 
 def _rust_workspace_dependencies(manifest: Path) -> tuple[Path, dict[str, Any]]:

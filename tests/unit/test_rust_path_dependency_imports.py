@@ -90,6 +90,37 @@ def test_a_normal_dependency_wins_over_a_build_dependency(tmp_path: Path) -> Non
     assert Path(entry["resolved"]) == root / "util/src/lib.rs"
 
 
+@pytest.mark.parametrize(
+    ("build", "script"),
+    [("", "build.rs"), ("build = true", "build.rs"), ('build = "tools/make.rs"', "tools/make.rs")],
+)
+def test_a_build_script_uses_the_build_dependencies(
+    tmp_path: Path, build: str, script: str
+) -> None:
+    root = tmp_path.resolve()
+    files = {
+        "app/Cargo.toml": f'[package]\nname = "app"\n{build}\n'
+        '[dependencies]\nhelper = { path = "../normal" }\n'
+        '[build-dependencies]\nhelper = { path = "../builder" }\n',
+        "app/src/main.rs": "use helper::run;\n",
+        f"app/{script}": "use helper::run;\n",
+        "normal/Cargo.toml": '[package]\nname = "helper"\n',
+        "normal/src/lib.rs": "pub fn run() {}\n",
+        "builder/Cargo.toml": '[package]\nname = "helper"\n',
+        "builder/src/lib.rs": "pub fn run() {}\n",
+    }
+    for name, body in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(body, encoding="utf-8")
+
+    def used_by(name: str) -> str:
+        (entry,) = build_file_imports(root / "app" / name)["imports"]
+        return Path(entry["resolved"]).relative_to(root).parts[0]
+
+    assert used_by(script) == "builder"
+    assert used_by("src/main.rs") == "normal"
+
+
 def test_a_normal_library_name_beats_a_dev_dependency_key(tmp_path: Path) -> None:
     root = tmp_path.resolve()
     files = {
