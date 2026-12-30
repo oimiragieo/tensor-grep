@@ -102,6 +102,13 @@ def _write(root: Path, files: dict[str, str]) -> Path:
             },
             "a.ts",
         ),
+        (
+            {
+                "Cargo.toml": _PACKAGE + f"[dependencies]\nu = {{ path = '{SHARE}' }}\n",
+                "src/main.rs": "use u::x;\n",
+            },
+            "src/main.rs",
+        ),
         ({"a.py": f"import importlib\nimportlib.import_module(r'{SHARE}')\n"}, "a.py"),
         ({"a.py": f"import sys\nsys.path.insert(0, r'{SHARE}')\nimport m\n"}, "a.py"),
         ({"a.py": "import sys\nsys.path.append('Z:lib')\nimport m\n"}, "a.py"),
@@ -109,6 +116,7 @@ def _write(root: Path, files: dict[str, str]) -> Path:
     ids=[
         "rust-lib-path",
         "cargo-members",
+        "rust-path-dependency",
         "ts-base-url",
         "ts-paths",
         "py-dynamic",

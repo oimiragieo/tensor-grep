@@ -380,6 +380,9 @@ from tensor_grep.cli.repo_map_lang_rust import (
     _rust_names_library as _rust_names_library,
 )
 from tensor_grep.cli.repo_map_lang_rust import (
+    _rust_nearest_manifest as _rust_nearest_manifest,
+)
+from tensor_grep.cli.repo_map_lang_rust import (
     _rust_own_module_path as _rust_own_module_path,
 )
 from tensor_grep.cli.repo_map_lang_rust import (

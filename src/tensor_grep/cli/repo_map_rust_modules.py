@@ -388,7 +388,7 @@ def _rust_declares_crate(data: dict[str, Any], name: str) -> bool:
 def _rust_own_library_entry(
     importer: Path, crate_name: str, repo_root: Path | str | None
 ) -> Path | None:
-    """The library root of the importer's package, if ``crate_name`` is that library."""
+    """The library root ``crate_name`` names: the importer's own, or a path dependency's."""
     manifest = _rust_nearest_manifest(importer, _self._normalized_repo_root(repo_root))
     if manifest is None:
         return None
@@ -398,9 +398,62 @@ def _rust_own_library_entry(
     library, package = _toml_table(data.get("lib")), _toml_table(data.get("package"))
     name = str(library.get("name") or package.get("name") or "")
     if _self._normalize_rust_crate_name(name) != crate_name:
-        return None
+        found = _rust_path_dependencies(manifest, data).get(crate_name)
+        if found is None:
+            return None
+        manifest = found / "Cargo.toml"
+        data = _rust_manifest_data(manifest) if _rust_is_file(manifest) else None
+        if data is None:
+            return None
+        library = _toml_table(data.get("lib"))
     named = join_project_path(manifest.parent, str(library.get("path", "src/lib.rs")))
     if named is None:
         return None
     entry = _self._resolved_input_path(named)
     return entry if _rust_is_file(entry) else None
+
+
+def _rust_path_dependencies(manifest: Path, data: dict[str, Any]) -> dict[str, Path]:
+    """Name that code uses -> folder, for every dependency the manifest gives a path."""
+
+    def build() -> dict[str, Path]:
+        tables = [data, *map(_toml_table, _toml_table(data.get("target")).values())]
+        names: dict[str, Path] = {}
+        workspace: tuple[Path, dict[str, Any]] | None = None
+        # Build dependencies last: only a build script sees them.
+        for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+            keys: dict[str, Path] = {}
+            libraries: dict[str, Path] = {}
+            for key, spec in (item for t in tables for item in _toml_table(t.get(kind)).items()):
+                spec, base = _toml_table(spec), manifest.parent
+                if spec.get("workspace") is True:
+                    workspace = workspace or _rust_workspace_dependencies(manifest)
+                    base, spec = workspace[0], _toml_table(workspace[1].get(key))
+                path = spec.get("path")
+                folder = join_project_path(base, path) if isinstance(path, str) else None
+                if folder is None:
+                    continue
+                folder = Path(os.path.normpath(folder))
+                keys.setdefault(_self._normalize_rust_crate_name(key), folder)
+                # Not renamed: code uses the library's own name, which can differ from the key.
+                if "package" not in spec:
+                    found = folder / "Cargo.toml"
+                    own = (_rust_manifest_data(found) or {}) if _rust_is_file(found) else {}
+                    library = str(_toml_table(own.get("lib")).get("name") or "")
+                    libraries.setdefault(_self._normalize_rust_crate_name(library), folder)
+            for name, folder in (*keys.items(), *libraries.items()):
+                names.setdefault(name, folder)
+        return names
+
+    return _remembered(("rust_path_dependencies", str(manifest)), build)
+
+
+def _rust_workspace_dependencies(manifest: Path) -> tuple[Path, dict[str, Any]]:
+    """The workspace folder above ``manifest`` and its shared dependency table."""
+    for base in manifest.parents:
+        root = base / "Cargo.toml"
+        workspace = (_rust_manifest_data(root) or {}) if _rust_is_file(root) else {}
+        if "workspace" in workspace:
+            shared = _toml_table(workspace["workspace"]).get("dependencies")
+            return base, _toml_table(shared)
+    return manifest.parent, {}

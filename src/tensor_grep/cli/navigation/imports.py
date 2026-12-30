@@ -569,12 +569,20 @@ def build_file_importers_from_map(
             for current, names in imports_by_file.items()
             if current.endswith(".rs") and current != target_file
         }
-        library_names = {
-            head
-            for head in set().union(*heads_by_file.values())
-            if _repo_map._rust_names_library(head, resolved_file, repo_root)
+        # A manifest can rename a dependency, so each name is asked once per package.
+        users: dict[tuple[_repo_map.Path | None, str], list[str]] = {}
+        for current, heads in heads_by_file.items():
+            manifest = _repo_map._rust_nearest_manifest(_repo_map.Path(current))
+            for head in heads:
+                users.setdefault((manifest, head), []).append(current)
+        named = {
+            current
+            for (_, head), files in users.items()
+            if _repo_map._rust_names_library(
+                head, resolved_file, repo_root, _repo_map.Path(files[0])
+            )
+            for current in files
         }
-        named = {current for current, heads in heads_by_file.items() if heads & library_names}
         prefiltered += sorted(named.difference(prefiltered))
 
     ceiling_hit = len(prefiltered) > _repo_map.CALLER_SCAN_FILE_CEILING
