@@ -401,6 +401,23 @@ def _target_folder(target: Path) -> Path:
     return target.parent if is_file else target
 
 
+# The system's own and Homebrew's; the latter is a git checkout on Apple Silicon.
+_PROGRAM_FOLDERS = frozenset(
+    map(
+        Path,
+        (
+            "/bin",
+            "/sbin",
+            "/usr/bin",
+            "/usr/sbin",
+            "/usr/local/bin",
+            "/opt/homebrew",
+            "/opt/homebrew/bin",
+        ),
+    )
+)
+
+
 def _distrusted_directories(cwd: str | None, target: str | None) -> set[Path]:
     """The directories that may not supply a program to run against ``target``."""
     _look_at_typed_names()
@@ -420,6 +437,8 @@ def _distrusted_directories(cwd: str | None, target: str | None) -> set[Path]:
         # An unrelated repository the caller happens to stand in is not distrusted.
         if tree is not None and any(_abspath_beneath_or_equal(t, tree) for t in targets):
             repositories.update(_spellings(str(tree)))
+    # `tg search /bin/bash` names a pattern, but it is also a path through a link.
+    repositories -= _PROGRAM_FOLDERS
     # A tree that IS the home directory (a dotfiles repository) holds the user's own tools, so
     # it is not distrusted. One that merely holds home is an ordinary tree.
     home = os.path.expanduser("~")
