@@ -730,12 +730,7 @@ fn test_tg_search_explicit_index_count_matches_rg_oracle_per_file_when_rg_presen
     // nondeterministic parallel-walk order (observed b,a in one run and a,b in another), whereas
     // the index path's emit_count_search_matches is BTreeMap-sorted -- so a raw byte-match against
     // rg is inherently flaky (the "golden-test rg-backend sensitivity" trap this repo has hit
-    // before). The order-independent count map is the meaningful, deterministic invariant. When rg
-    // is ABSENT the oracle falls to the native CPU engine, which additionally emits grep-style
-    // `<file>:0` zero-count lines (a pre-existing native-vs-rg divergence out of scope here) -- so
-    // the oracle comparison is asserted ONLY when the oracle used rg, detected by the absence of
-    // any `:0` line (which rg never emits). The deterministic index-side shape is asserted
-    // unconditionally.
+    // before). The order-independent count map is the meaningful, deterministic invariant.
     let dir = tempdir().unwrap();
     write_corpus(dir.path());
 
@@ -752,9 +747,6 @@ fn test_tg_search_explicit_index_count_matches_rg_oracle_per_file_when_rg_presen
         "stderr={}",
         String::from_utf8_lossy(&oracle.stderr)
     );
-    let oracle_used_rg = !String::from_utf8_lossy(&oracle.stdout)
-        .lines()
-        .any(|line| line.ends_with(":0"));
 
     let indexed = tg()
         .arg("search")
@@ -773,15 +765,13 @@ fn test_tg_search_explicit_index_count_matches_rg_oracle_per_file_when_rg_presen
         hello_per_file_counts()
     );
 
-    if oracle_used_rg {
-        assert_eq!(
-            parse_per_file_counts(&indexed.stdout),
-            parse_per_file_counts(&oracle.stdout),
-            "--index -c must match the `rg -c` oracle's per-file counts. indexed={:?} oracle={:?}",
-            String::from_utf8_lossy(&indexed.stdout),
-            String::from_utf8_lossy(&oracle.stdout)
-        );
-    }
+    assert_eq!(
+        parse_per_file_counts(&indexed.stdout),
+        parse_per_file_counts(&oracle.stdout),
+        "--index -c must match the `rg -c` oracle's per-file counts. indexed={:?} oracle={:?}",
+        String::from_utf8_lossy(&indexed.stdout),
+        String::from_utf8_lossy(&oracle.stdout)
+    );
 }
 
 #[test]
@@ -804,9 +794,6 @@ fn test_tg_search_warm_index_count_shape_does_not_depend_on_hidden_index_file() 
         .output()
         .unwrap();
     assert!(cold.status.success());
-    let cold_used_rg = !String::from_utf8_lossy(&cold.stdout)
-        .lines()
-        .any(|line| line.ends_with(":0"));
 
     // Build the warm index (this run ALSO now emits per-file, which is fine).
     let build = tg()
@@ -845,16 +832,14 @@ fn test_tg_search_warm_index_count_shape_does_not_depend_on_hidden_index_file() 
     // Deterministic: warm `-c` emits per-file counts, NOT the old bare aggregate `3`.
     assert_eq!(parse_per_file_counts(&warm.stdout), hello_per_file_counts());
     // The whole point: per-file counts must not depend on whether a hidden `.tg_index` exists.
-    if cold_used_rg {
-        assert_eq!(
-            parse_per_file_counts(&warm.stdout),
-            parse_per_file_counts(&cold.stdout),
-            "warm-index `-c` must match the pre-index (rg) `-c` per-file counts; a hidden \
-             `.tg_index` must not change output shape. warm={:?} cold={:?}",
-            String::from_utf8_lossy(&warm.stdout),
-            String::from_utf8_lossy(&cold.stdout)
-        );
-    }
+    assert_eq!(
+        parse_per_file_counts(&warm.stdout),
+        parse_per_file_counts(&cold.stdout),
+        "warm-index `-c` must match the pre-index (rg) `-c` per-file counts; a hidden \
+         `.tg_index` must not change output shape. warm={:?} cold={:?}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&cold.stdout)
+    );
 }
 
 // NOTE on -N/--no-line-number specifically: `-N`/`--no-line-number` cannot be exercised via the

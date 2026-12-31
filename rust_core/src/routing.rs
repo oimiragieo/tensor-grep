@@ -85,9 +85,7 @@ pub struct SearchRoutingConfig {
 /// Deliberately EXCLUDED, with the reason (each keeps spawning `rg`, i.e. zero behavior change):
 /// - `-N`/`--no-line-number`: listed in `SEARCH_PYTHON_PASSTHROUGH_FLAGS`, so it is claimed by the
 ///   Python sidecar before routing is reached; admitting it here would be dead policy at best.
-/// - `-c`/`--count`: `run_native_search_files_with_stream_state` calls `emit_count_output_from_matches` for EVERY
-///   searched file, including zero-match files; `rg -c` prints only files with >0 matches.
-/// - `-v`, `-o`, `-r`/`--replace`, `--column`, `--vimgrep`, `--passthru`, `-l`,
+/// - `-c`/`--count`, `-v`, `-o`, `-r`/`--replace`, `--column`, `--vimgrep`, `--passthru`, `-l`,
 ///   `--files-without-match`, `--count-matches`: alternate render shapes whose byte-level
 ///   agreement with `rg` is not established by any current test; unproven, therefore excluded.
 /// - `-A`/`-B`/`-C` (context): the codebase already knows these need `rg`

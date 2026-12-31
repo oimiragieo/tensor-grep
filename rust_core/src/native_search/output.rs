@@ -298,12 +298,16 @@ pub(super) fn emit_count_output_from_matches(
     config.output_target.write_all(&bytes)
 }
 
+/// Like `rg -c`, prints nothing for a file without a match.
 pub(super) fn append_count_output_bytes(
     bytes: &mut Vec<u8>,
     config: &NativeSearchConfig,
     path: &Path,
     count: usize,
 ) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
     if config.with_filename {
         crate::write_path_bytes(bytes, path);
         writeln!(bytes, ":{count}")?;
