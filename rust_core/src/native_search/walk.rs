@@ -674,9 +674,7 @@ pub(super) fn build_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher>
         );
         if matches!(error.kind(), grep_regex::ErrorKind::NotAllowed(_)) {
             // The JSON answer shows only this text, not the cause.
-            detail = format!(
-                "{detail}: {error}\nHint: A search goes line by line. To match across lines, use --multiline (-U), which needs ripgrep."
-            );
+            detail = format!("{detail}: {error}\n{}", crate::regex_hint::LINE_BREAK_HINT);
         }
         anyhow::Error::new(error).context(detail)
     })

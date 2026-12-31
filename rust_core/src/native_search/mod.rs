@@ -1234,7 +1234,10 @@ fn supports_native_fixed_multi_pattern_search(
         && !config.read_stdin
         && !config.paths.iter().any(|path| path == Path::new("-"))
         && config.fixed_strings
-        && !patterns.iter().any(|pattern| pattern.is_empty())
+        // `build_matcher` refuses a line break; this shortcut does not use it.
+        && !patterns
+            .iter()
+            .any(|pattern| pattern.is_empty() || pattern.contains('\n'))
         && !config.ignore_case
         && !config.smart_case
         && !config.word_boundary

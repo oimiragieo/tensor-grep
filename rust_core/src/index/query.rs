@@ -54,8 +54,11 @@ fn refuse_line_break(pattern: &str, fixed_strings: bool) -> Result<()> {
         .line_terminator(Some(b'\n'))
         .build(pattern);
     match built {
-        Err(error) if matches!(error.kind(), ErrorKind::NotAllowed(_)) => Err(error)
-            .with_context(|| format!("failed to compile index search pattern '{pattern}'")),
+        // The JSON answer shows only this text, not the cause.
+        Err(error) if matches!(error.kind(), ErrorKind::NotAllowed(_)) => anyhow::bail!(
+            "failed to compile index search pattern '{pattern}': {error}\n{}",
+            crate::regex_hint::LINE_BREAK_HINT
+        ),
         _ => Ok(()), // any other error is reported by the index matcher
     }
 }

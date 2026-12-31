@@ -25,6 +25,7 @@ fn a_line_break_in_the_pattern_is_an_error_and_not_no_match() {
         &["--ndjson"],
         &["--cpu"],
         &["--index"],
+        &["--index", "--json"],
         &[],
     ] {
         for pattern in [
@@ -45,8 +46,12 @@ fn a_line_break_in_the_pattern_is_an_error_and_not_no_match() {
     let out = tg(dir.path(), &["--cpu", "-v", "foo\\n", "a.py"]);
     assert_eq!((out.status.code(), out.stdout.len()), (Some(2), 0));
     // One bad pattern among several is enough.
-    let out = tg(dir.path(), &["--json", "-e", "foo\\n", "-e", "zzz", "a.py"]);
-    assert_eq!(out.status.code(), Some(2));
+    for mode in ["--json", "--ndjson", "--cpu"] {
+        for bad in [&["-e", "foo\\n"][..], &["-F", "-e", "foo\nbar"]] {
+            let args = [&[mode], bad, &["-e", "x", "a.py"]].concat();
+            assert_eq!(tg(dir.path(), &args).status.code(), Some(2), "{args:?}");
+        }
+    }
 }
 
 #[test]
@@ -74,4 +79,9 @@ fn replace_also_changes_a_line_that_is_not_utf8() {
     let out = tg(dir.path(), &["--json", "-r", "X", "foo", "latin.txt"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Y2Fm6SBY"), "{stdout}"); // base64 of the same line
+
+    let args = ["--json", "-o", "-r", "<$0>", "foo", "latin.txt"];
+    let out = tg(dir.path(), &args);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("<foo>"), "{stdout}");
 }

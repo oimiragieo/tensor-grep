@@ -63,6 +63,7 @@ fn search_error_code_for_message(message: &str) -> Option<&'static str> {
     } else if lower.contains("path does not exist") {
         Some("path_not_found")
     } else if lower.contains("failed to compile native search pattern")
+        || lower.contains("failed to compile index search pattern")
         || lower.contains("regex parse error")
         || lower.contains("error parsing regex")
         || lower.contains("invalid regex")

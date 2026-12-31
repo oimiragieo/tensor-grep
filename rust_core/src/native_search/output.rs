@@ -37,48 +37,32 @@ impl Sink for StructuredCollectSink<'_> {
         if self.config.only_matching && !self.config.invert_match {
             let start_len = self.matches.len();
             if let Some(replacement) = self.config.replace.as_deref() {
-                if std::str::from_utf8(trimmed_line).is_ok() {
-                    let mut caps = self
-                        .matcher
-                        .new_captures()
-                        .map_err(|err| io::Error::other(err.to_string()))?;
-                    self.matcher
-                        .captures_iter(trimmed_line, &mut caps, |caps| {
-                            let mut dst = Vec::new();
-                            caps.interpolate(
-                                |name| self.matcher.capture_index(name),
-                                trimmed_line,
-                                replacement.as_bytes(),
-                                &mut dst,
-                            );
-                            let match_span =
-                                caps.get(0).map(|matched| (matched.start(), matched.end()));
-                            self.matches.push(NativeSearchMatch {
-                                path: self.path.clone(),
-                                line_number,
-                                raw: dst,
-                                is_context: false,
-                                pre_replace_raw: Some(trimmed_line.to_vec()),
-                                match_span,
-                            });
-                            true
-                        })
-                        .map_err(|err| io::Error::other(err.to_string()))?;
-                } else {
-                    self.matcher
-                        .find_iter(trimmed_line, |m| {
-                            self.matches.push(NativeSearchMatch {
-                                path: self.path.clone(),
-                                line_number,
-                                raw: trimmed_line[m.start()..m.end()].to_vec(),
-                                is_context: false,
-                                pre_replace_raw: Some(trimmed_line.to_vec()),
-                                match_span: Some((m.start(), m.end())),
-                            });
-                            true
-                        })
-                        .map_err(|err| io::Error::other(err.to_string()))?;
-                }
+                let mut caps = self
+                    .matcher
+                    .new_captures()
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                self.matcher
+                    .captures_iter(trimmed_line, &mut caps, |caps| {
+                        let mut dst = Vec::new();
+                        caps.interpolate(
+                            |name| self.matcher.capture_index(name),
+                            trimmed_line,
+                            replacement.as_bytes(),
+                            &mut dst,
+                        );
+                        let match_span =
+                            caps.get(0).map(|matched| (matched.start(), matched.end()));
+                        self.matches.push(NativeSearchMatch {
+                            path: self.path.clone(),
+                            line_number,
+                            raw: dst,
+                            is_context: false,
+                            pre_replace_raw: Some(trimmed_line.to_vec()),
+                            match_span,
+                        });
+                        true
+                    })
+                    .map_err(|err| io::Error::other(err.to_string()))?;
             } else {
                 self.matcher
                     .find_iter(trimmed_line, |m| {
