@@ -571,7 +571,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 120,
+    "lineno": 124,
     "enclosing_symbol": "_upgrade_running_session_daemon_snapshot",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -601,7 +601,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 484,
+    "lineno": 467,
     "enclosing_symbol": "_doctor_ast_grep_status",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -611,7 +611,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 512,
+    "lineno": 495,
     "enclosing_symbol": "_doctor_rust_core_extension_available",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -621,7 +621,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 539,
+    "lineno": 522,
     "enclosing_symbol": "_doctor_rust_binary_version",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -631,7 +631,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1150,
+    "lineno": 1133,
     "enclosing_symbol": "_doctor_gpu_tier_installed",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -641,7 +641,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1166,
+    "lineno": 1149,
     "enclosing_symbol": "_doctor_gpu_tier_usable",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
@@ -651,7 +651,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1185,
+    "lineno": 1168,
     "enclosing_symbol": "_doctor_gpu_status",
     "handler_index_within_symbol": 0,
     "category": "LOGGED-DEGRADE",
@@ -661,7 +661,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1433,
+    "lineno": 1416,
     "enclosing_symbol": "_doctor_ast_cache_status",
     "handler_index_within_symbol": 0,
     "category": "SILENT-SWALLOW",
@@ -671,7 +671,7 @@
   },
   {
     "module": "cli/doctor_report.py",
-    "lineno": 1472,
+    "lineno": 1455,
     "enclosing_symbol": "_doctor_resident_worker_status",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

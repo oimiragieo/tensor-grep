@@ -41,6 +41,7 @@ from tensor_grep.cli.doctor_shell_guidance import (
     _doctor_shell_escaping_guidance as _doctor_shell_escaping_guidance,
 )
 from tensor_grep.cli.freshness_process import capture_probe
+from tensor_grep.cli.lsp_stderr import _doctor_lsp_workspace_error_lines
 from tensor_grep.cli.runtime_paths import gpu_probe_timeout_s, iter_in_tree_native_tg_binaries
 from tensor_grep.cli.subprocess_policy import decode_diagnostic_output, decode_protocol_output
 
@@ -285,27 +286,6 @@ def _doctor_lsp_provider_statuses(path: str) -> list[dict[str, Any]]:
         return statuses
     finally:
         manager.stop_all()
-
-
-_DOCTOR_LSP_WORKSPACE_ERROR_MARKERS = (
-    "fetchworkspaceerror",
-    "failed to fetch workspace",
-    "workspace was not loaded",
-    "no workspace folder",
-    "could not load workspace",
-    "rooturi",
-)
-
-
-def _doctor_lsp_workspace_error_lines(stderr_lines: list[str]) -> list[str]:
-    """Return stderr lines that indicate a workspace/fetch failure."""
-    matches: list[str] = []
-    for raw in stderr_lines:
-        line = str(raw)
-        lowered = line.lower()
-        if any(marker in lowered for marker in _DOCTOR_LSP_WORKSPACE_ERROR_MARKERS):
-            matches.append(line)
-    return matches
 
 
 def _doctor_downgrade_lsp_workspace_proof(provider: dict[str, Any]) -> dict[str, Any]:

@@ -10,6 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli.lsp_provider_setup import canonical_language
+from tensor_grep.cli.lsp_stderr import _doctor_lsp_workspace_error_lines
+
+
+def _recent_stderr(lines: list[str]) -> list[str]:
+    """The last three lines, but a workspace error is never dropped for a harmless line."""
+    errors = _doctor_lsp_workspace_error_lines(lines)
+    return ([line for line in lines if line not in errors] + errors)[-3:]
 
 
 def _provider_health_status(status: dict[str, Any]) -> str:
@@ -58,9 +65,9 @@ def _attach_lsp_proof_fields(status: dict[str, Any]) -> dict[str, Any]:
             status["stderr_tail"] = []
             status["stderr_tail_suppressed"] = True
             if other_stderr:
-                status["provider_recent_stderr"] = other_stderr[-3:]
+                status["provider_recent_stderr"] = _recent_stderr(other_stderr)
         elif stderr_tail:
-            status["provider_recent_stderr"] = stderr_tail[-3:]
+            status["provider_recent_stderr"] = _recent_stderr(stderr_tail)
             status["stderr_tail"] = []
             status["stderr_tail_suppressed"] = True
         return status
