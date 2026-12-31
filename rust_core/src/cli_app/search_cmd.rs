@@ -1337,9 +1337,7 @@ pub(crate) fn run_index_query(
         // Honor flag, the WARM auto-index path reaches here too, so a plain `tg search -c <pat>
         // <dir>` silently changed output shape (per-file -> bare aggregate) the moment a `.tg_index`
         // happened to exist -- exactly the silent-wrong-shape-with-exit-0 this validator exists to
-        // prevent. emit_count_search_matches omits zero-count files, byte-matching `rg -c` (the
-        // rg-compat target); the native CPU engine's separate grep-style zero-count emission is its
-        // own pre-existing divergence, deliberately not replicated on the index fast path.
+        // prevent. Like `rg -c`, no emitter prints a file without a match.
         if !matches.is_empty() || binary_matches.is_empty() {
             emit_count_search_matches(request.primary_path(), &matches, false, false)?;
         }

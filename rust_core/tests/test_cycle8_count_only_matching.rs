@@ -371,3 +371,32 @@ fn c8_06_multi_pattern_gpu_fallback_count_only_matching_counts_occurrences() {
     assert_eq!(records[3]["type"], "summary");
     assert_eq!(records[3]["total_matches"], 3, "summary={}", records[3]);
 }
+
+/// `rg -c` prints nothing for a file without a match, also for a single file or stdin.
+#[test]
+fn count_names_no_file_without_a_match() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("hit.txt"), "needle\nneedle\n").unwrap();
+    fs::write(dir.path().join("miss.txt"), "nothing\n").unwrap();
+    let count = |args: &[&str]| {
+        let out = run_tg(&[&["search", "-c"], args].concat(), dir.path());
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap().replace('\\', "/"),
+        )
+    };
+
+    for engine in ["--cpu", "--index"] {
+        let (code, stdout) = count(&[engine, "needle", "."]);
+        assert_eq!(code, Some(0), "{engine}");
+        assert_eq!(stdout.lines().count(), 1, "{engine}: {stdout:?}");
+        assert!(stdout.ends_with("hit.txt:2\n"), "{engine}: {stdout:?}");
+        for args in [[engine, "needle", "miss.txt"], [engine, "absent", "."]] {
+            assert_eq!(count(&args), (Some(1), String::new()), "{args:?}");
+        }
+    }
+
+    let stdin = run_tg_with_stdin(&["search", "-c", "needle", "-"], dir.path(), b"nothing\n");
+    assert_eq!(stdin.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&stdin.stdout), "");
+}

@@ -393,7 +393,9 @@ pub(crate) fn emit_count_search_matches(
             .into_iter()
             .try_for_each(|(file, count)| writeln!(stdout, "{file}:{count}"))
     } else {
-        writeln!(stdout, "{}", counts.values().copied().next().unwrap_or(0))
+        counts
+            .values()
+            .try_for_each(|count| writeln!(stdout, "{count}"))
     };
     if let Err(err) = write_result {
         if err.kind() == io::ErrorKind::BrokenPipe {
@@ -614,7 +616,9 @@ fn write_gpu_native_count_results(
             .into_iter()
             .try_for_each(|(file, count)| writeln!(out, "{}:{count}", file.to_string_lossy()))
     } else {
-        writeln!(out, "{}", counts.values().copied().next().unwrap_or(0))
+        counts
+            .values()
+            .try_for_each(|count| writeln!(out, "{count}"))
     };
     if let Err(err) = write_result {
         if err.kind() == io::ErrorKind::BrokenPipe {
