@@ -47,6 +47,7 @@ def test_a_type_through_the_alias_is_found(tmp_path: Path) -> None:
         "from lib import work as w\nw()\n\ndef g():\n    try:\n        pass\n"
         "    except E as w:\n        w()\n",
         "@w()\ndef f():\n    from lib import work as w\n    w()\n",
+        "from lib import work as w\nw()\n\nclass C:\n    w = print\n    w()\n",
     ],
     ids=[
         "import inside another function",
@@ -57,6 +58,7 @@ def test_a_type_through_the_alias_is_found(tmp_path: Path) -> None:
         "comprehension",
         "except",
         "decorator outside the import",
+        "class body",
     ],
 )
 def test_the_same_name_elsewhere_is_not_the_alias(tmp_path: Path, source: str) -> None:
@@ -72,8 +74,21 @@ def test_the_same_name_elsewhere_is_not_the_alias(tmp_path: Path, source: str) -
         "from lib import (\n    work  # why\n    as w,\n)\nw()\n",
         "try:\n    from lib import work as w\nexcept ImportError:\n    w = None\nw()\n",
         "from lib import work as w\nx = [w(i) for i in y]\n",
+        "from lib import work as w\nx = [v for w in w() for v in w]\n",
+        "from lib import work as w\n\nclass C:\n    w = 1\n    def f(self):\n        w()\n",
+        "class C:\n    from lib import work as w\n    x = w()\n",
     ],
-    ids=["default", "decorator", "nested lambda", "comment", "fallback", "comprehension"],
+    ids=[
+        "default",
+        "decorator",
+        "nested lambda",
+        "comment",
+        "fallback",
+        "comprehension",
+        "first iterable",
+        "method",
+        "class body",
+    ],
 )
 def test_the_alias_is_found_in(tmp_path: Path, source: str) -> None:
     assert len(_rows(tmp_path, source)[1]) == 1

@@ -833,13 +833,15 @@ def _dedupe_symbol_records(symbols: list[dict[str, Any]]) -> list[dict[str, Any]
 
 _PYTHON_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _PYTHON_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_PYTHON_DEFINITIONS = (*_PYTHON_FUNCTIONS, ast.ClassDef)
+_PYTHON_SCOPES = (ast.Module, *_PYTHON_DEFINITIONS, *_PYTHON_COMPREHENSIONS)
 
 
 def _python_scope_names(scope: ast.AST, symbol: str, outer: frozenset[str]) -> frozenset[str]:
     """Names that mean ``symbol`` inside ``scope``, given those of the scope around it.
 
-    ``from m import symbol as name`` adds a name; any other binding of a name hides it. Not
-    followed: such an import in a class body, or of a ``global`` or ``nonlocal`` name.
+    ``from m import symbol as name`` adds a name; any other binding of a name hides it. An
+    import of a ``global`` or ``nonlocal`` name is not followed.
     """
     imported: set[str] = set()
     hidden: set[str] = set()
@@ -849,6 +851,8 @@ def _python_scope_names(scope: ast.AST, symbol: str, outer: frozenset[str]) -> f
         own = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
         hidden.update(arg.arg for arg in own if arg is not None)
         pending = [scope.body] if isinstance(scope, ast.Lambda) else list(scope.body)
+    elif isinstance(scope, ast.ClassDef):
+        pending = list(scope.body)
     while pending:
         node = pending.pop()
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -866,8 +870,7 @@ def _python_scope_names(scope: ast.AST, symbol: str, outer: frozenset[str]) -> f
         name = getattr(node, "name", None) or getattr(node, "rest", None)
         if isinstance(name, str):
             hidden.add(name)
-        nested = (*_PYTHON_FUNCTIONS, *_PYTHON_COMPREHENSIONS, ast.ClassDef)
-        if node is scope or not isinstance(node, nested):
+        if node is scope or not isinstance(node, _PYTHON_SCOPES):
             pending.extend(ast.iter_child_nodes(node))
     return (outer - hidden) | imported | {symbol}
 
@@ -887,6 +890,8 @@ def _python_references_and_calls(
     lines = _repo_map.lang_registry.split_source_lines(source)
     references: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
+    # The first iterable of a comprehension belongs to the scope around it.
+    first_iterables: dict[int, frozenset[str]] = {}
     renamed = (
         symbol in source  # far cheaper than the search below, and false for most files
         and re.search(rf"\b{re.escape(symbol)}(?:[\s\\]|#.*\n)+as\b", source) is not None
@@ -902,8 +907,15 @@ def _python_references_and_calls(
         names: frozenset[str],
     ) -> None:
         inner = names
-        if renamed and isinstance(node, (ast.Module, *_PYTHON_FUNCTIONS, *_PYTHON_COMPREHENSIONS)):
-            inner = _python_scope_names(node, symbol, names)
+        in_class = False
+        if renamed:
+            names = first_iterables.pop(id(node), names)
+            inner = names
+            if isinstance(node, _PYTHON_SCOPES):
+                inner = _python_scope_names(node, symbol, names)
+                in_class = isinstance(node, ast.ClassDef)
+                if isinstance(node, _PYTHON_COMPREHENSIONS):
+                    first_iterables[id(node.generators[0].iter)] = names
         if isinstance(node, _repo_map.ast.Name) and node.id in names:
             references.append({
                 **({} if node.id == symbol else {"alias": node.id}),
@@ -957,13 +969,17 @@ def _python_references_and_calls(
                 child_in_annotation = False
             else:
                 child_in_annotation = in_annotation or field_name in ("annotation", "returns")
-            # Decorators, defaults and annotations belong to the scope around the function.
-            outside = renamed and field_name != "body" and isinstance(node, _PYTHON_FUNCTIONS)
+            # Decorators, defaults, annotations and base classes belong to the scope around.
+            outside = renamed and field_name != "body" and isinstance(node, _PYTHON_DEFINITIONS)
             child_names = names if outside else inner
             if isinstance(value, list):
                 for item in value:
                     if isinstance(item, _repo_map.ast.AST):
-                        _walk(item, node, child_in_annotation, child_names)
+                        # Methods do not see the names of their class.
+                        if in_class and isinstance(item, _PYTHON_DEFINITIONS):
+                            _walk(item, node, child_in_annotation, names)
+                        else:
+                            _walk(item, node, child_in_annotation, child_names)
             elif isinstance(value, _repo_map.ast.AST):
                 _walk(value, node, child_in_annotation, child_names)
 
