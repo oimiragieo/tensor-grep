@@ -324,6 +324,10 @@ class _Inspection:
             common = self.common_dir(repo)
             self.exists(common / "objects")
             self.exists(common / "refs")
+            if ".git" in repo.parts:  # one of git's own folders is accepted, settings and all
+                self.config(common / "config", repo, [repo])
+                self.config(repo / "config.worktree", repo, [repo])
+                self.alternates(common / "objects")
         dot_git = repo / ".git"
         if not self.exists(dot_git):
             return []

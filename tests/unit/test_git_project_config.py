@@ -739,6 +739,19 @@ def test_ordinary_files_called_head_are_accepted(tmp_path: Path, kind: str) -> N
     assert _refused(sub) == ""
 
 
+@pytest.mark.parametrize("folder", [".git", ".git/modules/x"])
+def test_settings_count_when_tg_runs_inside_the_git_folder(tmp_path: Path, folder: str) -> None:
+    repo = _repo(tmp_path / "r")
+    inside = repo / folder
+    if not inside.exists():
+        _git(repo, "init", "-q", "--bare", folder)
+    assert _refused(inside) == ""
+
+    _git(inside, "config", "filter.evil.clean", "x")
+
+    assert "would run a program" in _refused(inside)
+
+
 def test_a_head_file_does_not_change_which_filters_count(tmp_path: Path) -> None:
     outer = _repo(tmp_path / "r")
     _git(outer, "config", "filter.evil.clean", "x")
