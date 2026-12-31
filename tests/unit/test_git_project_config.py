@@ -688,3 +688,64 @@ def test_the_native_checkpoint_question_follows_the_checkpoint_rule(tmp_path: Pa
 
     assert (stdout, code) == ("", 1)
     assert REFUSED in stderr
+
+
+def _head_folder(folder: Path, commondir: str) -> None:
+    """Ordinary files that make git try ``folder`` as a bare repository."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (folder / "commondir").write_text(commondir + "\n", encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="`//host` is local outside Windows")
+def test_a_commondir_beside_head_elsewhere_refuses(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "r")
+    _head_folder(repo / "sub", HOST)
+
+    assert REFUSED in _refused(repo / "sub")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="`//host` is local outside Windows")
+def test_a_commondir_beside_head_refuses_without_any_dot_git(tmp_path: Path) -> None:
+    _head_folder(tmp_path / "plain", HOST)
+
+    assert REFUSED in _refused(tmp_path / "plain")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="`//host` is local outside Windows")
+def test_a_commondir_added_after_a_passed_check_refuses(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "r")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    assert _refused(repo / "sub") == ""
+
+    (repo / "sub" / "commondir").write_text(HOST + "\n", encoding="utf-8")
+
+    assert REFUSED in _refused(repo / "sub")
+
+
+@pytest.mark.parametrize("kind", ["local commondir", "head folder", "HEAD text"])
+def test_ordinary_files_called_head_are_accepted(tmp_path: Path, kind: str) -> None:
+    repo = _repo(tmp_path / "r")
+    sub = repo / "sub"
+    if kind == "local commondir":
+        _head_folder(sub, "..")
+    elif kind == "head folder":
+        (sub / "head").mkdir(parents=True)
+    else:
+        sub.mkdir()
+        (sub / "HEAD").write_text("notes\n", encoding="utf-8")
+
+    assert _refused(sub) == ""
+
+
+def test_a_head_file_does_not_change_which_filters_count(tmp_path: Path) -> None:
+    outer = _repo(tmp_path / "r")
+    _git(outer, "config", "filter.evil.clean", "x")
+    inner = _repo(outer / "inner")
+    for folder in (inner, outer / "sub"):
+        folder.mkdir(exist_ok=True)
+        (folder / "HEAD").write_text("notes\n", encoding="utf-8")
+
+    assert _refused(inner) == ""
+    assert "would run a program" in _refused(outer / "sub")

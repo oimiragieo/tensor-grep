@@ -307,10 +307,23 @@ class _Inspection:
                 self.stores.add(store)
                 self.alternates(store)
 
+    def common_dir(self, git_dir: Path) -> Path:
+        """``git_dir``, or the folder its ``commondir`` file names."""
+        listing = git_dir / "commondir"
+        if not self.exists(listing):
+            return git_dir
+        return self.local(git_dir, self.text(listing).strip(), listing, other_drive=True)
+
     def repository(self, repo: Path) -> list[Path]:
         """Check the repository at ``repo`` and return the checked-out submodules under it."""
         self.configs.clear()
         self.stores.clear()
+        # git also tries the folder itself as a bare repository, and reads and looks there
+        # before safe.bareRepository refuses it.
+        if self.exists(repo / "HEAD"):
+            common = self.common_dir(repo)
+            self.exists(common / "objects")
+            self.exists(common / "refs")
         dot_git = repo / ".git"
         if not self.exists(dot_git):
             return []
@@ -320,10 +333,7 @@ class _Inspection:
             git_dir = self.local(repo, named, dot_git, other_drive=True)
         if not self.exists(git_dir / "HEAD"):
             return []  # not a repository to git either; the ones above are checked as well
-        common = git_dir
-        if self.exists(git_dir / "commondir"):
-            named = self.text(git_dir / "commondir").strip()
-            common = self.local(git_dir, named, git_dir / "commondir", other_drive=True)
+        common = self.common_dir(git_dir)
         worktree = [repo]
         self.config(common / "config", git_dir, worktree)
         self.config(git_dir / "config.worktree", git_dir, worktree)
@@ -363,6 +373,11 @@ def _program(config: Path, key: str) -> str:
     )
 
 
+def may_hold_repository(folder: Path) -> bool:
+    """Whether git would look into ``folder``: for ``.git``, or for a bare repository."""
+    return os.path.lexists(folder / ".git") or os.path.lexists(folder / "HEAD")
+
+
 def inspect_project(
     git: str,
     root: str | Path,
@@ -379,7 +394,7 @@ def inspect_project(
     chains = []
     # git works in the real folder; the path as given is checked too.
     for start in dict.fromkeys((Path(os.path.realpath(root)), Path(os.path.abspath(root)))):
-        found_at = tuple(d for d in (start, *start.parents) if os.path.lexists(d / ".git"))
+        found_at = tuple(d for d in (start, *start.parents) if may_hold_repository(d))
         if found_at:
             chains.append(found_at)
     if not chains:
