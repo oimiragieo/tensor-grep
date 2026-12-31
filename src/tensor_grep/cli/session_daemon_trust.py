@@ -1098,7 +1098,8 @@ def _ensure_secret_dir(parent: Path) -> bool:
     """Create the secret's directory. On Windows a NEW directory is created with a protected
     user-only DACL (no inherited grants to other accounts); an existing one is vetted by the caller."""
     if sys.platform != "win32":
-        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for folder in (*reversed(parent.parents), parent):  # parents=True ignores the mode
+            folder.mkdir(mode=0o700, exist_ok=True)
         return True
     parent.parent.mkdir(parents=True, exist_ok=True)
     if parent.exists() or parent.is_symlink():

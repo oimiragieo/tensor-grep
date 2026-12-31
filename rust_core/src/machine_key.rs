@@ -132,6 +132,25 @@ fn ensure_state_dir_outside_repo(repo_root: &Path, state_dir_path: &Path) -> Res
     Ok(())
 }
 
+/// A missing folder is created for the user alone: no key is trusted below one others can write.
+#[cfg(unix)]
+fn open_or_create_private_child(
+    parent: &AnchoredDirectory,
+    name: &str,
+) -> Result<AnchoredDirectory> {
+    let name = OsStr::new(name);
+    match parent.create_child(name) {
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::AlreadyExists) =>
+        {
+            parent.open_child(name)
+        }
+        created => created,
+    }
+}
+
 pub fn open_os_account_state_dir(repo_root: Option<&Path>) -> Result<AnchoredDirectory> {
     let (base, target) = os_account_state_dir_path()?;
     if let Some(root) = repo_root {
@@ -149,9 +168,9 @@ pub fn open_os_account_state_dir(repo_root: Option<&Path>) -> Result<AnchoredDir
     #[cfg(unix)]
     {
         let home_dir = AnchoredDirectory::open(&base)?;
-        let local_dir = home_dir.open_or_create_child(OsStr::new(".local"))?;
-        let state_dir = local_dir.open_or_create_child(OsStr::new("state"))?;
-        let dir = state_dir.open_or_create_child(OsStr::new("tensor-grep"))?;
+        let local_dir = open_or_create_private_child(&home_dir, ".local")?;
+        let state_dir = open_or_create_private_child(&local_dir, "state")?;
+        let dir = open_or_create_private_child(&state_dir, "tensor-grep")?;
         if let Some(root) = repo_root {
             ensure_state_dir_outside_repo(root, dir.path())?;
         }
@@ -443,6 +462,37 @@ mod tests {
         assert_ne!(created, [0u8; 32]);
         let reloaded = load_or_create_from(&anchored).expect("existing key must reload");
         assert_eq!(created, reloaded);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_state_folders_are_private_under_a_shared_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "TG_TEST_PRIVATE_CHILD";
+        if let Some(home) = std::env::var_os(CHILD) {
+            unsafe { libc::umask(0o002) };
+            let home = AnchoredDirectory::open(Path::new(&home)).unwrap();
+            for _ in 0..2 {
+                let local = open_or_create_private_child(&home, ".local").unwrap();
+                open_or_create_private_child(&local, "state").unwrap();
+            }
+            return;
+        }
+        // The umask belongs to the whole process, so change it in a fresh one.
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("new_state_folders_are_private_under_a_shared_umask")
+            .env(CHILD, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for name in [".local", ".local/state"] {
+            let mode = std::fs::metadata(home.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{name}");
+        }
     }
 
     #[test]

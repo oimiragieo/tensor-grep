@@ -59,6 +59,24 @@ def _machine_key_path() -> Path:
     return _os_account_state_root() / "tensor-grep-symbol-cache" / "signing-key.json"
 
 
+def key_folder_hint() -> str:
+    """Why the key's folder is refused and what to do about it; empty when it is not refused."""
+    from tensor_grep.cli import session_daemon_trust as trust
+
+    try:
+        folder = _machine_key_path().parent
+        why = trust._ancestors_refusal(folder) if folder.parent.is_dir() else None
+    except (OSError, RuntimeError):
+        return ""
+    if why is None:
+        return ""
+    remedy = "" if sys.platform == "win32" else ", for example with `chmod go-w`,"
+    return (
+        f"tg does not trust the folder of its signing key ({why}); "
+        f"correct its permissions{remedy} and then "
+    )
+
+
 def _rust_machine_key_path() -> Path:
     """Location of Rust's raw 32-byte machine HMAC master secret (`rust_core/src/machine_key.rs`)."""
     return _os_account_state_root() / "tensor-grep" / "machine_mac_v1.key"
