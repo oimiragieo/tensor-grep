@@ -683,7 +683,7 @@ def test_the_native_checkpoint_question_follows_the_checkpoint_rule(tmp_path: Pa
 
     assert sidecar._dispatch_request(ask) == ("", "", 0)
 
-    _append(repo / ".git" / "config", f"[include]\n\tpath = {HOST}/x\n".encode())
+    _append(repo / ".git" / "config", b"[broken\n")
     stdout, stderr, code = sidecar._dispatch_request(ask)
 
     assert (stdout, code) == ("", 1)
