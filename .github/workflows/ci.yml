@@ -2261,6 +2261,21 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Publish to PyPI
+        id: publish
+        continue-on-error: true
+        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # release/v1
+        with:
+          skip-existing: true
+
+      # The signing service sometimes answers with a server error (2.1.38: HTTP 502).
+      - name: Wait before the second attempt
+        if: steps.publish.outcome == 'failure'
+        run: |
+          sudo rm -f dist/*.publish.attestation  # the action refuses files left by the first attempt
+          sleep 60
+
+      - name: Publish to PyPI (second attempt)
+        if: steps.publish.outcome == 'failure'
         uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # release/v1
         with:
           skip-existing: true
