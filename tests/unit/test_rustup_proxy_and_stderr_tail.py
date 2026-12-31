@@ -51,6 +51,17 @@ def _setup_rustup_env(
     proxy_bytes: bytes | None = None,
     extra_path: list[Path] | None = None,
 ) -> tuple[Path, Path, Path]:
+    from tensor_grep.cli import rustup_proxy
+
+    # Tests running in parallel change the folders above tmp_path, which would empty the cache.
+    watch, own = rustup_proxy._workspace_toolchain_watch_entries, tmp_path.resolve()
+
+    def watch_own_folders(workspace_root: Path | None) -> tuple[list[Any], list[Any]]:
+        files, dirs = watch(workspace_root)
+        return files, [entry for entry in dirs if Path(entry[0]).is_relative_to(own)]
+
+    monkeypatch.setattr(rustup_proxy, "_workspace_toolchain_watch_entries", watch_own_folders)
+
     cargo_home = tmp_path / "cargo"
     cargo_bin = cargo_home / "bin"
     rustup_home = tmp_path / "rustup"
