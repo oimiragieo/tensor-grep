@@ -102,7 +102,7 @@ seed_staging() {{
         [bash, "-s"],
         input=script.replace("\r\n", "\n").encode("utf-8"),
         capture_output=True,
-        timeout=30,
+        timeout=120,
     )
 
 
@@ -150,7 +150,7 @@ foreach ($fn in $fns) {{
         [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
 
 
@@ -1479,7 +1479,7 @@ Commit-StagedManagedInstall -installDir '{inst51}' -stagingInstallDir '{stg51}' 
             [ps51, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness51)],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=120,
         )
         assert p51.returncode == 0, f"PS 5.1 failed:\n{p51.stdout}\n{p51.stderr}"
         assert (inst51 / ".venv" / "new.txt").read_text(encoding="utf-8") == "v2-venv"

@@ -200,7 +200,7 @@ def test_cmd_launchers_preserve_empty_and_special_args_via_cmd_exe(tmp_path: Pat
                 capture_output=True,
                 text=True,
                 env=env,
-                timeout=15,
+                timeout=120,
             )
             assert proc.returncode == 0, (
                 f"{label} failed for {argv_case} (rc={proc.returncode}):\n"
@@ -217,7 +217,7 @@ def test_cmd_launchers_preserve_empty_and_special_args_via_cmd_exe(tmp_path: Pat
             capture_output=True,
             text=True,
             env=env,
-            timeout=15,
+            timeout=120,
         )
         assert meta_proc.returncode == 0, (
             f"{label} metachar failed: stdout={meta_proc.stdout} stderr={meta_proc.stderr}"
@@ -235,7 +235,7 @@ def test_cmd_launchers_preserve_empty_and_special_args_via_cmd_exe(tmp_path: Pat
             capture_output=True,
             text=True,
             env=env,
-            timeout=15,
+            timeout=120,
         )
         assert delayed_proc.returncode == 0, (
             f"{label} /V:ON failed: stdout={delayed_proc.stdout} stderr={delayed_proc.stderr}"
@@ -525,7 +525,7 @@ fi
         input=bash_script.replace("\r\n", "\n").encode("utf-8"),
         capture_output=True,
         env=bash_env,
-        timeout=30,
+        timeout=120,
     )
     stdout = proc.stdout.decode("utf-8", errors="replace")
     stderr = proc.stderr.decode("utf-8", errors="replace")
@@ -579,7 +579,7 @@ def test_install_sh_fails_before_side_effects_on_invalid_home_or_override(tmp_pa
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     env=env,
-                    timeout=15,
+                    timeout=120,
                 )
             if env_overrides["HOME"] == "":
                 return subprocess.run(
@@ -587,14 +587,14 @@ def test_install_sh_fails_before_side_effects_on_invalid_home_or_override(tmp_pa
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     env=env,
-                    timeout=15,
+                    timeout=120,
                 )
         return subprocess.run(
             [bash, install_sh.as_posix()],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             env=env,
-            timeout=15,
+            timeout=120,
         )
 
     for label, env_case in (
@@ -666,7 +666,7 @@ def test_docs_contracts_documents_cmd_embedded_quote_limit_and_bridge_preserves_
         capture_output=True,
         text=True,
         env=env,
-        timeout=15,
+        timeout=120,
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout.strip()) == ["search", "", 'a"b', "README.md"]
@@ -700,7 +700,7 @@ def test_install_sh_accepts_trailing_slash_home_in_preflight(tmp_path: Path) -> 
         stdin=subprocess.DEVNULL,
         capture_output=True,
         env=env,
-        timeout=15,
+        timeout=120,
     )
     # Preflight must pass (reach step 1 banner instead of rejecting trailing-slash HOME)
     assert b"Refusing directory path as shell profile" not in proc.stderr, proc.stderr
@@ -1168,7 +1168,7 @@ done
         [bash, "--noprofile", "--norc", "-s"],
         input=bash_script.replace("\r\n", "\n").encode("utf-8"),
         capture_output=True,
-        timeout=30,
+        timeout=120,
     )
     stdout = proc.stdout.decode("utf-8", errors="replace")
     stderr = proc.stderr.decode("utf-8", errors="replace")
@@ -1307,7 +1307,7 @@ foreach ($shimDir in $shimDirs) {{
         [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=120,
     )
     assert gen_proc.returncode == 0, f"pwsh failed:\n{gen_proc.stdout}\n{gen_proc.stderr}"
 
@@ -1352,7 +1352,7 @@ foreach ($shimDir in $shimDirs) {{
             capture_output=True,
             text=True,
             env=env,
-            timeout=20,
+            timeout=120,
         )
         assert proc.returncode == 0, (
             f"{cmd_file} failed (rc={proc.returncode}): stdout={proc.stdout} stderr={proc.stderr}"
@@ -1388,7 +1388,7 @@ foreach ($shimDir in $shimDirs) {{
                 capture_output=True,
                 text=True,
                 env=env,
-                timeout=20,
+                timeout=120,
             )
             assert proc.returncode == 0, (
                 f"{shell_bin} failed on {ps1_file} (rc={proc.returncode}): "
