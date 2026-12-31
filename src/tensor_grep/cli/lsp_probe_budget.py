@@ -137,6 +137,9 @@ class ProbeBudget:
 
     def explain(self, exc: Exception) -> Exception:
         """The watchdog's kill surfaces as a broken pipe; report the real cause."""
+        # A phase timeout ends at the deadline too, and can be noticed before the watchdog runs.
+        if self._probe_deadline is not None and time.monotonic() >= self._probe_deadline:
+            self.fired.set()
         if self.fired.is_set():
             return TimeoutError("doctor LSP probe deadline exceeded")
         return exc

@@ -1798,3 +1798,21 @@ def test_watchdog_still_kills_its_own_live_session_and_binds_a_session_spawned_b
     finally:
         budget.cancel()
         cont_c.release()
+
+
+def test_an_error_after_the_deadline_names_the_deadline_even_before_the_watchdog_runs() -> None:
+    from tensor_grep.cli.lsp_probe_budget import ProbeBudget
+
+    budget = ProbeBudget(time.monotonic(), 5.0, 1.0)  # no watchdog started: it is still asleep
+    error = OSError("timeout waiting for lsp response: initialize")
+    assert "deadline exceeded" in str(budget.explain(error))
+    assert "deadline exceeded" in budget.reason(str(error), None)
+
+
+def test_an_error_before_the_deadline_keeps_its_own_reason() -> None:
+    from tensor_grep.cli.lsp_probe_budget import ProbeBudget
+
+    budget = ProbeBudget(time.monotonic() + 60.0, 5.0, 1.0)
+    error = OSError("provider crashed")
+    assert budget.explain(error) is error
+    assert budget.reason("provider crashed", error) == "provider crashed"
