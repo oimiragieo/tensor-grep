@@ -111,6 +111,11 @@ def test_doctor_detects_stale_editable(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert "Run 'tg repair-env' or 'uv pip install -e . --no-deps'" in remediation
 
 
+def test_the_faked_version_above_is_forgotten() -> None:
+    remembered = runtime_paths._expected_tg_version
+    assert remembered() == remembered.__wrapped__()
+
+
 def test_repair_env_fails_when_not_editable(monkeypatch: pytest.MonkeyPatch) -> None:
     """repair-env refuses non-editable or foreign installs fail-closed."""
 

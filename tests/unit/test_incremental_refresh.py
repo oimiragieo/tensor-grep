@@ -528,7 +528,11 @@ def test_incremental_and_full_builds_reuse_whole_file_products_for_small_changes
     src_dir.mkdir(parents=True)
     for index in range(80):
         _write(src_dir / f"module_{index}.py", f"def value_{index}():\n    return {index}\n")
-    previous_map = repo_map.build_repo_map(project)
+    for _attempt in range(3):  # saving is best effort: another program may hold the file briefly
+        previous_map = repo_map.build_repo_map(project)
+        if previous_map["symbol_cache"]["status"] == "ready":
+            break
+    assert previous_map["symbol_cache"]["status"] == "ready"
     changed_path = src_dir / "module_0.py"
     changed_path.write_text("def value_0():\n    return 999\n", encoding="utf-8")
     original = repo_map._imports_and_symbols_for_path
@@ -546,6 +550,7 @@ def test_incremental_and_full_builds_reuse_whole_file_products_for_small_changes
     assert parsed == [changed_path]
     assert incremental["symbol_cache"]["hits"] == 79
     assert incremental["symbol_cache"]["misses"] == 1
+    assert incremental["symbol_cache"]["status"] == "ready"
     parsed.clear()
     reconciled = repo_map.build_repo_map(project)
     assert parsed == []

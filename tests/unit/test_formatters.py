@@ -261,3 +261,16 @@ class TestFormatters:
         fmt = RipgrepFormatter(config=SearchConfig(text=True, line_number=False))
 
         assert fmt.format(result) == "some binary data\0hello\0more data"
+
+
+def test_csv_and_table_leave_out_context_lines() -> None:
+    result = SearchResult(
+        matches=[
+            MatchLine(line_number=2, text="before", file="a.txt", rg_kind="context"),
+            MatchLine(line_number=3, text="foo", file="a.txt", rg_kind="match"),
+        ],
+        total_files=1,
+        total_matches=1,
+    )
+    assert CsvFormatter().format(result).splitlines() == ["file,line_number,text", "a.txt,3,foo"]
+    assert TableFormatter().format(result).splitlines() == ["File\tLine\tMatch", "a.txt\t3\tfoo"]

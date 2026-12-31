@@ -365,3 +365,30 @@ def test_ast_fast_cli_forwards_filter_and_interactive(monkeypatch, tmp_path):
     assert calls[-1]["filter_regex"] is None
     assert calls[-1]["interactive"] is True
     assert calls[-1]["rewrite"] == "bar($A)"
+
+
+@pytest.mark.parametrize(("stdin", "expected"), [(False, "a.py:1:zed(1)"), (True, "1:zed(1)")])
+def test_a_single_matching_file_is_named_as_in_the_native_run(capsys, stdin, expected) -> None:
+    from tensor_grep.cli import ast_workflow_rules
+    from tensor_grep.core.config import SearchConfig
+    from tensor_grep.core.result import MatchLine, SearchResult
+
+    code = ast_workflow_rules._emit_ast_run_search_results(
+        json_mode=False,
+        files_with_matches=False,
+        stdin=stdin,
+        stdin_input="zed(1)" if stdin else None,
+        backend_name="AstGrepWrapperBackend",
+        pattern="zed($A)",
+        search_path=".",
+        result=SearchResult(
+            matches=[MatchLine(line_number=1, text="zed(1)", file="a.py")],
+            total_files=1,
+            total_matches=1,
+        ),
+        lang="python",
+        selector="call",
+        cfg=SearchConfig(),
+        candidate_files=[],
+    )
+    assert (code, capsys.readouterr().out.strip()) == (0, expected)

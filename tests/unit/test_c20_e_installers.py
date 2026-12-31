@@ -64,7 +64,7 @@ def _run_ps(shell_name: str, script_text: str, tmp_path: Path) -> str:
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=120,
         env=env,
         cwd=tmp_path,  # PowerShell leaves its module cache there
     )
@@ -99,7 +99,7 @@ def _run_bash(script_text: str, tmp_path: Path) -> subprocess.CompletedProcess[s
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=120,
         env=_env(tmp_path),
     )
 

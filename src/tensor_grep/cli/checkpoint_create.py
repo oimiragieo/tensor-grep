@@ -88,6 +88,17 @@ def create_checkpoint_with_owner(
     created_at = now.isoformat()
     checkpoint_id = f"ckpt-{now.strftime('%Y%m%d%H%M%S')}-{store.uuid4().hex[:8]}"
     entries, skipped_nested_repos = store._snapshot_entries(scope)
+    ignored_paths: list[str] | None = None
+    if mode == "git-worktree-snapshot" and scope.scope_kind != "file":
+        listed = store._git_ls_files(
+            root, "--others", "--ignored", "--exclude-standard", "--directory"
+        )
+        # An untracked folder is listed too when all it holds is ignored; its content follows.
+        ignored_paths = [
+            item
+            for item, following in zip(listed, [*listed, ""][1:], strict=True)
+            if not (item.endswith("/") and following.startswith(item))
+        ]
 
     if scoped_paths is not None:
         entries = {
@@ -144,6 +155,7 @@ def create_checkpoint_with_owner(
             scope_kind=scope.scope_kind,
             original_path=scope.original_path,
             scoped_paths=scoped_paths,
+            ignored_paths=ignored_paths,
             owner=owner,
         )
 

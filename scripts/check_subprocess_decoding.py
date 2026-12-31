@@ -990,7 +990,7 @@ FILESYSTEM_PATH_SITES = {
     ("backends/ripgrep_backend.py", "RipgrepBackend._search_files_with_matches"),
     ("backends/ripgrep_backend.py", "RipgrepBackend._search_counts"),
     ("cli/checkpoint_store.py", "_detect_checkpoint_scope"),
-    ("cli/checkpoint_store.py", "_git_snapshot_entries"),
+    ("cli/checkpoint_store.py", "_git_ls_files"),
     ("cli/codemap.py", "_tracked_file_set"),
     ("cli/evidence_receipt.py", "_repo_revision_identity_excluding"),
     ("cli/diff_impact.py", "_git_toplevel"),
@@ -1211,9 +1211,9 @@ def check_repository(rows: list[Sink]) -> list[str]:
         problems.append(
             f"production callsite identity/fingerprint manifest changed; missing={missing}; added={added}; changed={changed}"
         )
-    if len(rows) != 68:
+    if len(rows) != 67:
         problems.append(
-            f"production output-capable sink population changed: expected 68, found {len(rows)}"
+            f"production output-capable sink population changed: expected 67, found {len(rows)}"
         )
     generated = [row for row in rows if row.generated_from is not None]
     if len(generated) != 0:

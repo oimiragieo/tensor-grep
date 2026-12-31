@@ -1320,8 +1320,10 @@ def _emit_ast_run_search_results(
         return 0
 
     from tensor_grep.cli.formatters.ripgrep_fmt import RipgrepFormatter
+    from tensor_grep.core.config import SearchConfig
 
-    _safe_stdout_line(RipgrepFormatter().format(result))
+    formatter = RipgrepFormatter(SearchConfig(with_filename=not stdin))  # as the native run
+    _safe_stdout_line(formatter.format(result))
     if result.result_incomplete:
         _emit_ast_run_incomplete(result.incomplete_reason)
         return 2

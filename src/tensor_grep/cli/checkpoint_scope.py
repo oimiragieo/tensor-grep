@@ -5,8 +5,16 @@ Split out of ``checkpoint_store.py`` (file-size ratchet), mirroring ``checkpoint
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from pathlib import Path
+import hashlib
+import math
+import os
+import stat
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from tensor_grep.cli.checkpoint_retention import _created_at_sort_key
 
 
 def resolved_rel_within(root_resolved: Path, target: Path) -> str | None:
@@ -56,6 +64,85 @@ def undo_prune_candidates(root: Path, removed: list[Path]) -> list[Path]:
                 break
             found.add(parent)
     return sorted(found, key=lambda d: len(d.parts), reverse=True)
+
+
+def paths_added_since(entries: Mapping[str, bool], current: Iterable[str]) -> set[str]:
+    """Current paths without an entry. A saved file under a new case is no new file on Windows."""
+    saved_names = {os.path.normcase(path) for path, exists in entries.items() if exists}
+    return {p for p in current if p not in entries and os.path.normcase(p) not in saved_names}
+
+
+def _content_digest(path: Path) -> bytes:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").digest()
+
+
+def unsaved_paths(
+    root: Path, snapshot_dir: Path, metadata: Mapping[str, Any], new_paths: Iterable[str]
+) -> list[str]:
+    """Those of ``new_paths`` that may be older than the checkpoint, which saved no copy.
+
+    A file that git ignored at create time looks new once the rules change or it is added or
+    renamed. Kept is what the checkpoint recorded as ignored or as a nested repository, and
+    what has an older file time, unless it is a saved file under a new name. A checkpoint
+    without the record keeps every new path when an ignore file differs.
+    """
+    entries: dict[str, bool] = metadata["entries"]
+    saved = {path for path, exists in entries.items() if exists}
+    # Git also lists a staged file that is gone.
+    new_paths = {path for path in new_paths if os.path.lexists(root / path)}
+    ignored = metadata.get("ignored_paths")
+    nested = metadata.get("skipped_nested_repos")
+    known = {f"{item.rstrip('/')}/" for item in nested or [] if isinstance(item, str)}
+    if isinstance(ignored, list):
+        known.update(item for item in ignored if isinstance(item, str))
+    known = {os.path.normcase(item) for item in known}
+
+    def recorded(path: str) -> bool:
+        parents = PurePosixPath(path).parents
+        return any(os.path.normcase(name) in known for name in (path, *(f"{p}/" for p in parents)))
+
+    def content(path: Path) -> str | bytes | None:  # never reads through a link
+        if path.is_symlink():
+            return os.readlink(path)
+        return _content_digest(path) if path.is_file() else None
+
+    rules = [p for p in {*entries, *new_paths} if p.split("/")[-1] == ".gitignore"]
+    if not isinstance(ignored, list) and any(
+        content(root / p) != content(snapshot_dir / p) for p in rules
+    ):
+        kept = new_paths
+    else:
+        time_known, created, raw_time = _created_at_sort_key(str(metadata.get("created_at")))
+        # A native checkpoint stores whole seconds.
+        created = created + raw_time.isdigit() if time_known else math.inf
+        missing: dict[int, list[Path]] = defaultdict(list)
+        for path in saved:
+            copy = snapshot_dir / path
+            if not os.path.lexists(root / path) and copy.is_file() and not copy.is_symlink():
+                missing[copy.stat().st_size].append(copy)
+        digests: dict[int, set[bytes]] = {}
+
+        def older(path: str) -> bool:
+            info = (root / path).lstat()
+            if min(info.st_mtime, info.st_ctime) >= created:  # Windows: st_ctime is the creation
+                return False
+            size = info.st_size
+            if size not in missing or not stat.S_ISREG(info.st_mode):
+                return True
+            if size not in digests:
+                digests[size] = {_content_digest(copy) for copy in missing[size]}
+            return _content_digest(root / path) not in digests[size]
+
+        kept = {path for path in new_paths if recorded(path) or older(path)}
+    folders = {os.path.normcase(str(p)) for path in saved for p in PurePosixPath(path).parents}
+    for path in kept:
+        if os.path.normcase(path) in folders:
+            raise FileExistsError(
+                f"undo needs the folder {path!r}, but a file has that name now and this "
+                "checkpoint did not save it; move the file and try again. No files were modified."
+            )
+    return sorted(kept)
 
 
 def validate_scoped_paths(
