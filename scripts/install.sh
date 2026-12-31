@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 
 set -e; INSTALL_DONE=0; trap '[ $? -ne 0 ] || [ $INSTALL_DONE = 1 ] || exit 1' EXIT
+# tg trusts no key below a folder that others can write, and this script may create ~/.local.
+umask "$(printf '%04o' $((0$(umask) | 022)))"
 
 ORIGINAL_DIR="$(pwd)"
 PINNED_RELEASE_VERSION="2.1.39"

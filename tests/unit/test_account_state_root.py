@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -71,7 +72,45 @@ def test_a_refused_key_folder_is_named(
     monkeypatch.setattr(symbols_cache_auth, "_os_account_state_root", lambda: local / "state")
     session = session_store.open_session(str(checkout))
 
-    with pytest.raises(session_store.SessionStaleError, match="chmod go-w") as refused:
+    with pytest.raises(session_store.SessionStaleError, match="run `chmod go-w` on it") as refused:
         session_store.get_session(session.session_id, str(checkout))
 
     assert str(tmp_path / "home") in str(refused.value)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_a_key_folder_that_cannot_exist_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".local").write_text("a file in its place", encoding="utf-8")
+    monkeypatch.setattr(
+        symbols_cache_auth, "_os_account_state_root", lambda: tmp_path / ".local" / "state"
+    )
+
+    assert load_machine_key(tmp_path / "checkout") is None
+    hint = symbols_cache_auth.key_folder_hint()
+
+    assert "no usable folder" in hint
+    assert "chmod" not in hint
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+@pytest.mark.parametrize(
+    ("before", "after"), [("0002", "0022"), ("0022", "0022"), ("0077", "0077")]
+)
+def test_the_installer_creates_no_folder_that_others_can_write(before: str, after: str) -> None:
+    script = Path(__file__).parents[2] / "scripts" / "install.sh"
+    lines = script.read_text(encoding="utf-8").splitlines()
+    (setting,) = [line for line in lines if line.startswith("umask ")]
+    assert lines.index(setting) < next(i for i, x in enumerate(lines) if "mkdir" in x)
+
+    result = subprocess.run(
+        [shutil.which("bash") or "/bin/bash", "-c", f"umask {before}\n{setting}\numask"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=True,
+    )
+
+    assert result.stdout.strip() == after
