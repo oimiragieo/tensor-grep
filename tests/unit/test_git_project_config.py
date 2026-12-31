@@ -592,3 +592,65 @@ def test_the_check_gets_only_the_time_that_is_left(
 
     assert limits
     assert max(limits) <= 20
+
+
+@pytest.mark.parametrize("ending", ["deadline", "git timeout"])
+def test_an_unfinished_check_is_not_remembered_as_passed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    repo = _repo(tmp_path / "r")
+    monkeypatch.setattr(git_project_config, "_is_repository", lambda repo: False)  # "cannot tell"
+    clock = [0.0]
+
+    def slow(command: Any, *args: Any, **kwargs: Any) -> Any:
+        if "ls-files" in command:
+            clock[0] = 100.0
+            raise subprocess.TimeoutExpired(command, 1)
+        return _REAL_RUN(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    if ending == "deadline":
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    with pytest.raises(OSError, match=REFUSED):
+        dig.git_executable(
+            repo, "status", deadline_monotonic=50.0 if ending == "deadline" else None
+        )
+
+    assert not [key for key in git_project_config._checked if repo in key[1]]
+
+
+@pytest.mark.parametrize("content", ["alternates", "includes"])
+def test_long_lists_stop_at_the_deadline(tmp_path: Path, content: str) -> None:
+    repo = _repo(tmp_path / "r")
+    if content == "alternates":
+        listing = repo / ".git" / "objects" / "info" / "alternates"
+        listing.write_bytes(b"x\n" * 2_000_000)
+    else:
+        _append(repo / ".git" / "config", b"[include]\n" + b"\tpath = same\n" * 300_000)
+
+    start = time.monotonic()
+    with pytest.raises(OSError, match="deadline passed"):
+        dig.git_executable(repo, "rev-parse", deadline_monotonic=start + 1.5)
+    assert time.monotonic() - start < 6
+
+
+@pytest.mark.skipif(os.name == "nt", reason="/dev/null is a file only outside Windows")
+@pytest.mark.parametrize("name", ["config.worktree", "objects/info/alternates"])
+def test_a_link_to_dev_null_is_an_empty_file(tmp_path: Path, name: str) -> None:
+    repo = _repo(tmp_path / "r")
+    planted = repo / ".git" / name
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.symlink_to(os.devnull)
+
+    assert dig.git_executable(repo, "status")
+
+
+def test_codemap_calls_an_expired_deadline_a_deadline(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "r")
+    (repo / "a.py").write_text("def a():\n    pass\n", encoding="utf-8")
+
+    built = codemap.build_codemap(
+        repo, out=tmp_path / "out", dry_run=True, deadline_seconds=0.000001
+    )
+
+    assert built["partial_reason"] == "deadline"

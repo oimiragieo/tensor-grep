@@ -1155,11 +1155,12 @@ def _build_codemap_locked(
     )
 
     # A refused git leaves untracked files in the map, so say so.
-    git_refusal = None
+    git_refusal, late = None, False
     try:
         git_cmd("-C", str(root), "ls-files", deadline_monotonic=deadline_monotonic)
     except GitRefused as exc:
-        git_refusal = str(exc)
+        late = deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+        git_refusal = None if late else str(exc)
 
     raw_universe = sorted(set(rm.get("files", [])) | set(rm.get("tests", [])))
     universe = _filter_ignore(raw_universe, root, tuple(normalized_ignore))
@@ -1201,7 +1202,7 @@ def _build_codemap_locked(
     # build_repo_map's own --deadline cutoff signal (capability P0-6): a fired deadline sets rm["partial"]
     # (never present -- not False -- when no deadline was supplied), which is DISTINCT from
     # scan_limit's file-COUNT cap (task #384-#395 deadline program parity with callers/refs/impact).
-    deadline_hit = bool(rm.get("partial"))
+    deadline_hit = bool(rm.get("partial")) or late
     self_verify_ok = _self_verify_universe_coverage(universe, folders)
     # Task #284: `build_repo_map` has emitted `rm["unreadable_paths"]` ({"count", "sample"}) since
     # #276 slice 1 (c0c3404), and `tg orient` already consumes it -- codemap simply ignored it, so

@@ -727,7 +727,7 @@
     "identity": "cli/git_project_config.py:_Inspection.output:subprocess.run:2a39fa3110c8884d67a59a56ccb8b585142f8a07f6ed5a03a90d4fe69f1ba84c:0",
     "path": "cli/git_project_config.py",
     "function": "_Inspection.output",
-    "line": 218,
+    "line": 232,
     "column": 19,
     "target": "subprocess.run",
     "policy": "bytes-protocol",
@@ -741,7 +741,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "2a39fa3110c8884d67a59a56ccb8b585142f8a07f6ed5a03a90d4fe69f1ba84c",
-    "producer_fingerprint": "942e9914733a7d7def93363ab117e0d47879915e18b9f568cc399cc5f4909af7"
+    "producer_fingerprint": "da9a8f27df5046fe1bbd94f9922dfeb98e9a44d6fb27171d9656aa23db173f14"
   },
   {
     "identity": "cli/lsp_provider_setup.py:_run_checked:subprocess.run:4917d9838c57f3300e6de0e0a898dd7bec3945a9c45c4390fe76e59a04b0493b:0",

@@ -19,13 +19,11 @@ import os
 import re
 import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import cast
 
-from tensor_grep.cli.subprocess_policy import (
-    configured_git_timeout_seconds,
-    deadline_capped_timeout_seconds,
-)
+from tensor_grep.cli.subprocess_policy import configured_git_timeout_seconds
 from tensor_grep.io.project_path import join_project_path
 
 _PINS = (
@@ -71,6 +69,10 @@ class GitRefused(OSError):
     """git was not started; the message says why."""
 
 
+class _Unfinished(GitRefused):
+    """The check itself did not end, so it says nothing about the project."""
+
+
 # (git, repositories) -> (stamps of everything the check looked at, verdict)
 _checked: dict[tuple[object, ...], tuple[dict[Path, object], str | None]] = {}
 
@@ -108,7 +110,10 @@ def _link(path: Path) -> str | None:
 
 def _read(path: Path) -> bytes:
     """The content of ``path``, which the project controls: never waits and never reads on."""
-    if stat.S_ISREG(os.stat(path).st_mode):  # opening a device can already do something
+    found = os.stat(path)
+    if stat.S_ISCHR(found.st_mode) and os.path.samestat(found, os.stat(os.devnull)):
+        return b""
+    if stat.S_ISREG(found.st_mode):  # opening a device can already do something
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
         with os.fdopen(os.open(path, flags), "rb") as handle:
             if stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
@@ -173,14 +178,26 @@ def _is_repository(repo: Path) -> bool:
 class _Inspection:
     def __init__(self, git: str, env: dict[str, str], deadline_monotonic: float | None) -> None:
         self.git = git
-        self.deadline_monotonic = deadline_monotonic
+        # The whole check gets no more than one git command would.
+        limit = time.monotonic() + configured_git_timeout_seconds()
+        self.deadline_monotonic = min(
+            limit, limit if deadline_monotonic is None else deadline_monotonic
+        )
         self.env = pinned_env(env)
         self.stamps: dict[Path, object] = {}
         self.program: str | None = None
         self.configs: set[Path] = set()
         self.stores: set[Path] = set()
 
+    def in_time(self) -> float:
+        """The seconds left; the project decides how much there is to check."""
+        left = self.deadline_monotonic - time.monotonic()
+        if left <= 0:
+            raise _Unfinished("git was not started: the deadline passed during its settings check")
+        return left
+
     def exists(self, path: Path, *, index: bool = False) -> bool:
+        self.in_time()
         hop = path
         for _ in range(10):  # each link of a chain is checked before anything follows it
             target = _link(hop)
@@ -193,6 +210,7 @@ class _Inspection:
         return os.path.lexists(path)
 
     def local(self, base: Path, value: str, source: Path, *, other_drive: bool = False) -> Path:
+        self.in_time()
         found = join_project_path(base, value, other_drive=other_drive)
         if found is None:
             raise GitRefused(
@@ -209,11 +227,7 @@ class _Inspection:
             raise GitRefused(f"git was not started: cannot read {path}: {exc}") from exc
 
     def output(self, cwd: Path, *args: str) -> bytes:
-        timeout = deadline_capped_timeout_seconds(
-            configured_git_timeout_seconds(), deadline_monotonic=self.deadline_monotonic
-        )
-        if timeout is None:
-            raise GitRefused("git was not started: the deadline passed during its settings check")
+        timeout = self.in_time()
         try:
             done = subprocess.run(
                 [self.git, *args],
@@ -225,7 +239,8 @@ class _Inspection:
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise GitRefused(f"git was not started: its settings check failed: {exc}") from exc
+            self.in_time()
+            raise _Unfinished(f"git was not started: its settings check failed: {exc}") from exc
         if done.returncode != 0:
             detail = done.stderr.decode("utf-8", errors="replace").strip()
             raise GitRefused(f"git was not started: its settings check failed: {detail}")
@@ -319,6 +334,8 @@ class _Inspection:
         self.exists(git_dir / "index", index=True)
         try:
             listed = self.output(repo, f"--git-dir={git_dir}", "ls-files", "--stage", "-z")
+        except _Unfinished:
+            raise
         except GitRefused:
             if _is_repository(repo):
                 raise
@@ -369,12 +386,14 @@ def inspect_project(
     key = (git, *chains)
     # One check serves a whole command; a change to anything it looked at repeats it.
     cached = _checked.get(key)
-    if cached and all(_unchanged(path, stamp) for path, stamp in cached[0].items()):
-        return None, cached[1]
     inspection = _Inspection(git, env, deadline_monotonic)
     seen: dict[Path, tuple[list[Path], str | None]] = {}
     program = None
     try:
+        if cached and all(
+            inspection.in_time() and _unchanged(path, stamp) for path, stamp in cached[0].items()
+        ):
+            return None, cached[1]
         for tops in chains:
             counts = True
             for top in tops:
