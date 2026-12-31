@@ -1123,9 +1123,9 @@ def test_batch_exchanges_honour_the_overall_deadline(
 
     monkeypatch.setattr(dig, "spawn_git", counting_spawn)
     start = time.monotonic()
-    payload = build_diff_blast_radius(root=repo, staged=(mode == "staged"), deadline_seconds=1)
+    payload = build_diff_blast_radius(root=repo, staged=(mode == "staged"), deadline_seconds=3)
     elapsed = time.monotonic() - start
-    assert elapsed < 9, f"deadline 1s but the run took {elapsed:.1f}s"
+    assert elapsed < 9, f"deadline 3s but the run took {elapsed:.1f}s"
     assert payload["partial"] is True
     reasons = {e["reason"] for e in payload["not_analyzed_paths"]}
     assert reasons == {"deadline_exceeded"}
