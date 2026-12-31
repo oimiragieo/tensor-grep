@@ -10,6 +10,7 @@ import pytest
 
 from tensor_grep.cli import lsp_external_provider as external_provider
 from tensor_grep.cli import lsp_provider_setup as provider_setup
+from tensor_grep.cli import rustup_proxy
 from tensor_grep.cli.navigation import lsp_hints
 
 
@@ -428,6 +429,18 @@ def test_custom_toolchain_path_and_empty_legacy_file_do_not_fall_through(
     )
     assert legacy_inspection["available"] is True
     assert legacy_inspection["command_source"] == "path"
+
+
+def test_rustup_settings_rewritten_at_the_same_size_and_time_are_read_again(
+    tmp_path: Path,
+) -> None:
+    settings = tmp_path / "settings.toml"
+    settings.write_text('default_toolchain = "one"\n', encoding="utf-8")
+    before = settings.stat()
+    assert rustup_proxy._load_rustup_settings(settings) == {"default_toolchain": "one"}
+    settings.write_text('default_toolchain = "two"\n', encoding="utf-8")
+    os.utime(settings, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert rustup_proxy._load_rustup_settings(settings) == {"default_toolchain": "two"}
 
 
 def test_same_dir_override_beats_rust_toolchain_toml_and_child_file_beats_parent_override(
