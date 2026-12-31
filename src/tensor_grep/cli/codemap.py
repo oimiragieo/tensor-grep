@@ -577,14 +577,15 @@ def _tracked_file_set(
     remains; an already-expired budget skips the git call entirely (same `None` degrade the
     caller already handles for every other git-unavailable reason). `None` (the default, every
     pre-existing caller) is a byte-identical no-op."""
-    timeout_seconds = deadline_capped_timeout_seconds(
-        configured_git_timeout_seconds(), deadline_monotonic=deadline_monotonic
-    )
-    if timeout_seconds is None:
-        return None
     try:
+        command = git_cmd("-C", str(root), "ls-files", "-z", deadline_monotonic=deadline_monotonic)
+        timeout_seconds = deadline_capped_timeout_seconds(  # after the check of the project
+            configured_git_timeout_seconds(), deadline_monotonic=deadline_monotonic
+        )
+        if timeout_seconds is None:
+            return None
         result = run_subprocess(
-            git_cmd("-C", str(root), "ls-files", "-z"),
+            command,
             env=git_env(),
             timeout_seconds=timeout_seconds,
             capture_output=True,
@@ -1156,7 +1157,7 @@ def _build_codemap_locked(
     # A refused git leaves untracked files in the map, so say so.
     git_refusal = None
     try:
-        git_cmd("-C", str(root), "ls-files")
+        git_cmd("-C", str(root), "ls-files", deadline_monotonic=deadline_monotonic)
     except GitRefused as exc:
         git_refusal = str(exc)
 

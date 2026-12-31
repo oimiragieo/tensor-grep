@@ -939,9 +939,9 @@ def _count_content_spawns(monkeypatch: Any) -> list[list[str]]:
     real_spawn = getattr(dig, "spawn_git", None)
     if real_spawn is not None:
 
-        def spawn_spy(root: Path, args: list[str]) -> Any:
+        def spawn_spy(root: Path, args: list[str], **options: Any) -> Any:
             spawned.append(list(args))
-            return real_spawn(root, args)
+            return real_spawn(root, args, **options)
 
         monkeypatch.setattr(dig, "spawn_git", spawn_spy)
     return spawned
@@ -978,8 +978,8 @@ def test_batch_session_is_closed_after_the_run(tmp_path: Path, monkeypatch: Any)
     procs: list[Any] = []
     real_spawn = dig.spawn_git
 
-    def tracking(root: Path, args: list[str]) -> Any:
-        proc = real_spawn(root, args)
+    def tracking(root: Path, args: list[str], **options: Any) -> Any:
+        proc = real_spawn(root, args, **options)
         procs.append(proc)
         return proc
 
@@ -1117,7 +1117,7 @@ def test_batch_exchanges_honour_the_overall_deadline(
     monkeypatch.setenv("TG_GIT_TIMEOUT_SECONDS", "4")  # old code: 5 exchanges x 4s
     spawns: list[str] = []
 
-    def counting_spawn(root: Path, args: list[str]) -> Any:
+    def counting_spawn(root: Path, args: list[str], **options: Any) -> Any:
         spawns.append(args[0])
         return _HangingProc.spawn(root, args)
 

@@ -104,7 +104,9 @@ def _reads_no_worktree(args: tuple[str, ...]) -> bool:
     return bool(rest) and rest[0] in _NO_WORKTREE_COMMANDS and _WORKTREE_OPTIONS.isdisjoint(rest)
 
 
-def git_executable(root: str | Path | None = None, *args: str) -> str:
+def git_executable(
+    root: str | Path | None = None, *args: str, deadline_monotonic: float | None = None
+) -> str:
     """The git to spawn against ``root``: see ``apply_policy.resolve_git``.
 
     With none to run this is an absolute path that does not exist, so the spawn raises
@@ -119,7 +121,9 @@ def git_executable(root: str | Path | None = None, *args: str) -> str:
     found, notice = resolve_git(root)
     if found is not None:
         if root is not None:
-            stop, no_worktree = inspect_project(found, root, git_env())
+            stop, no_worktree = inspect_project(
+                found, root, git_env(), deadline_monotonic=deadline_monotonic
+            )
             reason = stop or (None if _reads_no_worktree(args) else no_worktree)
             if reason:
                 _LOGGER.warning(reason)
@@ -139,11 +143,13 @@ def git_failure(root: str | Path, exc: BaseException) -> str:
     return resolve_git(root)[1] or str(exc)
 
 
-def git_cmd(*args: str, root: str | Path | None = None) -> list[str]:
+def git_cmd(
+    *args: str, root: str | Path | None = None, deadline_monotonic: float | None = None
+) -> list[str]:
     if root is None and "-C" in args:
         root = args[args.index("-C") + 1]
     return [
-        git_executable(root, *args),
+        git_executable(root, *args, deadline_monotonic=deadline_monotonic),
         "-c",
         "core.quotepath=false",
         "-c",
@@ -152,10 +158,12 @@ def git_cmd(*args: str, root: str | Path | None = None) -> list[str]:
     ]
 
 
-def spawn_git(root: Path, args: list[str]) -> subprocess.Popen[bytes]:
+def spawn_git(
+    root: Path, args: list[str], *, deadline_monotonic: float | None = None
+) -> subprocess.Popen[bytes]:
     """Start ONE long-lived git process (hardened -c pins and env) that answers line requests."""
     return subprocess.Popen(
-        git_cmd(*args, root=root),
+        git_cmd(*args, root=root, deadline_monotonic=deadline_monotonic),
         cwd=str(root),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -265,21 +273,23 @@ class _GitBatch:
             raise BlobDeadline("overall deadline exceeded")
         if self.proc is None or self.proc.poll() is not None:
             self.close()
-            self.proc = spawn_git(self.root, self.args)
+            self.proc = spawn_git(self.root, self.args, deadline_monotonic=self.deadline_monotonic)
         return self.proc
 
     def exchange(self, request: str, read_reply: Callable[[IO[bytes]], Any]) -> Any:
         # Every wait is capped by the REMAINING deadline, not the full git timeout: the watchdog
         # below is the only thing that can interrupt a blocked pipe read.
-        timeout = deadline_capped_timeout_seconds(
+        try:
+            proc = self._ensure()
+        except OSError as exc:
+            if self._expired():
+                raise BlobDeadline("overall deadline exceeded") from exc
+            raise BlobUnavailable(str(exc)) from exc
+        timeout = deadline_capped_timeout_seconds(  # after _ensure, which takes its share
             configured_git_timeout_seconds(), deadline_monotonic=self.deadline_monotonic
         )
         if timeout is None:
             raise BlobDeadline("overall deadline exceeded")
-        try:
-            proc = self._ensure()
-        except OSError as exc:
-            raise BlobUnavailable(str(exc)) from exc
         timer = threading.Timer(timeout, proc.kill)
         timer.start()
         try:

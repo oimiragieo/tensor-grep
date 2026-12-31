@@ -621,7 +621,10 @@ def _run_git_rev_parse(
     if timeout is None:
         raise DiffError("deadline_exceeded")
     try:
-        cmd = _dig.git_cmd("rev-parse", *args, root=root)
+        cmd = _dig.git_cmd("rev-parse", *args, root=root, deadline_monotonic=deadline_monotonic)
+        timeout = deadline_capped_timeout_seconds(timeout, deadline_monotonic=deadline_monotonic)
+        if timeout is None:  # the check of the project used it up
+            raise subprocess.TimeoutExpired(cmd, 0)
         return run_subprocess(
             cmd,
             cwd=str(root),
@@ -668,9 +671,10 @@ def extract_diff_hunks_from_git(
     Raises DiffError (never returns an empty dict) when git cannot produce the diff.
     """
     try:
-        _dig.git_executable(root)  # a refusal is reported like a failed diff
-    except OSError as exc:
-        raise DiffError("git_diff_failed", str(exc)) from exc
+        _dig.git_executable(root, deadline_monotonic=deadline_monotonic)
+    except OSError as exc:  # a refusal is reported like a failed diff
+        late = deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+        raise DiffError("deadline_exceeded" if late else "git_diff_failed", str(exc)) from exc
     cmd = [
         # core.fsmonitor=false: a repo-local .git/config (e.g. from an extracted archive) must not
         # get to run an fsmonitor hook during our read (council round 3, defence in depth).
@@ -678,7 +682,7 @@ def extract_diff_hunks_from_git(
         # reporting the old path as deleted and the whole new file as changed, where main reports
         # nothing. The opposite is also pinned (--find-renames below): diff.renames=false in a
         # user's config would produce exactly that delete-all + add-all for a pure rename.
-        *_dig.git_cmd(root=root),
+        *_dig.git_cmd(root=root, deadline_monotonic=deadline_monotonic),
         # Keeps diff from rewriting the index, which would run a post-index-change hook.
         # Output matches only in PATCH format: never switch this call to --name-only or --raw.
         "-c",
@@ -710,11 +714,10 @@ def extract_diff_hunks_from_git(
     if ref is not None:
         cmd += ["--end-of-options", _validate_ref(ref), "--"]
 
-    base_timeout = configured_git_timeout_seconds()
-    timeout = deadline_capped_timeout_seconds(base_timeout, deadline_monotonic=deadline_monotonic)
+    limit = configured_git_timeout_seconds()
+    timeout = deadline_capped_timeout_seconds(limit, deadline_monotonic=deadline_monotonic)
     if timeout is None:
         raise DiffError("deadline_exceeded")
-
     try:
         proc = run_subprocess(
             cmd,

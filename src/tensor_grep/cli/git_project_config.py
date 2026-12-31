@@ -22,7 +22,10 @@ import subprocess
 from pathlib import Path
 from typing import cast
 
-from tensor_grep.cli.subprocess_policy import configured_git_timeout_seconds
+from tensor_grep.cli.subprocess_policy import (
+    configured_git_timeout_seconds,
+    deadline_capped_timeout_seconds,
+)
 from tensor_grep.io.project_path import join_project_path
 
 _PINS = (
@@ -60,6 +63,7 @@ _PATH_KEYS = frozenset({
 # Config files and alternates of one repository; then repositories (submodules) altogether.
 _LIMIT = 100
 _REPOSITORIES = 1000
+_MAX_BYTES = 16 * 1024 * 1024  # one file of git's own settings
 _HEAD = re.compile(rb"ref:\s*refs/|[0-9a-fA-F]{40}")
 
 
@@ -102,6 +106,21 @@ def _link(path: Path) -> str | None:
         return None
 
 
+def _read(path: Path) -> bytes:
+    """The content of ``path``, which the project controls: never waits and never reads on."""
+    if stat.S_ISREG(os.stat(path).st_mode):  # opening a device can already do something
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            if stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                data = handle.read(_MAX_BYTES + 1)
+                if len(data) > _MAX_BYTES:
+                    raise GitRefused(
+                        f"git was not started: {path} is larger than {_MAX_BYTES} bytes"
+                    )
+                return data
+    raise GitRefused(f"git was not started: {path} is not an ordinary file")
+
+
 def _stamp(path: Path, *, index: bool = False) -> object:
     """What ``path`` holds now: the content of a file, links followed."""
     link = _link(path)
@@ -112,18 +131,23 @@ def _stamp(path: Path, *, index: bool = False) -> object:
         # The index can be large, and a change to it only adds or removes submodules.
         if index:
             return link, "index", found.st_mtime_ns, found.st_size, found.st_ino
-        return link, hashlib.sha256(path.read_bytes()).digest()
+        return link, hashlib.sha256(_read(path)).digest()
+    except GitRefused:
+        raise
     except OSError:
         return link, None
 
 
 def _unchanged(path: Path, stamp: object) -> bool:
     # A link that now leads elsewhere is not followed to compare it.
-    return (
-        isinstance(stamp, tuple)
-        and _link(path) == stamp[0]
-        and _stamp(path, index=stamp[1] == "index") == stamp
-    )
+    try:
+        return (
+            isinstance(stamp, tuple)
+            and _link(path) == stamp[0]
+            and _stamp(path, index=stamp[1] == "index") == stamp
+        )
+    except GitRefused:
+        return False
 
 
 def _is_repository(repo: Path) -> bool:
@@ -131,14 +155,14 @@ def _is_repository(repo: Path) -> bool:
     git_dir = repo / ".git"
     try:
         if git_dir.is_file():
-            git_dir = repo / git_dir.read_text(encoding="utf-8").removeprefix("gitdir:").strip()
+            git_dir = repo / _read(git_dir).decode("utf-8").removeprefix("gitdir:").strip()
         common = git_dir
         if (git_dir / "commondir").is_file():
-            common = git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()
+            common = git_dir / _read(git_dir / "commondir").decode("utf-8").strip()
         head = git_dir / "HEAD"
         return (
             _link(head) is None
-            and _HEAD.match(head.read_bytes()[:255]) is not None
+            and _HEAD.match(_read(head)[:255]) is not None
             and (common / "objects").is_dir()
             and (common / "refs").is_dir()
         )
@@ -147,8 +171,9 @@ def _is_repository(repo: Path) -> bool:
 
 
 class _Inspection:
-    def __init__(self, git: str, env: dict[str, str]) -> None:
+    def __init__(self, git: str, env: dict[str, str], deadline_monotonic: float | None) -> None:
         self.git = git
+        self.deadline_monotonic = deadline_monotonic
         self.env = pinned_env(env)
         self.stamps: dict[Path, object] = {}
         self.program: str | None = None
@@ -177,11 +202,18 @@ class _Inspection:
 
     def text(self, path: Path) -> str:
         try:
-            return path.read_bytes().decode("utf-8")
+            return _read(path).decode("utf-8")
+        except GitRefused:
+            raise
         except (OSError, UnicodeDecodeError) as exc:
             raise GitRefused(f"git was not started: cannot read {path}: {exc}") from exc
 
     def output(self, cwd: Path, *args: str) -> bytes:
+        timeout = deadline_capped_timeout_seconds(
+            configured_git_timeout_seconds(), deadline_monotonic=self.deadline_monotonic
+        )
+        if timeout is None:
+            raise GitRefused("git was not started: the deadline passed during its settings check")
         try:
             done = subprocess.run(
                 [self.git, *args],
@@ -189,7 +221,7 @@ class _Inspection:
                 env=self.env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                timeout=configured_git_timeout_seconds(),
+                timeout=timeout,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -314,7 +346,11 @@ def _program(config: Path, key: str) -> str:
 
 
 def inspect_project(
-    git: str, root: str | Path, env: dict[str, str]
+    git: str,
+    root: str | Path,
+    env: dict[str, str],
+    *,
+    deadline_monotonic: float | None = None,
 ) -> tuple[str | None, str | None]:
     """``(why git must not start, why it must not read the working tree)`` for ``root``.
 
@@ -335,7 +371,7 @@ def inspect_project(
     cached = _checked.get(key)
     if cached and all(_unchanged(path, stamp) for path, stamp in cached[0].items()):
         return None, cached[1]
-    inspection = _Inspection(git, env)
+    inspection = _Inspection(git, env, deadline_monotonic)
     seen: dict[Path, tuple[list[Path], str | None]] = {}
     program = None
     try:

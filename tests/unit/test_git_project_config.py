@@ -5,6 +5,8 @@ import json
 import os
 import shutil
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,9 +16,11 @@ from typer.testing import CliRunner
 
 from tensor_grep.cli import (
     checkpoint_store,
+    codemap,
     diff_impact,
     dogfood,
     evidence_receipt,
+    git_project_config,
     ledger_revision,
     predictive_test_selector,
 )
@@ -497,3 +501,94 @@ def test_prepare_cochanges_use_git_unless_refused(tmp_path: Path) -> None:
     shutil.rmtree(repo / ".tg_cache", ignore_errors=True)
     if os.name == "nt":
         assert history(repo, repo / "a.txt") == set()
+
+
+def _in_time(call: Callable[[], Any]) -> str:
+    """What ``call`` says; fails when it is still busy after ten seconds."""
+    said: list[str] = []
+
+    def run() -> None:
+        try:
+            said.append(str(call()))
+        except Exception as exc:
+            said.append(f"raised {exc}")
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(10)
+    assert said, "still reading"
+    return said[0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs named pipes and /dev/zero")
+@pytest.mark.parametrize("name", ["config", "HEAD", "commondir", "objects/info/alternates"])
+@pytest.mark.parametrize("kind", ["pipe", "endless"])
+def test_a_special_file_refuses_instead_of_hanging(tmp_path: Path, name: str, kind: str) -> None:
+    repo = _repo(tmp_path / "r")
+    dig.git_executable(repo, "rev-parse")  # remembered: the repeated check must not hang either
+    planted = repo / ".git" / name
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.unlink(missing_ok=True)
+    if kind == "pipe":
+        os.mkfifo(planted)
+    else:
+        planted.symlink_to("/dev/zero")
+
+    assert REFUSED in _in_time(lambda: dig.git_executable(repo, "rev-parse"))
+
+
+def test_a_huge_settings_file_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo(tmp_path / "r")
+    monkeypatch.setattr(git_project_config, "_MAX_BYTES", 1000)
+    _append(repo / ".git" / "config", b"# " + b"x" * 1000 + b"\n")
+
+    with pytest.raises(OSError, match="larger than"):
+        dig.git_executable(repo, "rev-parse")
+
+
+def test_an_expired_deadline_starts_no_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path / "r")
+    started: list[Any] = []
+    monkeypatch.setattr(subprocess, "run", lambda command, *a, **k: started.append(command))
+    past = time.monotonic() - 1
+
+    with pytest.raises(diff_impact.DiffError) as refused:
+        diff_impact.extract_diff_hunks_from_git(root=repo, deadline_monotonic=past)
+    assert refused.value.reason == "deadline_exceeded"
+    assert "deadline" in str(
+        evidence_receipt._repo_revision_identity(repo, deadline_monotonic=past)
+    )
+    assert codemap._tracked_file_set(repo, deadline_monotonic=past) is None
+    assert started == []
+
+
+@pytest.mark.parametrize("caller", ["diff", "evidence", "ledger", "codemap", "blobs"])
+def test_the_check_gets_only_the_time_that_is_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller: str
+) -> None:
+    repo = _repo(tmp_path / "r")
+    limits: list[float] = []
+
+    def record(command: Any, *args: Any, **kwargs: Any) -> Any:
+        if "--list" in command or "--stage" in command:
+            limits.append(kwargs["timeout"])
+        return _REAL_RUN(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    soon = time.monotonic() + 20
+    if caller == "diff":
+        diff_impact.extract_diff_hunks_from_git(root=repo, deadline_monotonic=soon)
+    elif caller == "evidence":
+        evidence_receipt._repo_revision_identity(repo, deadline_monotonic=soon)
+    elif caller == "ledger":
+        ledger_revision._capture_revision_identity(repo, exclude_prefixes=(), timeout_seconds=20)
+    elif caller == "codemap":
+        codemap._tracked_file_set(repo, deadline_monotonic=soon)
+    else:
+        with dig.content_sessions(repo, soon) as sessions:
+            sessions.cat()._ensure()
+
+    assert limits
+    assert max(limits) <= 20

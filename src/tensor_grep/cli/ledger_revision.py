@@ -216,9 +216,9 @@ def _run_git_bytes(
     )
 
 
-def _git(root: Path, command: str) -> str:
+def _git(root: Path, command: str, deadline_monotonic: float | None) -> str:
     try:
-        return git_executable(root, command)
+        return git_executable(root, command, deadline_monotonic=deadline_monotonic)
     except GitRefused as exc:
         raise _UnavailableError(str(exc)) from exc
 
@@ -357,7 +357,7 @@ def _collect_staged_records(
     records: list[tuple[str, str, str, str]] = []
     for batch in batches:
         args = [
-            _git(toplevel, "ls-files"),
+            _git(toplevel, "ls-files", deadline_monotonic),
             "--no-optional-locks",
             "-c",
             "core.fsmonitor=false",
@@ -865,7 +865,7 @@ def _check_no_suppressed_index_entries(
     timeout_seconds: float,
 ) -> None:
     args = [
-        _git(toplevel, "ls-files"),
+        _git(toplevel, "ls-files", deadline_monotonic),
         "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",
@@ -908,7 +908,7 @@ def _capture_revision_identity(
     deadline_monotonic = time.monotonic() + timeout_seconds
     commit_out = _run_git_checked(
         [
-            _git(root, "rev-parse"),
+            _git(root, "rev-parse", deadline_monotonic),
             "--no-optional-locks",
             "-C",
             str(root),
@@ -929,7 +929,7 @@ def _capture_revision_identity(
         raise _UnavailableError("git rev-parse HEAD returned no output")
     top_out = _run_git_checked(
         [
-            _git(root, "rev-parse"),
+            _git(root, "rev-parse", deadline_monotonic),
             "--no-optional-locks",
             "-C",
             str(root),
@@ -950,7 +950,7 @@ def _capture_revision_identity(
     toplevel = Path(os.fsdecode(raw_top))
     in_repo = [norm for p in exclude_prefixes if (norm := _normalize_exclude_prefix(p)) is not None]
     status_args = [
-        _git(toplevel, "status"),
+        _git(toplevel, "status", deadline_monotonic),
         "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",
