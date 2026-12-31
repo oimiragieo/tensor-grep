@@ -1025,7 +1025,8 @@ def resolve_symbol_location_and_span(
     | None = None,
 ) -> tuple[Location, tuple[int, int] | None]:
     """Refine *fallback* to an identifier-precise ``Location`` and codepoint span."""
-    name = str(entry.get("name", ""))
+    alias = entry.get("alias")  # what this line calls the symbol after `import ... as`
+    name = str(alias or entry.get("name", ""))
     if not name:
         return fallback, None
     explicit = entry_explicit_col_span(entry, name)
@@ -1037,7 +1038,7 @@ def resolve_symbol_location_and_span(
         return fallback, explicit
     line_text = lines[line_idx]
     cp_span: tuple[int, int] | None = explicit
-    if cp_span is None and ast_spans is not None:
+    if cp_span is None and ast_spans is not None and not alias:
         def_spans, ref_spans = ast_spans
         if is_definition:
             spans = def_spans.get(line_idx)

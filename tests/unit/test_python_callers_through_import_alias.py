@@ -6,8 +6,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from lsprotocol.types import Location, Position, Range
 
 from tensor_grep.cli import repo_map
+from tensor_grep.cli.lsp_position_encoding import resolve_symbol_location_and_span
+from tensor_grep.cli.lsp_rename_python import ConfinedDocument, plan_python_workspace_rename
 
 
 def _rows(tmp_path: Path, source: str, symbol: str = "work") -> tuple[list[Any], list[Any]]:
@@ -38,10 +41,41 @@ def test_a_type_through_the_alias_is_found(tmp_path: Path) -> None:
         "def f():\n    from lib import work as w\n    w()\n\ndef g():\n    w()\n",
         "from lib import work as w\nw()\n\n\ndef g(w):\n    w()\n",
         "from lib import work as w\nx = 1\nw()\ng = lambda w: w()\n",
+        "from lib import work as w\nw()\n\ndef g():\n    w = print\n    w()\n",
+        "from lib import work as w\nw()\n\ndef g():\n    from os import sep as w\n    w()\n",
+        "from lib import work as w\nw()\nx = [w() for w in y]\n",
+        "from lib import work as w\nw()\n\ndef g():\n    try:\n        pass\n"
+        "    except E as w:\n        w()\n",
+        "@w()\ndef f():\n    from lib import work as w\n    w()\n",
     ],
-    ids=["import inside another function", "parameter", "lambda parameter"],
+    ids=[
+        "import inside another function",
+        "parameter",
+        "lambda parameter",
+        "assignment",
+        "other import",
+        "comprehension",
+        "except",
+        "decorator outside the import",
+    ],
 )
 def test_the_same_name_elsewhere_is_not_the_alias(tmp_path: Path, source: str) -> None:
+    assert len(_rows(tmp_path, source)[1]) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from lib import work as w\n\ndef f(w=w()):\n    pass\n",
+        "from lib import work as w\n\n@w()\ndef f(w):\n    pass\n",
+        "from lib import work as w\n\ndef f(k=lambda w: 1):\n    w()\n",
+        "from lib import (\n    work  # why\n    as w,\n)\nw()\n",
+        "try:\n    from lib import work as w\nexcept ImportError:\n    w = None\nw()\n",
+        "from lib import work as w\nx = [w(i) for i in y]\n",
+    ],
+    ids=["default", "decorator", "nested lambda", "comment", "fallback", "comprehension"],
+)
+def test_the_alias_is_found_in(tmp_path: Path, source: str) -> None:
     assert len(_rows(tmp_path, source)[1]) == 1
 
 
@@ -57,3 +91,45 @@ def test_callers_lists_the_function_that_calls_the_alias(tmp_path: Path) -> None
     )
     payload = repo_map.build_symbol_callers("work", tmp_path)
     assert [(Path(c["file"]).name, c["line"]) for c in payload["callers"]] == [("use.py", 5)]
+
+
+def test_the_editor_position_of_a_reference_is_the_alias() -> None:
+    line = Range(start=Position(line=2, character=0), end=Position(line=2, character=8))
+    location, span = resolve_symbol_location_and_span(
+        {"name": "work", "alias": "w", "line": 3},
+        Location(uri="file:///repo/use.py", range=line),
+        text="from lib import work as w\n\nx = w(1)\n",
+        encoding="utf-16",
+        is_definition=False,
+        ast_spans=({}, {}),
+    )
+    assert span == (4, 5)
+    assert (location.range.start.character, location.range.end.character) == (4, 5)
+
+
+def test_a_rename_edits_the_import_and_leaves_the_alias(tmp_path: Path) -> None:
+    sources = {
+        "lib.py": "def work(x):\n    return x\n",
+        "use.py": "from lib import work as w\nfrom vendor.lib import *\nw(1)\n",
+    }
+    docs = {}
+    for name, text in sources.items():
+        path = tmp_path / name
+        path.write_text(text, encoding="utf-8")
+        docs[str(path)] = ConfinedDocument(path.resolve(), path.as_uri(), text)
+    use = str(tmp_path / "use.py")
+
+    plan = plan_python_workspace_rename(
+        workspace_root=tmp_path,
+        target_def_doc=docs[str(tmp_path / "lib.py")],
+        symbol="work",
+        candidate_docs=docs,
+        ref_entries_by_file={use: [{"name": "work", "alias": "w", "line": 3}]},
+        new_name="labour",
+    )
+
+    assert plan is not None
+    assert {Path(key).name: spans for key, spans in plan.items()} == {
+        "lib.py": {0: [(4, 8)]},
+        "use.py": {0: [(16, 20)]},
+    }
