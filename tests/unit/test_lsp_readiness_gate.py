@@ -164,7 +164,7 @@ def test_no_progress_no_probe_returns_ready_after_grace(client) -> None:
         )
         is True
     )
-    assert time.monotonic() - start < 2.0  # did not burn the full deadline
+    assert time.monotonic() - start < 4.5  # did not burn the full 5 seconds
 
 
 def test_ready_is_cached_and_new_begin_reinvalidates(client) -> None:

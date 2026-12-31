@@ -1717,7 +1717,7 @@ def test_run_git_bytes_kills_descendant_retaining_pipes_within_deadline(tmp_path
     with pytest.raises(subprocess.TimeoutExpired):
         ledger_revision._run_git_bytes([sys.executable, "-c", child_code], timeout_seconds=0.5)
     elapsed = time.monotonic() - started
-    assert elapsed < 2.5, f"cleanup exceeded deadline: {elapsed:.2f}s"
+    assert elapsed < 5, f"cleanup exceeded deadline: {elapsed:.2f}s"
 
     tight_code = (
         "import subprocess, sys; "

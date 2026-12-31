@@ -723,28 +723,28 @@ def _write_ambiguous_symbol_fixture(tmp_path: Path, *, padding_files: int) -> No
 
 
 def test_warm_call_site_evidence_respects_deadline_budget(tmp_path: Path, monkeypatch) -> None:
-    """Part (a): with the fix, a tight deadline bounds the ACTUAL wall clock of
-    `_collect_capsule_call_site_evidence_from_map`, not just the flags it returns. Deterministic --
-    no wall-clock racing against real scan cost: an artificial per-file delay is injected into
-    `_file_imports_symbol_from_definition` (the innermost call inside `_preferred_definition_files`'
-    own deadline-checked loop), so the fully-unbounded total (40 padding files x up to 2 definition
-    candidates x 0.01s <= 0.8s) is far larger than the budget, and the bounded total must stay close
-    to it instead. RED pre-fix: this call would raise TypeError (no such parameter existed) --
-    proving the seam itself, not just its timing, was previously absent."""
+    """Part (a): a tight deadline stops the scan inside
+    `_collect_capsule_call_site_evidence_from_map`, not just the flags it returns. Counted in
+    checked files, not seconds: each check takes at least 0.01s, so the 0.15s budget allows about
+    15 of them on any computer, and a slower one does fewer."""
     _write_ambiguous_symbol_fixture(tmp_path, padding_files=40)
     original = repo_map._file_imports_symbol_from_definition
 
+    checks = 0
+
     def _slow_check(*args, **kwargs):
+        nonlocal checks
+        checks += 1
         time.sleep(0.01)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(repo_map, "_file_imports_symbol_from_definition", _slow_check)
 
     rm = repo_map.build_repo_map(str(tmp_path))
+    checks = 0
     target = {"symbol": "helper", "confidence": 0.9}
     deadline = time.monotonic() + 0.15
 
-    start = time.monotonic()
     agent_capsule._collect_capsule_call_site_evidence_from_map(
         "helper",
         rm,
@@ -754,11 +754,8 @@ def test_warm_call_site_evidence_respects_deadline_budget(tmp_path: Path, monkey
         seed_confidence=0.9,
         deadline_monotonic=deadline,
     )
-    elapsed = time.monotonic() - start
 
-    # Budget (0.15s) + generous slack for scheduler jitter -- comfortably below the ~0.8s the
-    # fully-unbounded loop would take if the deadline were silently dropped (the pre-fix bug).
-    assert elapsed < 0.6, f"elapsed={elapsed:.3f}s -- deadline was not threaded into the warm scan"
+    assert checks < 30, f"{checks} checks -- deadline was not threaded into the warm scan"
 
 
 def test_warm_call_site_evidence_reports_partial_honestly_on_deadline(

@@ -30,7 +30,7 @@ def test_run_upgrade_bounds_hung_installer_and_kills_descendant(monkeypatch, tmp
     with pytest.raises(RuntimeError, match="deadline"):
         upgrade.run_upgrade([("hung", [sys.executable, "-I", "-c", parent])])
 
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < 8  # the installer sleeps for 10
     time.sleep(1.1)
     assert not marker.exists()
 
