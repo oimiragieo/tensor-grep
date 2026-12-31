@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import re
 import tomllib
@@ -830,6 +831,22 @@ def _dedupe_symbol_records(symbols: list[dict[str, Any]]) -> list[dict[str, Any]
     return deduped
 
 
+_PYTHON_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _python_import_aliases(scope: ast.AST, symbol: str) -> set[str]:
+    """Names that ``from m import symbol as name`` binds in ``scope``, nested scopes excluded."""
+    found: set[str] = set()
+    pending = list(ast.iter_child_nodes(scope))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.ImportFrom):
+            found.update(a.asname for a in node.names if a.name == symbol and a.asname)
+        elif not isinstance(node, (*_PYTHON_FUNCTIONS, ast.ClassDef)):
+            pending.extend(ast.iter_child_nodes(node))
+    return found
+
+
 def _python_references_and_calls(
     path: _repo_map.Path, symbol: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -845,15 +862,24 @@ def _python_references_and_calls(
     lines = _repo_map.lang_registry.split_source_lines(source)
     references: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
+    renamed = re.search(rf"\b{re.escape(symbol)}[\s\\]+as\b", source) is not None
 
     # Manual recursive walk (equivalent to ast.NodeVisitor's generic_visit dispatch, which the
     # prior Visitor class relied on) so we can thread `parent` + `in_annotation` context down to
     # the match sites for ref_kind classification -- ast.NodeVisitor gives no parent access.
     def _walk(
-        node: _repo_map.ast.AST, parent: _repo_map.ast.AST | None, in_annotation: bool
+        node: _repo_map.ast.AST,
+        parent: _repo_map.ast.AST | None,
+        in_annotation: bool,
+        names: frozenset[str],
     ) -> None:
-        if isinstance(node, _repo_map.ast.Name) and node.id == symbol:
+        if renamed and isinstance(node, (ast.Module, *_PYTHON_FUNCTIONS)):
+            if not isinstance(node, ast.Module):
+                names -= {a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg)}
+            names |= {symbol, *_python_import_aliases(node, symbol)}
+        if isinstance(node, _repo_map.ast.Name) and node.id in names:
             references.append({
+                **({} if node.id == symbol else {"alias": node.id}),
                 "name": symbol,
                 "kind": "reference",
                 "ref_kind": _repo_map._python_classify_ref_kind(
@@ -877,12 +903,15 @@ def _python_references_and_calls(
             })
         elif isinstance(node, _repo_map.ast.Call):
             call_line: int | None = None
-            if isinstance(node.func, _repo_map.ast.Name) and node.func.id == symbol:
+            alias: str | None = None
+            if isinstance(node.func, _repo_map.ast.Name) and node.func.id in names:
+                alias = None if node.func.id == symbol else node.func.id
                 call_line = node.func.lineno
             elif isinstance(node.func, _repo_map.ast.Attribute) and node.func.attr == symbol:
                 call_line = getattr(node.func, "end_lineno", None) or node.func.lineno
             if call_line is not None:
                 calls.append({
+                    **({} if alias is None else {"alias": alias}),
                     "name": symbol,
                     "kind": "call",
                     "ref_kind": "call",
@@ -904,11 +933,11 @@ def _python_references_and_calls(
             if isinstance(value, list):
                 for item in value:
                     if isinstance(item, _repo_map.ast.AST):
-                        _walk(item, node, child_in_annotation)
+                        _walk(item, node, child_in_annotation, names)
             elif isinstance(value, _repo_map.ast.AST):
-                _walk(value, node, child_in_annotation)
+                _walk(value, node, child_in_annotation, names)
 
-    _walk(tree, None, False)
+    _walk(tree, None, False, frozenset({symbol}))
     references.sort(key=lambda item: (item["file"], item["line"], item["text"]))
     calls.sort(key=lambda item: (item["file"], item["line"], item["text"]))
     return references, calls

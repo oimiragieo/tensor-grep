@@ -79,7 +79,7 @@ def test_imported_alias_call_disables_uncalled_cap_and_preserves_gate_exit(
 
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
-    assert payload["caller_count"] == 0
+    assert payload["caller_count"] == 1
     assert payload["risk_cap_evidence"] == "complete"
     assert payload["risk_tier"] == "critical"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
@@ -718,7 +718,7 @@ def test_imported_alias_caller_disables_uncalled_cap(tmp_path: Path) -> None:
 
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
-    assert payload["caller_count"] == 0
+    assert payload["caller_count"] == 1
     assert payload["risk_cap_evidence"] == "complete"
     assert payload["risk_tier"] == "critical"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
@@ -732,7 +732,7 @@ def test_alias_call_preserves_precap_payload_and_gate(tmp_path: Path, monkeypatc
 
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
-    assert payload["caller_count"] == 0
+    assert payload["caller_count"] == 1
     assert payload["blast_radius_score"] == 1.0
     assert payload["risk_tier"] == "critical"
     assert payload["risk_cap_evidence"] == "complete"
