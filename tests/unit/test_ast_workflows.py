@@ -942,7 +942,7 @@ def test_run_command_should_fall_back_for_unencodable_ast_output(monkeypatch, tm
     assert any(
         "Executing ast-grep structural matching run..." in chunk for chunk in stdout.text_writes
     )
-    assert stdout.buffer.payload.decode("utf-8") == "1:def 漢():\n"
+    assert stdout.buffer.payload.decode("utf-8") == "sample.py:1:def 漢():\n"
 
 
 def test_run_command_should_escape_unencodable_ast_output_without_binary_buffer(
@@ -993,7 +993,7 @@ def test_run_command_should_escape_unencodable_ast_output_without_binary_buffer(
     assert any(
         "Executing ast-grep structural matching run..." in chunk for chunk in stdout.text_writes
     )
-    assert "1:def \\u6f22():\n" in stdout.text_writes
+    assert "sample.py:1:def \\u6f22():\n" in stdout.text_writes
 
 
 def test_run_command_files_with_matches_outputs_only_paths(tmp_path, monkeypatch, capsys):
