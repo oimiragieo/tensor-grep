@@ -19,7 +19,7 @@ def test_ci_publish_parity_gate_should_validate_package_manager_versions() -> No
     assert "--skip-package-managers" not in workflow
 
 
-def test_ci_workflow_should_run_smoke_gate_before_expensive_jobs() -> None:
+def test_ci_jobs_start_together_and_a_release_needs_the_smoke_job() -> None:
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     smoke_section = _job_section(workflow, "smoke")
     assert "needs: [repo-hygiene, changes]" in smoke_section
@@ -40,11 +40,13 @@ def test_ci_workflow_should_run_smoke_gate_before_expensive_jobs() -> None:
         "test-gpu-linux",
         "benchmark-regression",
     ]:
-        # CI-cost gate: gated jobs now declare `needs: [smoke, changes]`. Assert the SUBSTANCE
-        # (smoke still gates every expensive job) rather than the literal old `needs: smoke`
-        # spelling, so the cost-smart `changes` dependency cannot silently drop the smoke gate.
-        assert re.search(r"needs:\s*\[?[^\]]*\bsmoke\b", _job_section(workflow, job_name))
+        # They wait for the 30-second hygiene job only: waiting for smoke added about five
+        # minutes to every round, and a failed smoke still fails ci-required.
+        needs = yaml.safe_load(workflow)["jobs"][job_name]["needs"]
+        needs = [needs] if isinstance(needs, str) else needs
+        assert "repo-hygiene" in needs and "smoke" not in needs, job_name
 
+    assert "smoke" in yaml.safe_load(workflow)["jobs"]["ci-required"]["needs"]
     assert "needs: [smoke," in _job_section(workflow, "release")
 
 
@@ -160,7 +162,6 @@ def test_ci_workflow_should_run_agent_readiness_gate() -> None:
     assert "scripts/agent_readiness.py" in agent_section
     assert "--no-shell-probes" in agent_section
     assert "--no-wsl-probe" in agent_section
-    assert re.search(r"needs:\s*\[?[^\]]*\bsmoke\b", agent_section)
     assert "agent-readiness" in _job_section(workflow, "release")
 
 
@@ -168,7 +169,6 @@ def test_ci_workflow_should_run_windows_agent_readiness_shell_probes() -> None:
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     windows_section = _job_section(workflow, "windows-agent-readiness")
     assert "runs-on: windows-latest" in windows_section
-    assert re.search(r"needs:\s*\[?[^\]]*\bsmoke\b", windows_section)
     assert "scripts/agent_readiness.py" in windows_section
     assert "--only-shell-probes" in windows_section
     assert "--no-wsl-probe" in windows_section

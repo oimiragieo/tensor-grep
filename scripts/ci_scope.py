@@ -1,4 +1,4 @@
-"""Skip expensive CI only on documentation or npm diffs, or on a tree its pull request passed."""
+"""Skip expensive CI on documentation or npm diffs, a tree its pull request passed, or a release PR."""
 
 import os
 import sys
@@ -33,6 +33,20 @@ def changed_paths() -> list[str]:
     if not data:
         return []
     return os.fsdecode(data).rstrip("\0").split("\0")
+
+
+def is_release_pull(paths: list[str]) -> bool:
+    """A release PR that only changes the version. `tested_pull` makes its merge run everything."""
+    from benchmark_change_scope import _only_the_version_differs
+
+    base, head = os.getenv("BASE"), os.getenv("HEAD_SHA")
+    return (
+        os.getenv("GITHUB_EVENT_NAME") == "pull_request"
+        and os.getenv("GITHUB_HEAD_REF") == "automation/release"
+        and _only_the_version_differs(
+            Path.cwd(), str(base), str(head), [p for p in paths if not is_doc(p)]
+        )
+    )
 
 
 def tested_pull() -> int | None:
@@ -79,7 +93,7 @@ if __name__ == "__main__":
     from benchmark_change_scope import _decision
 
     paths = changed_paths()
-    code = requires_code(paths)
+    code = requires_code(paths) and not is_release_pull(paths)
     if code and (pull := tested_pull()):
         print(f"::notice::Code jobs skipped: #{pull} passed them on this tree", file=sys.stderr)
         code = False

@@ -250,3 +250,31 @@ def test_push_detector_can_read_pull_requests_and_checks():
     assert job["permissions"] == {"contents": "read", "pull-requests": "read", "checks": "read"}
     step = next(s for s in job["steps"] if s.get("id") == "code")
     assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
+
+
+@pytest.mark.parametrize(
+    ("branch", "extra", "code"),
+    [
+        ("automation/release", "", "false"),
+        ("automation/release", "x = 1\n", "true"),
+        ("fix/other", "", "true"),
+    ],
+)
+def test_a_release_pull_request_leaves_the_code_jobs_to_the_publishing_run(
+    tmp_path, branch, extra, code
+):
+    def commit(version: str, extra: str = "") -> str:
+        (tmp_path / "pyproject.toml").write_text(
+            f'[project]\nversion = "{version}"\n', encoding="utf-8"
+        )
+        (tmp_path / "app.py").write_text(f'VERSION = "{version}"\n{extra}', encoding="utf-8")
+        (tmp_path / "CHANGELOG.md").write_text(f"{version} news\n", encoding="utf-8")
+        _git(tmp_path, "add", "--", "pyproject.toml", "app.py", "CHANGELOG.md")
+        _git(tmp_path, "commit", "-qm", version)
+        return _git(tmp_path, "rev-parse", "HEAD").strip()
+
+    _git(tmp_path, "init", "-q")
+    base = commit("1.2.3")
+    commit("1.2.4", extra)
+    result, output = _detect(tmp_path, "code", base, "pull_request", GITHUB_HEAD_REF=branch)
+    assert f"code={code}" in output.splitlines(), result.stderr

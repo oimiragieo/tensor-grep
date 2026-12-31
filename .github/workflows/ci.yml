@@ -103,7 +103,7 @@ jobs:
   # docs-only PRs, which is precisely when test-python does not.
   docs-governance:
     name: docs-governance
-    needs: [smoke, changes]
+    needs: [repo-hygiene, changes]
     if: >-
       github.event_name != 'pull_request'
       || needs.changes.outputs.docs == 'true'
@@ -247,7 +247,7 @@ jobs:
 
   release-readiness:
     name: release-readiness
-    needs: smoke
+    needs: repo-hygiene
     timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
@@ -271,7 +271,7 @@ jobs:
 
   agent-readiness:
     name: agent-readiness
-    needs: [smoke, changes]
+    needs: [repo-hygiene, changes]
     if: needs.changes.outputs.code == 'true'
     timeout-minutes: 30
     concurrency:
@@ -312,9 +312,15 @@ jobs:
             --json \
             --output artifacts/agent_readiness_ci.json
 
+      # `test-python` excludes tests/eval, so this step is the only one that runs it. It is here
+      # because it takes 7 to 12 minutes and that matrix has the longest jobs. Ranking does not
+      # depend on the platform, so one job is enough. Must block: never continue-on-error.
+      - name: Agent-accuracy eval gate (tests/eval)
+        run: uv run --no-sync pytest tests/eval -v --tb=short -m eval
+
   windows-agent-readiness:
     name: windows-agent-readiness
-    needs: [smoke, changes]
+    needs: [repo-hygiene, changes]
     if: needs.changes.outputs.code == 'true'
     timeout-minutes: 30
     concurrency:
@@ -355,7 +361,7 @@ jobs:
 
   package-manager-readiness:
     name: package-manager-readiness (${{ matrix.os }})
-    needs: smoke
+    needs: repo-hygiene
     timeout-minutes: 30
     runs-on: ${{ matrix.os }}
     permissions:
@@ -439,7 +445,7 @@ jobs:
 
   static-analysis:
     name: Formatting & Linting
-    needs: [smoke, changes]
+    needs: [repo-hygiene, changes]
     # ALSO gated on `docs`, not just `code` (2026-08-19). `ruff format` formats Python
     # blocks INSIDE markdown fences, so a docs-only PR can break `ruff format --check
     # --preview .` -- and until now those PRs skipped this job entirely, so nothing
@@ -561,7 +567,7 @@ jobs:
 
   test-python:
     name: test-python (${{ matrix.os }}, py${{ matrix.python-version }}, shard ${{ matrix.shard }})
-    needs: [smoke, changes, ci-cost-os-gate]
+    needs: [repo-hygiene, changes, ci-cost-os-gate]
     if: needs.changes.outputs.code == 'true'
     concurrency:
       group: ${{ github.workflow }}-test-python-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
@@ -746,21 +752,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-      # The other half of the `-m "not eval"` exclusion above (audit finding TEST-005).
-      # Excluding tests/eval/ from the BLANKET run is correct and stays: collection sorts
-      # tests/eval/ ahead of tests/unit/. But having correctly excluded it, nobody added
-      # the step that runs it -- the comment above tells a HUMAN to run it, and no
-      # automation follows an instruction. Measured: zero `run:` lines in any workflow
-      # invoked tests/eval. A gate nobody runs is worse than no gate, because it is believed.
-      #
-      # A SEPARATE step, so it runs after the unit tests have reported and its failure can
-      # never mask them -- which is what the exclusion was protecting. Deliberately NOT
-      # continue-on-error: a non-gating accuracy gate is decorative. Single matrix leg:
-      # ~2m20s of real `tg prepare` subprocess calls, and ranking is platform-independent.
-      - name: Agent-accuracy eval gate (tests/eval)
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' && matrix.shard == 2
-        run: uv run pytest tests/eval -v --tb=short -m eval
-
   test-python-coverage:
     name: test-python-coverage (py3.12)
     needs: [changes, test-python]
@@ -802,7 +793,7 @@ jobs:
 
   test-rust-core:
     name: test-rust-core (${{ matrix.os }}, ${{ matrix.rust_channel }})
-    needs: [smoke, changes, ci-cost-os-gate]
+    needs: [repo-hygiene, changes, ci-cost-os-gate]
     if: needs.changes.outputs.code == 'true'
     concurrency:
       group: ${{ github.workflow }}-test-rust-core-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
@@ -956,7 +947,7 @@ jobs:
   # build/test, no CUDA toolkit required) that runs on every PR so a break is caught immediately.
   cuda-feature-check:
     name: cuda-feature-check (${{ matrix.os }})
-    needs: [smoke, changes]
+    needs: [repo-hygiene, changes]
     if: needs.changes.outputs.code == 'true'
     timeout-minutes: 30
     concurrency:
@@ -1041,7 +1032,7 @@ jobs:
 
   search-golden-parity:
     name: search-golden-parity (windows-latest)
-    needs: [smoke, changes]
+    needs: [repo-hygiene, changes]
     if: needs.changes.outputs.code == 'true'
     timeout-minutes: 30
     concurrency:
@@ -1075,7 +1066,7 @@ jobs:
     name: native-build-smoke (${{ matrix.os }})
     # Twice the slowest leg over ten main runs (macos-15-intel, 27.4 min).
     timeout-minutes: 55
-    needs: [smoke, changes]
+    needs: [repo-hygiene, changes]
     if: needs.changes.outputs.code == 'true'
     concurrency:
       group: ${{ github.workflow }}-native-build-smoke-${{ github.event.pull_request.number || github.run_id }}-${{ strategy.job-index }}
@@ -1281,7 +1272,7 @@ jobs:
 
   test-gpu-linux:
     name: test-gpu-nvidia (ubuntu-latest, cuDF)
-    needs: [smoke, changes]
+    needs: [repo-hygiene, changes]
     if: needs.changes.outputs.code == 'true'
     timeout-minutes: 60
     concurrency:
@@ -1361,7 +1352,7 @@ jobs:
 
   benchmark-regression:
     name: benchmark-regression (ubuntu-latest)
-    needs: [smoke, changes]
+    needs: [repo-hygiene, changes]
     if: needs.changes.outputs.benchmark == 'true'
     timeout-minutes: 60
     env:
