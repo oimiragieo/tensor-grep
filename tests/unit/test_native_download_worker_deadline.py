@@ -439,3 +439,64 @@ def test_download_worker_and_stream_handle_http_response_closing_fp_at_eof(
                 read_timeout=5.0,
             )
         )
+
+
+_COUNTING_WORKER = """
+import sys, time
+from pathlib import Path
+runs = Path(__file__).with_name("runs")
+runs.write_text((runs.read_text() if runs.exists() else "") + "x")
+def send(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+"""
+
+
+def _run_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, *, stall: float
+) -> tuple[bytes, int]:
+    worker = tmp_path / "worker.py"
+    worker.write_text(_COUNTING_WORKER + body, encoding="utf-8")
+    monkeypatch.setattr(native_download_stream, "_worker_path", lambda: worker)
+    monkeypatch.setattr(native_download_stream, "_STALL_SECONDS", stall)
+    data = native_download_stream.download_bytes(
+        "https://example.invalid",
+        max_bytes=1024,
+        deadline=time.monotonic() + 60.0,
+        label="fixture",
+        request_timeout=30.0,
+    )
+    return data, len((tmp_path / "runs").read_text())
+
+
+def test_a_download_that_hangs_is_started_again_from_the_beginning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = """
+if len(runs.read_text()) == 1:
+    send(b"half of the first try")
+    time.sleep(100)
+send(b"asset")
+"""
+    data, runs = _run_worker(tmp_path, monkeypatch, body, stall=3.0)
+    assert data == b"asset"
+    assert runs >= 2
+
+
+def test_a_slow_download_that_still_moves_is_not_restarted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = """
+for _ in range(16):
+    send(b"x")
+    time.sleep(0.5)
+"""
+    assert _run_worker(tmp_path, monkeypatch, body, stall=5.0) == (b"x" * 16, 1)
+
+
+def test_a_refused_download_is_not_repeated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(RuntimeError, match="HTTP Error 404"):
+        _run_worker(tmp_path, monkeypatch, 'sys.exit("HTTP Error 404")\n', stall=30.0)
+    assert (tmp_path / "runs").read_text() == "x"
