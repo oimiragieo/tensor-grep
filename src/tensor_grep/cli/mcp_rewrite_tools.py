@@ -1343,10 +1343,13 @@ def execute_rewrite_apply_json(
     )
     earlier_checkpoints = checkpoint_ids(path) if rolls_back and not python_checkpoint else set()
     if python_checkpoint:
-        try:
-            from tensor_grep.cli.checkpoint_store import create_checkpoint
+        from tensor_grep.cli.checkpoint_store import create_checkpoint
+        from tensor_grep.cli.git_project_config import GitRefused
 
+        try:
             checkpoint_payload = create_checkpoint(path).__dict__
+        except GitRefused as exc:  # expected: the user has to know the reason
+            return _rewrite_error(f"Failed to create checkpoint: {exc}", code="checkpoint"), 1
         except Exception as exc:
             _log_tool_exception("create_checkpoint", exc)
             return (

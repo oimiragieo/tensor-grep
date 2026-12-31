@@ -772,3 +772,25 @@ def test_the_native_checkpoint_question_refuses_when_it_sees_no_metadata(tmp_pat
 
     assert (stdout, code) == ("", 1)
     assert REFUSED in stderr and "no repository metadata" in stderr
+
+
+def test_a_refused_checkpoint_says_why_and_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tensor_grep.cli import mcp_server
+
+    repo = _repo(tmp_path / "r")
+    monkeypatch.setattr(git_project_config, "_MAX_BYTES", 10)
+    source = repo / "app.py"
+    source.write_text("foo()\n", encoding="utf-8", newline="")
+    monkeypatch.setattr(mcp_server, "resolve_native_tg_binary", lambda: None)
+    monkeypatch.setattr(mcp_server, "_embedded_rewrite_available", lambda: True)
+
+    payload, code = mcp_server.execute_rewrite_apply_json(
+        pattern="foo()", replacement="bar()", lang="python", path=str(repo), checkpoint=True
+    )
+
+    assert code == 1
+    assert "larger than 10 bytes" in json.loads(payload)["error"]["message"]
+    assert "Traceback" not in capsys.readouterr().err
+    assert source.read_text(encoding="utf-8") == "foo()\n"
