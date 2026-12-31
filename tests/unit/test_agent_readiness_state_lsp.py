@@ -4,6 +4,7 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -270,6 +271,10 @@ def test_verify_lsp_references_kills_entire_process_tree_on_timeout(
     assert grandchild_pid_file.is_file()
     grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
     try:
+        # A killed process stays visible until the system removes it: 91 ms on a busy machine.
+        deadline = time.monotonic() + 5
+        while _is_pid_alive(grandchild_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
         assert not _is_pid_alive(grandchild_pid), (
             f"grandchild process {grandchild_pid} survived LSP failure cleanup"
         )
