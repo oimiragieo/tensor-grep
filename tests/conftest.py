@@ -328,6 +328,23 @@ def _disable_session_daemon_autostart_by_default():
             os.environ["TG_SESSION_DAEMON_AUTOSTART"] = previous
 
 
+@pytest.fixture(autouse=True)
+def _slow_runner_may_answer_a_daemon_ping_late(request):
+    """The client gives a daemon 0.5 s to answer. A busy CI runner can take longer, and then a test
+    of what happens AFTER the answer fails. Same no-``monkeypatch`` rule as the fixture above."""
+    if not request.module.__name__.rpartition(".")[2].startswith("test_session_daemon"):
+        yield
+        return
+    from tensor_grep.cli import session_daemon
+
+    original = session_daemon._DAEMON_CONNECT_TIMEOUT_SECONDS
+    session_daemon._DAEMON_CONNECT_TIMEOUT_SECONDS = 5.0
+    try:
+        yield
+    finally:
+        session_daemon._DAEMON_CONNECT_TIMEOUT_SECONDS = original
+
+
 @pytest.fixture
 def frozen_grounding_clock(monkeypatch):
     """For tests asserting a COMPLETE dependency scan: its 2s cap must not depend on CI stalls."""
