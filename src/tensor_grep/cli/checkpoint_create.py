@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 from collections.abc import Callable, Iterable
 from functools import cache
@@ -73,7 +74,7 @@ def build_output_check(git_ls_files: Callable[..., list[str]]) -> Callable[[Path
     """Tell a folder of build output from source in a folder of that name.
 
     Output is what the nearest repository ignores or what carries the cache tag that Cargo and
-    others write. A junction is not followed, like a symlink.
+    others write. Links and junctions are not followed.
     """
 
     @cache
@@ -88,10 +89,13 @@ def build_output_check(git_ls_files: Callable[..., list[str]]) -> Callable[[Path
         return frozenset(listed)
 
     def is_build_output(directory: Path) -> bool:
-        if not has_build_name(directory) or not directory.is_dir():
+        if not has_build_name(directory):
             return False
-        if getattr(directory.lstat(), "st_reparse_tag", 0) == _JUNCTION:
+        info = directory.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _JUNCTION:
             return True
+        if not stat.S_ISDIR(info.st_mode):
+            return False
         for repository in directory.parents:
             if os.path.lexists(repository / ".git"):
                 relative = PurePosixPath(directory.relative_to(repository).as_posix())

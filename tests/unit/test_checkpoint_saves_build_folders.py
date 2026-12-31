@@ -131,3 +131,15 @@ def test_a_folder_is_saved_when_git_takes_too_long(tmp_path: Path) -> None:
         raise subprocess.TimeoutExpired("git", 1)
 
     assert not build_output_check(too_slow)(tmp_path / "build")
+
+
+def test_nothing_is_read_through_a_link_with_a_build_name(tmp_path: Path) -> None:
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "project").mkdir()
+    link = tmp_path / "project" / "build"
+    try:
+        link.symlink_to(tmp_path / "outside", target_is_directory=True)
+    except OSError:
+        pytest.skip("this account may not create symlinks")
+
+    assert build_output_check(lambda *_: [])(link)  # skipped, before any look at the target
