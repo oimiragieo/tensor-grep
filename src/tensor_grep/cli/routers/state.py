@@ -1351,7 +1351,7 @@ def checkpoint_undo(
             f" (+{len(payload.diverged_paths) - 5} more)" if len(payload.diverged_paths) > 5 else ""
         )
         typer.echo(
-            f"Discarded post-checkpoint edits to {len(payload.diverged_paths)} file(s): "
+            f"Discarded changes made after the checkpoint in {len(payload.diverged_paths)} file(s): "
             f"{shown}{more}",
             err=True,
         )

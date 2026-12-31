@@ -842,6 +842,7 @@ def _write_checkpoint_metadata(
     scope_kind: str,
     original_path: Path,
     scoped_paths: list[str] | None = None,
+    ignored_paths: list[str] | None = None,
     owner: Any | None = None,
 ) -> None:
     payload: dict[str, Any] = {
@@ -864,9 +865,8 @@ def _write_checkpoint_metadata(
     }
     if scoped_paths is not None:
         payload["scoped_paths"] = scoped_paths
-    if result.mode == "git-worktree-snapshot" and scope_kind != "file":
-        ignored = ("--others", "--ignored", "--exclude-standard", "--directory")
-        payload["ignored_paths"] = _git_ls_files(root, *ignored)
+    if ignored_paths is not None:
+        payload["ignored_paths"] = ignored_paths
     _write_json_atomic(_metadata_path(root, result.checkpoint_id), payload, root=root, owner=owner)
 
 
