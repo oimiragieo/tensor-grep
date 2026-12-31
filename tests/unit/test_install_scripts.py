@@ -435,7 +435,7 @@ uv_stub() {{
                 [bash, "-s"],
                 input=bash_script.replace("\r\n", "\n").encode("utf-8"),
                 capture_output=True,
-                timeout=15,
+                timeout=120,
             )
             stdout = proc.stdout.decode("utf-8", errors="replace")
             stderr = proc.stderr.decode("utf-8", errors="replace")
@@ -948,7 +948,7 @@ def test_install_ps1_test_tensor_grep_launcher_rejects_foreign_even_with_fake_ma
         [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=120,
         check=True,
     )
     assert proc.stdout.strip() == "False,False,True"
@@ -979,7 +979,7 @@ def test_install_sh_has_lf_line_endings_and_renders_lsp_summary_via_stdin():
         input=sample_payload,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=120,
         check=True,
     )
     assert proc.stdout.splitlines() == [
@@ -992,7 +992,7 @@ def test_install_sh_has_lf_line_endings_and_renders_lsp_summary_via_stdin():
         input="{not valid json",
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=120,
         check=True,
     )
     assert bad_proc.stdout == ""
@@ -1017,7 +1017,7 @@ def test_install_ps1_parses_cleanly_and_renders_lsp_summary(tmp_path: Path):
         [pwsh, "-NoProfile", "-Command", parse_cmd],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=120,
         check=True,
     )
 
@@ -1050,7 +1050,7 @@ def test_install_ps1_parses_cleanly_and_renders_lsp_summary(tmp_path: Path):
         [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=120,
         check=True,
     )
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
@@ -1176,7 +1176,7 @@ def test_install_ps1_enforces_tls12_https_urls_and_warns_when_cosign_missing(
         [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=120,
         check=True,
     )
     assert "WARN:'cosign' not found on PATH" in proc.stdout

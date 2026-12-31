@@ -871,7 +871,8 @@ def test_a_live_lock_does_make_the_waiter_sleep(tmp_path: Path, monkeypatch: Any
     and asserts the waiter really does sleep, so the counter is proven able to register before
     its emptiness is treated as evidence.
 
-    A short timeout keeps it fast; the expected outcome is the timeout, not acquisition.
+    The clock stands still until the first sleep and is past the deadline after it, so a busy
+    machine cannot use up the time before the waiter gets to sleep.
     """
     root = _make_project(tmp_path)
     index_path = session_store._index_path(root)
@@ -880,6 +881,7 @@ def test_a_live_lock_does_make_the_waiter_sleep(tmp_path: Path, monkeypatch: Any
     lock_path.write_text(f"{os.getpid()}\n", encoding="utf-8")  # fresh mtime => NOT stale
 
     sleeps = _count_lock_sleeps(monkeypatch)
+    monkeypatch.setattr(_index_lock.time, "monotonic", lambda: 1000.0 * len(sleeps))
     with pytest.raises(_index_lock.IndexLockTimeoutError):
         with _index_lock.index_lock(index_path, timeout_s=0.3, poll_interval_s=0.05):
             pass

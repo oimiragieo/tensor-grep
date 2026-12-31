@@ -592,7 +592,7 @@ def test_the_check_gets_only_the_time_that_is_left(
             sessions.cat()._ensure()
 
     assert limits
-    assert max(limits) <= 20
+    assert max(limits) <= 20.001  # (now + 20) - now may round up
 
 
 @pytest.mark.parametrize("ending", ["deadline", "git timeout"])

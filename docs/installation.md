@@ -128,6 +128,8 @@ Managed native installs use the native binary as the command front door and may 
 
 The release's normal native asset profile is CPU. GPU execution is experimental and requires the appropriate opt-in build and compatible hardware and drivers. A platform-specific CI build or manifest does not mean that the install will use a GPU. See [experimental features](EXPERIMENTAL.md) and the [GPU troubleshooting runbook](runbooks/gpu-troubleshooting.md).
 
+[ripgrep](https://github.com/BurntSushi/ripgrep#installation) (`rg`) is not included. Basic text search works without it, but some search options, such as `-l` and `--hidden`, stop with a message until it is installed. The install scripts say so when they do not find it.
+
 ## Optional Language Servers (LSP)
 
 Out of the box, `tg` works with zero external language servers: the 10 parser-backed languages (`python`, `javascript`, `typescript`, `rust`, `go`, `java`, `php`, `csharp`, `c`, `cpp`) use built-in **tree-sitter** parsing (`tree-sitter fallback`), and the 3 non-parser languages (`kotlin`, `swift`, `lua`) use `text/regex fallback` (queries that match files across both categories report mixed `tree-sitter/text fallback`). Optional Language Server Protocol (LSP) providers enrich cross-file symbol resolution across four provisioning categories:
