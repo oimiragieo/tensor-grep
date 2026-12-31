@@ -258,6 +258,7 @@ class _Inspection:
         )
         # A value in another encoding (a user name) is no reason to refuse; a path in one is.
         for entry in listed.decode("utf-8", errors="surrogateescape").split("\0")[:-1]:
+            self.in_time()
             key, _, value = entry.partition("\n")
             section, name = key.split(".", 1)[0], key.rsplit(".", 1)[-1]
             include = key == "include.path" or (section == "includeif" and name == "path")

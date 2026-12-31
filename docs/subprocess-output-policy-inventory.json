@@ -407,7 +407,7 @@
     "identity": "cli/diff_impact.py:extract_diff_hunks_from_git:run_subprocess:0c328509e0a421e83f8b48fce2fc0323984b1982cd7a31d17808bd8215ef8c7b:0",
     "path": "cli/diff_impact.py",
     "function": "extract_diff_hunks_from_git",
-    "line": 722,
+    "line": 721,
     "column": 15,
     "target": "run_subprocess",
     "policy": "bytes-protocol",
@@ -421,7 +421,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "0c328509e0a421e83f8b48fce2fc0323984b1982cd7a31d17808bd8215ef8c7b",
-    "producer_fingerprint": "83df63ee13f7efb5aafbfa944f0480dcbae0464d6ea1fff096ad2f8e03538370"
+    "producer_fingerprint": "3e0c89124b0bdf4e6a1a45cbce2a9b0782fa166d34f11fe6cd56f53a48c767dd"
   },
   {
     "identity": "cli/diff_impact_git.py:spawn_git:subprocess.Popen:0d6eaea129b058cf628724c1964ed0f8ca793ac0c15b71308d5e35a96bd55e0b:0",

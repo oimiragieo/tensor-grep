@@ -654,3 +654,22 @@ def test_codemap_calls_an_expired_deadline_a_deadline(tmp_path: Path) -> None:
     )
 
     assert built["partial_reason"] == "deadline"
+
+
+def test_a_deadline_between_two_checks_is_still_a_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path / "r")
+    real, clock = dig.git_executable, [0.0]
+
+    def then_late(*args: Any, **kwargs: Any) -> str:
+        found = real(*args, **kwargs)
+        clock[0] = 100.0
+        return found
+
+    monkeypatch.setattr(dig, "git_executable", then_late)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    with pytest.raises(diff_impact.DiffError) as refused:
+        diff_impact.extract_diff_hunks_from_git(root=repo, deadline_monotonic=50.0)
+    assert refused.value.reason == "deadline_exceeded"

@@ -671,44 +671,43 @@ def extract_diff_hunks_from_git(
     Raises DiffError (never returns an empty dict) when git cannot produce the diff.
     """
     try:
-        _dig.git_executable(root, deadline_monotonic=deadline_monotonic)
+        cmd = [
+            # core.fsmonitor=false: a repo-local .git/config (e.g. from an extracted archive) must not
+            # get to run an fsmonitor hook during our read (council round 3, defence in depth).
+            # No --no-renames (council round 5): it would turn a pure rename into delete-all + add-all,
+            # reporting the old path as deleted and the whole new file as changed, where main reports
+            # nothing. The opposite is also pinned (--find-renames below): diff.renames=false in a
+            # user's config would produce exactly that delete-all + add-all for a pure rename.
+            *_dig.git_cmd(root=root, deadline_monotonic=deadline_monotonic),
+            # Keeps diff from rewriting the index, which would run a post-index-change hook.
+            # Output matches only in PATCH format: never switch this call to --name-only or --raw.
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "diff",
+            "-U0",
+            "--no-ext-diff",
+            "--no-textconv",
+            # User git config can change the output SHAPE; pin it (each has a hostile-config test):
+            # color.ui/color.diff=always wraps headers in ANSI escapes (parser matched nothing),
+            # diff.relative=true rewrites paths against the cwd, and diff.interHunkContext merges
+            # neighbouring hunks into ranges that include unchanged lines.
+            "--no-color",
+            "--no-relative",
+            "--inter-hunk-context=0",
+            # diff.submodule=log|diff replaces the gitlink hunk with a headerless "Submodule ..." line
+            # and diff.ignoreSubmodules=all hides it; both made a changed gitlink read as no_changes.
+            "--submodule=short",
+            # Full object ids: the post-image id in each `index` line is compared with git's own hash
+            # of the content we analyse, so it must not be an abbreviation.
+            "--full-index",
+            "--ignore-submodules=none",
+            "--find-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]
     except OSError as exc:  # a refusal is reported like a failed diff
         late = deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
         raise DiffError("deadline_exceeded" if late else "git_diff_failed", str(exc)) from exc
-    cmd = [
-        # core.fsmonitor=false: a repo-local .git/config (e.g. from an extracted archive) must not
-        # get to run an fsmonitor hook during our read (council round 3, defence in depth).
-        # No --no-renames (council round 5): it would turn a pure rename into delete-all + add-all,
-        # reporting the old path as deleted and the whole new file as changed, where main reports
-        # nothing. The opposite is also pinned (--find-renames below): diff.renames=false in a
-        # user's config would produce exactly that delete-all + add-all for a pure rename.
-        *_dig.git_cmd(root=root, deadline_monotonic=deadline_monotonic),
-        # Keeps diff from rewriting the index, which would run a post-index-change hook.
-        # Output matches only in PATCH format: never switch this call to --name-only or --raw.
-        "-c",
-        "diff.autoRefreshIndex=false",
-        "diff",
-        "-U0",
-        "--no-ext-diff",
-        "--no-textconv",
-        # User git config can change the output SHAPE; pin it (each has a hostile-config test):
-        # color.ui/color.diff=always wraps headers in ANSI escapes (parser matched nothing),
-        # diff.relative=true rewrites paths against the cwd, and diff.interHunkContext merges
-        # neighbouring hunks into ranges that include unchanged lines.
-        "--no-color",
-        "--no-relative",
-        "--inter-hunk-context=0",
-        # diff.submodule=log|diff replaces the gitlink hunk with a headerless "Submodule ..." line
-        # and diff.ignoreSubmodules=all hides it; both made a changed gitlink read as no_changes.
-        "--submodule=short",
-        # Full object ids: the post-image id in each `index` line is compared with git's own hash
-        # of the content we analyse, so it must not be an abbreviation.
-        "--full-index",
-        "--ignore-submodules=none",
-        "--find-renames",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-    ]
     if staged:
         cmd.append("--cached")
     if ref is not None:
