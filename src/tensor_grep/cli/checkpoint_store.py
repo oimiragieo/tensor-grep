@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime  # noqa: F401 -- checkpoint_create uses these too
 from pathlib import Path
 from typing import Any
 from uuid import uuid4  # noqa: F401 -- checkpoint_create uses this facade for test seams
@@ -29,6 +29,7 @@ from tensor_grep.cli._index_lock import (
 from tensor_grep.cli.checkpoint_create import filesystem_snapshot_entries
 from tensor_grep.cli.checkpoint_retention import (
     _check_checkpoint_disk_budget,  # noqa: F401
+    _created_at_sort_key,
     _select_retained_checkpoints,  # noqa: F401 -- retained module attribute used by tests
     commit_rebuilt_index,
     is_confined_metadata_entry,
@@ -721,8 +722,6 @@ def _rebuild_index_from_checkpoint_metadata(root: Path) -> Path | None:
                 label=checkpoint_labels.stored_checkpoint_label(payload.get("label")),
             )
         )
-    from tensor_grep.cli.checkpoint_retention import _created_at_sort_key
-
     records.sort(key=lambda record: _created_at_sort_key(record.created_at), reverse=True)
     if not records:
         return None
@@ -1143,9 +1142,8 @@ def _paths_modified_since_checkpoint(
 ) -> tuple[list[str], list[str]]:
     """Which targets were modified AFTER the checkpoint was taken (task #308).
 
-    `created_at` is written at create time as `datetime.now(UTC).isoformat()`
-    (checkpoint_store.py:855, stored in the metadata file at :690), so no format change or
-    migration is needed -- this reads what already ships.
+    `created_at` is an ISO time, or whole epoch seconds from a native `tg run --checkpoint`;
+    there the fraction is unknown, so files from that same second are not claimed.
 
     mtime, not content hashing, is the discriminator on purpose. "Differs from the snapshot" is
     the NORMAL case for undo and would flag every file every time, which is noise rather than
@@ -1157,13 +1155,11 @@ def _paths_modified_since_checkpoint(
     them a file was clobbered when it was not. Under-claiming is the safer error here, and it is
     the opposite of the fail-closed rule that applies to completeness fields.
     """
-    try:
-        checkpoint_time = datetime.fromisoformat(created_at)
-    except (TypeError, ValueError):
+    known, threshold, raw_time = _created_at_sort_key(created_at)
+    if not known:
         return [], []
-    if checkpoint_time.tzinfo is None:
-        checkpoint_time = checkpoint_time.replace(tzinfo=UTC)
-    threshold = checkpoint_time.timestamp()
+    if raw_time.isdigit():
+        threshold += 1
 
     diverged: list[str] = []
     unchecked: list[str] = []

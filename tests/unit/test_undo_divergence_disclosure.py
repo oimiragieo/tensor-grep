@@ -156,3 +156,18 @@ def test_a_path_that_cannot_be_statted_is_disclosed_not_dropped(tmp_path: Path) 
     )
     assert diverged == [], "an undecidable path must not be claimed as diverged"
     assert unchecked == ["locked.py"], "an undecidable path must be disclosed, not dropped"
+
+
+def test_a_native_checkpoint_time_is_understood(tmp_path: Path) -> None:
+    """`tg run --checkpoint` stores whole epoch seconds, `tg checkpoint create` an ISO time."""
+    targets = {name: tmp_path / name for name in ("same_second.py", "later.py")}
+    for path in targets.values():
+        path.write_text("x\n", encoding="utf-8")
+    os.utime(targets["same_second.py"], (1_798_741_548.5, 1_798_741_548.5))
+    os.utime(targets["later.py"], (1_798_741_560, 1_798_741_560))
+
+    # The fraction is unknown, so a file from the same second is not claimed.
+    assert checkpoint_store._paths_modified_since_checkpoint("1798741548", targets) == (
+        ["later.py"],
+        [],
+    )
