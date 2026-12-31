@@ -136,6 +136,16 @@ def cleanup_external_lsp_providers():
         manager.stop_all()
 
 
+@pytest.fixture(autouse=True)
+def _forget_expected_version():
+    """A version faked by one test must not make later tests refuse every real daemon."""
+    yield
+    runtime_paths = sys.modules.get("tensor_grep.cli.runtime_paths")
+    forget = getattr(getattr(runtime_paths, "_expected_tg_version", None), "cache_clear", None)
+    if forget is not None:
+        forget()
+
+
 def _rmtree_retry(path: Path) -> None:
     """Best-effort ``rmtree`` that retries: a just-killed daemon can still hold its cwd on Windows."""
     import time
