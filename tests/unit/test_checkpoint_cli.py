@@ -275,21 +275,6 @@ def test_checkpoint_list_discover_finds_artifacts_checkpoint_scope(tmp_path: Pat
     assert payload["discovered_scopes"][0]["checkpoints"][0]["checkpoint_id"] == checkpoint_id
 
 
-def test_checkpoint_snapshot_still_excludes_artifacts_content(tmp_path: Path) -> None:
-    project = tmp_path / "project"
-    artifacts = project / "artifacts"
-    artifacts.mkdir(parents=True)
-    (project / "sample.py").write_text("print('tracked')\n", encoding="utf-8")
-    (artifacts / "generated.py").write_text("print('generated')\n", encoding="utf-8")
-
-    result = CliRunner().invoke(app, ["checkpoint", "create", str(project), "--json"])
-
-    assert result.exit_code == 0
-    payload = json.loads(result.stdout)
-    assert payload["mode"] == "filesystem-snapshot"
-    assert payload["file_count"] == 1
-
-
 @requires_checkpoint_creation
 def test_checkpoint_discover_ignores_stale_false_negative_cache_for_artifacts_policy(
     tmp_path: Path,

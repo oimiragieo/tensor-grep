@@ -26,7 +26,12 @@ from tensor_grep.cli._index_lock import (
 )
 
 # The creation helper reads these through this module so existing monkeypatch seams remain live.
-from tensor_grep.cli.checkpoint_create import filesystem_snapshot_entries
+from tensor_grep.cli.checkpoint_create import (
+    DISCOVERY_IGNORED_DIRS,
+    build_output_check,
+    filesystem_snapshot_entries,
+    has_build_name,
+)
 from tensor_grep.cli.checkpoint_retention import (
     _check_checkpoint_disk_budget,  # noqa: F401
     _created_at_sort_key,
@@ -92,20 +97,6 @@ _CHECKPOINT_MAX_TOTAL_BYTES_ENV = "TG_CHECKPOINT_MAX_TOTAL_BYTES"
 _DEFAULT_CHECKPOINT_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB per checkpoint
 _CHECKPOINT_FREE_SPACE_MARGIN_BYTES_ENV = "TG_CHECKPOINT_FREE_SPACE_MARGIN_BYTES"
 _DEFAULT_CHECKPOINT_FREE_SPACE_MARGIN_BYTES = 256 * 1024 * 1024  # keep >=256 MiB free after copy
-_NON_GIT_IGNORED_DIRS = frozenset(
-    ".git .hg .svn .venv node_modules __pycache__ .pytest_cache "
-    ".mypy_cache .ruff_cache .tensor-grep .tg_cache artifacts build dist site target".split()
-)
-_NON_GIT_IGNORED_DIRS_LOWER = {name.lower() for name in _NON_GIT_IGNORED_DIRS}
-_DISCOVERY_IGNORED_DIRS = _NON_GIT_IGNORED_DIRS - {"artifacts"}
-
-
-def _is_ignored_snapshot_dir(name: str) -> bool:
-    return (
-        (name.lower() in _NON_GIT_IGNORED_DIRS_LOWER)
-        if os.name == "nt"
-        else (name in _NON_GIT_IGNORED_DIRS)
-    )
 
 
 def _is_tg_cache_part(name: str) -> bool:
@@ -185,7 +176,7 @@ class CheckpointBudgetExceededError(RuntimeError):
 
 
 def _is_generated_discovery_dir(path: Path) -> bool:
-    return path.name in _DISCOVERY_IGNORED_DIRS or path.name.startswith(".tmp")
+    return path.name in DISCOVERY_IGNORED_DIRS or path.name.startswith(".tmp")
 
 
 def _write_json_atomic(
@@ -783,11 +774,8 @@ def _git_snapshot_entries(root: Path) -> tuple[dict[str, bool], list[str]]:
 
 
 def _filesystem_snapshot_entries(root: Path) -> dict[str, bool]:
-    return filesystem_snapshot_entries(
-        root,
-        is_ignored_dir=_is_ignored_snapshot_dir,
-        walk_fn=os.walk,
-    )
+    """What undo may remove: nothing with a build name, which older checkpoints never saved."""
+    return filesystem_snapshot_entries(root, is_build_output=has_build_name, walk_fn=os.walk)
 
 
 def _snapshot_entries(scope: _CheckpointScope) -> tuple[dict[str, bool], list[str]]:
@@ -804,7 +792,11 @@ def _snapshot_entries(scope: _CheckpointScope) -> tuple[dict[str, bool], list[st
         }, []
     if scope.mode == "git-worktree-snapshot":
         return _git_snapshot_entries(scope.root)
-    return _filesystem_snapshot_entries(scope.root), []
+    return filesystem_snapshot_entries(
+        scope.root,
+        is_build_output=build_output_check(_git_ls_files),
+        walk_fn=os.walk,
+    ), []
 
 
 def _checkpoint_dir(root: Path, checkpoint_id: str) -> Path:

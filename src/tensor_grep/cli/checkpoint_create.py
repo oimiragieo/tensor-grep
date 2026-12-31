@@ -4,12 +4,31 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
+import subprocess
 from collections.abc import Callable, Iterable
-from pathlib import Path
+from functools import cache
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NoReturn, cast
+
+from tensor_grep.cli.git_project_config import GitRefused
 
 if TYPE_CHECKING:
     from tensor_grep.cli.checkpoint_store import CheckpointCreateResult, _CheckpointScope
+
+
+_IGNORED_DIRS = frozenset(
+    ".git .hg .svn .venv node_modules __pycache__ .pytest_cache "
+    ".mypy_cache .ruff_cache .tensor-grep .tg_cache".split()
+)
+_BUILD_DIRS = frozenset({"artifacts", "build", "dist", "site", "target"})
+DISCOVERY_IGNORED_DIRS = _IGNORED_DIRS | (_BUILD_DIRS - {"artifacts"})
+_JUNCTION = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+_CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55"  # https://bford.info/cachedir/
+
+
+def has_build_name(path: Path) -> bool:
+    return os.path.normcase(path.name) in _BUILD_DIRS
 
 
 def _raise_walk_error(exc: OSError) -> NoReturn:
@@ -19,7 +38,7 @@ def _raise_walk_error(exc: OSError) -> NoReturn:
 def filesystem_snapshot_entries(
     root: Path,
     *,
-    is_ignored_dir: Callable[[str], bool],
+    is_build_output: Callable[[Path], bool],
     walk_fn: Callable[..., Iterable[tuple[str, list[str], list[str]]]] = os.walk,
 ) -> dict[str, bool]:
     entries: dict[str, bool] = {}
@@ -31,7 +50,12 @@ def filesystem_snapshot_entries(
     # C4-F1: pass onerror=_raise_walk_error so unreadable subdirectories fail closed instead of
     # being silently omitted from create/undo snapshots.
     for dirpath, dirnames, filenames in walk_fn(root, followlinks=False, onerror=_raise_walk_error):
-        dirnames[:] = sorted(name for name in dirnames if not is_ignored_dir(name))
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if os.path.normcase(name) not in _IGNORED_DIRS
+            and not is_build_output(Path(dirpath) / name)
+        )
         for filename in sorted(filenames):
             full = Path(dirpath) / filename
             if full.is_symlink():
@@ -40,10 +64,51 @@ def filesystem_snapshot_entries(
                 relative = full.relative_to(root)
             except ValueError:
                 continue
-            if any(is_ignored_dir(part) for part in relative.parts):
+            if os.path.normcase(filename) in _IGNORED_DIRS or is_build_output(full):
                 continue
             entries[relative.as_posix()] = True
     return dict(sorted(entries.items()))
+
+
+def build_output_check(git_ls_files: Callable[..., list[str]]) -> Callable[[Path], bool]:
+    """Tell a folder of build output from source in a folder of that name.
+
+    Output is what the nearest repository ignores or what carries the cache tag that Cargo and
+    others write. Links and junctions are not followed.
+    """
+
+    @cache
+    def ignored(repository: Path) -> frozenset[str]:
+        # Asked at the top: git fails for a folder deep inside an ignored one.
+        try:
+            listed = git_ls_files(
+                repository, "--others", "--ignored", "--exclude-standard", "--directory"
+            )
+        except (FileNotFoundError, GitRefused, subprocess.SubprocessError):
+            return frozenset()  # no answer from git: save the folder
+        return frozenset(listed)
+
+    def is_build_output(directory: Path) -> bool:
+        if not has_build_name(directory):
+            return False
+        info = directory.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _JUNCTION:
+            return True
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        for repository in directory.parents:
+            if os.path.lexists(repository / ".git"):
+                relative = PurePosixPath(directory.relative_to(repository).as_posix())
+                if any(f"{p}/" in ignored(repository) for p in (relative, *relative.parents)):
+                    return True
+                break
+        tag = directory / "CACHEDIR.TAG"
+        if not tag.is_file() or tag.is_symlink():
+            return False
+        with tag.open("rb") as handle:
+            return handle.read(len(_CACHE_TAG)) == _CACHE_TAG
+
+    return is_build_output
 
 
 def create_checkpoint_with_owner(
