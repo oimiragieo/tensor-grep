@@ -577,6 +577,8 @@ jobs:
     env:
       # Link-time optimization doubles the compile time. Main and releases keep it.
       CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'pull_request' && 'off' || 'fat' }}
+      # Half the compile time again; these tests take equally long either way.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ github.event_name == 'pull_request' && '0' || '3' }}
     strategy:
       fail-fast: false
       matrix:
