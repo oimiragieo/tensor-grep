@@ -1588,6 +1588,9 @@ exit `$LASTEXITCODE
     Write-Host "=========================================================="
     Write-Host " Installation complete! Try running: tg search `"ERROR`" ."
     & $frontdoorCmdPath --version
+    if (-not (Get-Command rg -ErrorAction SilentlyContinue)) {
+        Write-Host "Some search options, such as -l and --hidden, need ripgrep (rg), which was not found. Install it with: winget install BurntSushi.ripgrep.MSVC"
+    }
     Write-Host "=========================================================="
 }
 finally {

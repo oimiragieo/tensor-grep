@@ -1489,12 +1489,11 @@ alias tg="$TG_BIN_QUOTED"
 export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
 echo "Current session alias now points to: $(command -v tg)"
 echo "Installed PATH shims:"
-for SHIM_PATH in "${INSTALLED_SHIMS[@]}"; do
-    echo "  - $SHIM_PATH"
-done
+printf '  - %s\n' "${INSTALLED_SHIMS[@]}"
 printf 'To activate tg in your current shell, run: source %q\n' "$PROFILE_FILE"
 
 echo "=========================================================="
 echo " Installation complete! Try running: tg search \"ERROR\" ."
 "$INSTALL_DIR/bin/tg" --version || true
+command -v rg >/dev/null 2>&1 || echo "Some search options, such as -l and --hidden, need ripgrep (rg), which was not found: https://github.com/BurntSushi/ripgrep#installation"
 echo "=========================================================="; INSTALL_DONE=1
