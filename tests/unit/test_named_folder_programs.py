@@ -266,6 +266,21 @@ def test_a_long_chain_of_links_keeps_every_checkout_refused(layout: Path) -> Non
     assert found is not None and Path(found).parent == layout / "trusted" / "bin"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="folders of Linux and macOS")
+@pytest.mark.parametrize("folder", ["/bin", "/usr/bin", "/usr/local/bin"])
+def test_a_pattern_that_names_a_system_program_refuses_nothing(layout: Path, folder: str) -> None:
+    # `tg search /bin/bash`: a pattern, and on many systems also a path through a link.
+    trusted_paths._NAMED.add(folder)
+    link = layout / "checkout" / "linked"
+    _folder_link(link, layout / "elsewhere")
+    trusted_paths.keep_distrusting(link)
+
+    refused = trusted_paths._distrusted_directories(None, None)
+
+    assert Path(folder) not in refused
+    assert layout / "checkout" in refused  # control
+
+
 def test_a_link_among_plain_files_is_still_followed(layout: Path) -> None:
     checkout = layout / "checkout"
     link = checkout / "linked"

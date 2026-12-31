@@ -37,6 +37,7 @@ from typing import Any
 from tensor_grep.cli import prepare_larger as _prepare_larger
 from tensor_grep.cli import prepare_protocol as _prepare_protocol
 from tensor_grep.cli.navigation.lsp_hints import attach_missing_lsp_hint
+from tensor_grep.cli.symbols_cache import _EXTRACTOR_VERSION
 
 # AGT-03 (docs/plans/2026-09-07-agentic-quality-simplification.md Task 03): the exact-string
 # validation-recipe allowlist and its selector now live in prepare_protocol.py, alongside the
@@ -49,7 +50,7 @@ _select_validation_argv = _prepare_protocol._select_validation_argv
 
 _PREPARE_CACHE_REL_PATH = Path(".tg_cache") / "prepare_v1" / "repo_map_cache.json"
 _PREPARE_CACHE_MAX_BYTES = 32 * 1024 * 1024
-_PREPARE_CACHE_SCHEMA = 1
+_PREPARE_CACHE_SCHEMA = 1 + _EXTRACTOR_VERSION  # stored maps and capsules hold its output
 _LARGER_LAZY_MIN_FILES = _prepare_larger._LARGER_LAZY_MIN_FILES
 _LARGER_SEED_CAP = _prepare_larger._LARGER_SEED_CAP
 _LARGER_EGO_MAX_FILES = _prepare_larger._LARGER_EGO_MAX_FILES

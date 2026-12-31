@@ -57,9 +57,11 @@ def _remembered(key: tuple[str, ...], build: Callable[[], _Built]) -> _Built:
     return built
 
 
+# An unclosed comment or string runs to the end: rescanning from each later opener is quadratic.
 # shortcut: block comments are not nested-aware; use the tree-sitter parse if that ever matters.
 _RUST_NON_CODE = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|(?<!\w)b?r(\#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.[^'\n]*|[^\\'\n])'""",
+    r"""//[^\n]*|/\*.*?(?:\*/|\Z)|(?<!\w)b?r(\#*)".*?(?:"\1|\Z)|"(?:\\.|[^"\\])*(?:"|\\?\Z)"""
+    r"""|'(?:\\.[^'\n]*|[^\\'\n])'""",
     re.DOTALL,
 )
 _RUST_MOD_OR_BRACE = re.compile(
@@ -69,6 +71,21 @@ _RUST_MOD_OR_BRACE = re.compile(
 
 def _rust_code_only(source: str) -> str:
     return _RUST_NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), source)
+
+
+_RUST_PUB_USE = re.compile(r"^(\s*)pub(?:\s*\([^)]*\)\s*|\s+)(?=use\s)")
+
+
+def _rust_strip_use_visibility(lines: list[str]) -> list[str]:
+    """``lines`` with the `pub` taken off a re-export, so the `use` scanners read it."""
+    if not any(_RUST_PUB_USE.match(line) for line in lines):
+        return lines
+    # Only where it is code: a `pub use` inside a comment or a string stays unread.
+    code = _rust_code_only("\n".join(lines)).split("\n")
+    return [
+        _RUST_PUB_USE.sub(r"\1", line) if _RUST_PUB_USE.match(real) else line
+        for line, real in zip(lines, code, strict=True)
+    ]
 
 
 # (file-backed module declarations, `a::b` when `mod b;` sits inside inline `mod a {}`;
@@ -371,7 +388,7 @@ def _rust_declares_crate(data: dict[str, Any], name: str) -> bool:
 def _rust_own_library_entry(
     importer: Path, crate_name: str, repo_root: Path | str | None
 ) -> Path | None:
-    """The library root of the importer's package, if ``crate_name`` is that library."""
+    """The library root ``crate_name`` names: the importer's own, or a path dependency's."""
     manifest = _rust_nearest_manifest(importer, _self._normalized_repo_root(repo_root))
     if manifest is None:
         return None
@@ -381,9 +398,71 @@ def _rust_own_library_entry(
     library, package = _toml_table(data.get("lib")), _toml_table(data.get("package"))
     name = str(library.get("name") or package.get("name") or "")
     if _self._normalize_rust_crate_name(name) != crate_name:
-        return None
+        named = package.get("build")  # `true` means the default
+        script = join_project_path(manifest.parent, named if isinstance(named, str) else "build.rs")
+        in_script = script is not None and importer == Path(os.path.normpath(script))
+        found = _rust_path_dependencies(manifest, data, in_script).get(crate_name)
+        if found is None:
+            return None
+        manifest = found / "Cargo.toml"
+        data = _rust_manifest_data(manifest) if _rust_is_file(manifest) else None
+        if data is None:
+            return None
+        library = _toml_table(data.get("lib"))
     named = join_project_path(manifest.parent, str(library.get("path", "src/lib.rs")))
     if named is None:
         return None
     entry = _self._resolved_input_path(named)
     return entry if _rust_is_file(entry) else None
+
+
+def _rust_path_dependencies(
+    manifest: Path, data: dict[str, Any], in_script: bool
+) -> dict[str, Path]:
+    """Name that code uses -> folder, for every dependency the manifest gives a path."""
+
+    def build() -> dict[str, Path]:
+        tables = [data, *map(_toml_table, _toml_table(data.get("target")).values())]
+        names: dict[str, Path] = {}
+        workspace: tuple[Path, dict[str, Any]] | None = None
+        # A build script sees only its own table. Other files get that one last: a module of
+        # the script is not recognised as such.
+        kinds: tuple[str, ...] = ("build-dependencies",)
+        if not in_script:
+            kinds = ("dependencies", "dev-dependencies", *kinds)
+        for kind in kinds:
+            keys: dict[str, Path] = {}
+            libraries: dict[str, Path] = {}
+            for key, spec in (item for t in tables for item in _toml_table(t.get(kind)).items()):
+                spec, base = _toml_table(spec), manifest.parent
+                if spec.get("workspace") is True:
+                    workspace = workspace or _rust_workspace_dependencies(manifest)
+                    base, spec = workspace[0], _toml_table(workspace[1].get(key))
+                path = spec.get("path")
+                folder = join_project_path(base, path) if isinstance(path, str) else None
+                if folder is None:
+                    continue
+                folder = Path(os.path.normpath(folder))
+                keys.setdefault(_self._normalize_rust_crate_name(key), folder)
+                # Not renamed: code uses the library's own name, which can differ from the key.
+                if "package" not in spec:
+                    found = folder / "Cargo.toml"
+                    own = (_rust_manifest_data(found) or {}) if _rust_is_file(found) else {}
+                    library = str(_toml_table(own.get("lib")).get("name") or "")
+                    libraries.setdefault(_self._normalize_rust_crate_name(library), folder)
+            for name, folder in (*keys.items(), *libraries.items()):
+                names.setdefault(name, folder)
+        return names
+
+    return _remembered(("rust_path_dependencies", str(manifest), str(in_script)), build)
+
+
+def _rust_workspace_dependencies(manifest: Path) -> tuple[Path, dict[str, Any]]:
+    """The workspace folder above ``manifest`` and its shared dependency table."""
+    for base in manifest.parents:
+        root = base / "Cargo.toml"
+        workspace = (_rust_manifest_data(root) or {}) if _rust_is_file(root) else {}
+        if "workspace" in workspace:
+            shared = _toml_table(workspace["workspace"]).get("dependencies")
+            return base, _toml_table(shared)
+    return manifest.parent, {}

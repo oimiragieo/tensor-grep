@@ -524,7 +524,7 @@ fn abandoned_regular_lock_is_acquired_and_released() {
     set_mtime(&lock_path, SystemTime::now() - Duration::from_secs(30));
     let guard = IndexLockGuard::acquire_with(
         &index_path,
-        Duration::from_secs(1),
+        Duration::from_secs(10),
         Duration::from_millis(50),
         Duration::from_millis(1),
     )

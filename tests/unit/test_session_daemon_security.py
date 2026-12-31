@@ -26,6 +26,7 @@ import pytest
 
 import tensor_grep.cli.session_daemon as session_daemon
 from tensor_grep.cli import session_store
+from tensor_grep.cli.symbols_cache import _EXTRACTOR_VERSION
 
 
 def _serve(server: session_daemon._ThreadedSessionDaemon) -> threading.Thread:
@@ -388,7 +389,7 @@ def test_daemon_request_path_field_cannot_escape_root(tmp_path: Path, monkeypatc
         session_daemon,
         "_load_payload_with_status_retry",
         lambda cache, session_id, path, *, deadline_monotonic=None: (
-            {"root": str(root), "repo_map": {}},
+            {"root": str(root), "repo_map": {}, "extractor": _EXTRACTOR_VERSION},
             "miss",
         ),
     )

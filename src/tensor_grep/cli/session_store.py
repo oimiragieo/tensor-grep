@@ -172,7 +172,7 @@ from tensor_grep.cli.session_root import (
 from tensor_grep.cli.session_root import (
     _snapshot_generation as _snapshot_generation,
 )
-from tensor_grep.cli.symbols_cache import collect_content_receipts
+from tensor_grep.cli.symbols_cache import _EXTRACTOR_VERSION, collect_content_receipts
 from tensor_grep.cli.symbols_cache_io import read_confined
 from tensor_grep.core.config import configured_positive_int
 from tensor_grep.io.confined import (
@@ -854,6 +854,10 @@ def _stale_changeset(
     }
 
 
+def _from_other_extractor(payload: dict[str, Any]) -> bool:
+    return payload.get("extractor") != _EXTRACTOR_VERSION
+
+
 def _ensure_session_not_stale(
     payload: dict[str, Any],
     *,
@@ -862,6 +866,11 @@ def _ensure_session_not_stale(
 ) -> None:
     if payload.get("snapshot_unreadable_paths", {}).get("count"):
         raise SessionStaleError("session content snapshot is incomplete; refresh before reuse")
+    if _from_other_extractor(payload):
+        raise SessionStaleError(
+            "session was saved by a tg version that reads source differently; "
+            "run tg session refresh before reuse"
+        )
     changeset = _stale_changeset(
         payload,
         detect_added_files=detect_added_files,
@@ -945,6 +954,7 @@ def open_session(
     )
     payload = {
         "version": _SESSION_VERSION,
+        "extractor": _EXTRACTOR_VERSION,
         "session_id": session_id,
         "root": str(root),
         "created_at": created_at,
@@ -1136,6 +1146,7 @@ def refresh_session(
     )
     payload = {
         "version": _SESSION_VERSION,
+        "extractor": _EXTRACTOR_VERSION,
         "session_id": session_id,
         "root": str(root),
         "created_at": created_at,
@@ -1446,7 +1457,7 @@ def _session_health_payload(
         _stale_changeset(payload, detect_added_files=False, deadline_monotonic=deadline_monotonic)
         or _empty_changeset()
     )
-    stale = _changeset_has_entries(changeset)
+    stale = _changeset_has_entries(changeset) or _from_other_extractor(payload)
     return {
         "version": _SESSION_VERSION,
         "session_id": session_id,

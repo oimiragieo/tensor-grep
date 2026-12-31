@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.repo_map_lang_js import _js_ts_dynamic_import_hit as _js_ts_dynamic_import_hit
+from tensor_grep.cli.repo_map_rust_modules import _rust_strip_use_visibility
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
 # `tensor_grep.cli.repo_map`, NOT this module: the test suite patches names there, and a
@@ -69,7 +70,7 @@ def _regex_imports_and_symbols(path: Path) -> tuple[list[str], list[dict[str, An
     symbols: list[dict[str, Any]] = []
 
     rust = path.suffix.lower() in _self._RUST_SUFFIXES
-    scanned = _self._rust_join_use_lines(lines) if rust else lines
+    scanned = _self._rust_join_use_lines(_rust_strip_use_visibility(lines)) if rust else lines
     for line_number, line in enumerate(scanned, start=1):
         if path.suffix.lower() in _self._JS_TS_SUFFIXES:
             import_match = re.match(r'^\s*import\s+.*?from\s+["\']([^"\']+)["\']', line)

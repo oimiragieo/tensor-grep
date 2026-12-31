@@ -34,7 +34,7 @@ from tensor_grep.cli.symbols_cache_io import (
 
 _SCHEMA = 1
 # Bump when an extractor reads the same bytes differently: cached `imports` are its output.
-_EXTRACTOR_VERSION = 2
+_EXTRACTOR_VERSION = 4
 _DATABASE_LIMIT = 32 * 1024 * 1024
 _ENTRY_LIMIT = 2 * 1024 * 1024
 _MAX_ENTRIES = 8192

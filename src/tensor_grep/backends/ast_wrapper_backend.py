@@ -427,7 +427,6 @@ class AstGrepWrapperBackend(ComputeBackend):
     def _parse_result(
         self,
         stdout: str,
-        fallback_file: str | None = None,
         *,
         partial: bool = False,
     ) -> SearchResult:
@@ -453,7 +452,7 @@ class AstGrepWrapperBackend(ComputeBackend):
                     "ast-grep returned an unexpected item shape on stdout (exit 0): "
                     f"expected an object, got {type(item).__name__}"
                 )
-            file_path = str(item.get("file") or fallback_file or "")
+            file_path = str(item.get("file") or "")
             text = item.get("text", "")
             match_range = item.get("range")
             if not isinstance(match_range, dict):
@@ -742,7 +741,9 @@ class AstGrepWrapperBackend(ComputeBackend):
 
         def place(file: str, *, listed: bool) -> None:
             suffix = Path(file).suffix
-            if suffix not in known and suffix == ".tsx" and suffix in parsed:
+            # One named file goes through stdin: `languageGlobs` may hide it from `--lang tsx`.
+            by_name = listed or len(paths) > 1
+            if by_name and suffix not in known and suffix == ".tsx" and suffix in parsed:
                 tsx.append(file)
             elif suffix not in known and (listed or suffix.lower() in parsed):
                 piped.append(file)
@@ -888,33 +889,4 @@ class AstGrepWrapperBackend(ComputeBackend):
     def search(
         self, file_path: str, pattern: str, config: SearchConfig | None = None
     ) -> SearchResult:
-        validate_max_count(config)
-        if not self.is_available():
-            raise BackendExecutionError(self._unavailable_message())
-
-        if config and (config.invert_match or config.word_regexp):
-            # M8 audit (twin of ast_backend): the ast-grep wrapper implements no inverted /
-            # whole-word MATCH semantics -- silently dropping `-v`/`-w` returned the wrong set.
-            # Fail closed instead of silently returning the non-inverted matches.
-            raise BackendExecutionError(
-                "invert-match (-v) / word-regexp (-w) are not supported for AST structural "
-                "search; use plain `tg search` for inverted or whole-word matching."
-            )
-
-        try:
-            cmd, context = self._build_command(pattern, [file_path], config=config)
-            with context:
-                result = self._run_ast_grep_command(
-                    cmd,
-                    input_text=config.ast_stdin_input if config and config.ast_stdin else None,
-                )
-                self._record_pattern_problem(pattern, result, self._effective_lang(config))
-                partial = self._raise_for_nonzero(result)
-                return self._cap_to_max_count(
-                    self._parse_result(result.stdout, fallback_file=file_path, partial=partial),
-                    config,
-                )
-        except BackendExecutionError:
-            raise
-        except Exception as e:
-            raise BackendExecutionError(f"AstGrepWrapperBackend failed: {e}") from e
+        return self.search_many([file_path], pattern, config)

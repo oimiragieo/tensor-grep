@@ -104,7 +104,13 @@ def resolved_input_path(path: str | Path) -> Path:
     expanded = Path(path).expanduser()
     if authenticated_content_sizes_active() or authenticated_scan_paths() is not None:
         return Path(os.path.abspath(expanded))
-    return expanded.resolve()
+    # A relative path means something else once the current folder changes, so ask every time.
+    if not expanded.is_absolute():
+        return expanded.resolve()
+    # Remembered for one request, so a security check of where a path leads must resolve it itself.
+    from tensor_grep.cli.repo_map_cache import _resolved_path_str  # it imports this module
+
+    return Path(_resolved_path_str(str(expanded)))
 
 
 def file_size_with_receipt(path: Path) -> int:
