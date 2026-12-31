@@ -59,6 +59,23 @@ def _machine_key_path() -> Path:
     return _os_account_state_root() / "tensor-grep-symbol-cache" / "signing-key.json"
 
 
+def key_folder_hint() -> str:
+    """Why the key has no usable folder and what to do about it; empty when it has one."""
+    from tensor_grep.cli import session_daemon_trust as trust
+
+    try:
+        folder = _machine_key_path().parent
+        if not folder.is_dir():
+            return f"tg has no usable folder for its signing key ({folder}); correct that and then "
+        why = trust._ancestors_refusal(folder)
+    except (OSError, RuntimeError):
+        return ""
+    if why is None:
+        return ""
+    remedy = "run `chmod go-w` on it" if "writable_by_others" in why else "correct that"
+    return f"tg does not trust the folder of its signing key ({why}); {remedy} and then "
+
+
 def _rust_machine_key_path() -> Path:
     """Location of Rust's raw 32-byte machine HMAC master secret (`rust_core/src/machine_key.rs`)."""
     return _os_account_state_root() / "tensor-grep" / "machine_mac_v1.key"

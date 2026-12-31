@@ -71,6 +71,22 @@ def _workflow_view(raw: bytes) -> tuple[dict, dict] | None:
         return None
 
 
+def _only_the_version_differs(root: Path, base: str, head: str, paths: list[str]) -> bool:
+    """A release changes the version number in many files and nothing that can be measured."""
+    versions = []
+    for sha in (base, head):
+        project = _git(root, "show", f"{sha}:pyproject.toml") or b""
+        found = re.search(rb'^version = "(\d+\.\d+\.\d+)"', project, re.MULTILINE)
+        if found is None:
+            return False
+        versions.append(found[1])
+    for path in paths:
+        old, new = (_git(root, "show", f"{sha}:{path}") for sha in (base, head))
+        if old is None or new is None or old.replace(*versions) != new:
+            return False
+    return True
+
+
 def _valid_sha(value: object) -> bool:
     return (
         isinstance(value, str)
@@ -128,8 +144,10 @@ def _decision() -> bool:
             new_view = _workflow_view(new) if new is not None else None
             if old_view is None or new_view is None or old_view != new_view:
                 return True
-        return any(
+        measured = [
             path
+            for path in paths
+            if path
             not in {
                 _SELF,
                 _CI,
@@ -140,8 +158,8 @@ def _decision() -> bool:
                 and path.endswith(".py")
             )
             and not (path.endswith(".md") and (path.startswith("docs/") or "/" not in path))
-            for path in paths
-        )
+        ]
+        return bool(measured) and not _only_the_version_differs(root, base, head, measured)
     except (OSError, ValueError, KeyError, TypeError, UnicodeError, RecursionError):
         return True
 

@@ -1343,10 +1343,21 @@ def execute_rewrite_apply_json(
     )
     earlier_checkpoints = checkpoint_ids(path) if rolls_back and not python_checkpoint else set()
     if python_checkpoint:
-        try:
-            from tensor_grep.cli.checkpoint_store import create_checkpoint
+        from tensor_grep.cli.checkpoint_store import create_checkpoint
+        from tensor_grep.cli.git_project_config import GitRefused
 
+        try:
             checkpoint_payload = create_checkpoint(path).__dict__
+        except GitRefused as exc:  # expected, so no traceback
+            print(f"Error: cannot create a checkpoint: {exc}", file=sys.stderr)
+            return (
+                _rewrite_error(
+                    "Failed to create checkpoint: git was not started in this project; "
+                    "the reason is on stderr.",
+                    code="checkpoint",
+                ),
+                1,
+            )
         except Exception as exc:
             _log_tool_exception("create_checkpoint", exc)
             return (

@@ -88,6 +88,30 @@ def test_old_relevant_name_is_not_lost(repo, action):
     assert decision(root, base)
 
 
+@pytest.mark.parametrize("extra", ["", "src", "setting", "added"])
+def test_a_change_of_only_the_version_number_is_not_measured(repo, extra):
+    root, _ = repo
+
+    def write(version):
+        (root / "rust_core").mkdir(exist_ok=True)
+        (root / "pyproject.toml").write_text(f'[project]\nversion = "{version}"\n')
+        (root / "rust_core/Cargo.toml").write_text(f'version = "{version}"\nlto = true\n')
+        (root / "CHANGELOG.md").write_text(f"## v{version}\n")
+
+    write("1.2.3")
+    base = commit(root)
+    write("1.2.4")
+    if extra == "src":
+        (root / "src/old.py").write_text("changed\n")
+    elif extra == "setting":
+        (root / "rust_core/Cargo.toml").write_text('version = "1.2.4"\nlto = false\n')
+    elif extra == "added":
+        (root / "src/new.py").write_text("1.2.4\n")
+    commit(root)
+    for event in ("push", "pull_request"):
+        assert decision(root, base, event) is bool(extra)
+
+
 def test_uncertain_events_and_git_failures_run(repo):
     root, base = repo
     (root / "docs.md").write_text("changed\n")

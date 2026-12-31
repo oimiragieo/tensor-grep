@@ -1332,9 +1332,11 @@ def get_session(session_id: str, path: str = ".") -> dict[str, Any]:
     payload = _get_session_unverified(session_id, path)
     root = _session_root_for_payload(session_id, path)
     if payload.get("session_id") != session_id or not verified_session(payload, root):
+        from tensor_grep.cli.symbols_cache_auth import key_folder_hint
+
         raise SessionStaleError(
             "session snapshot authentication failed or is unavailable; "
-            "run tg session refresh before reuse (unsigned legacy sessions require refresh)"
+            f"{key_folder_hint()}run tg session refresh before reuse (unsigned legacy sessions require refresh)"
         )
     return payload
 
