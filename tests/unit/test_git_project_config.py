@@ -749,3 +749,13 @@ def test_a_head_file_does_not_change_which_filters_count(tmp_path: Path) -> None
 
     assert _refused(inner) == ""
     assert "would run a program" in _refused(outer / "sub")
+
+
+def test_the_native_checkpoint_question_refuses_when_it_sees_no_metadata(tmp_path: Path) -> None:
+    stdout, stderr, code = sidecar._dispatch_request({
+        "command": "git_check",
+        "args": [str(tmp_path)],
+    })
+
+    assert (stdout, code) == ("", 1)
+    assert REFUSED in stderr and "no repository metadata" in stderr

@@ -850,3 +850,16 @@ fn c20_r2_repeated_text_and_json_flags_parse() {
     let positional = PositionalCli::try_parse_from(["tg", "--json", "--json", "needle"]);
     assert!(positional.is_ok(), "{:?}", positional.err());
 }
+
+#[cfg(windows)]
+#[test]
+fn a_checkpoint_folder_that_is_not_unicode_is_refused() {
+    use std::os::windows::ffi::OsStringExt;
+
+    // git would be given a different name, so nothing about this folder could be checked.
+    let folder = OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd800]);
+    let error = super::checkpoint_git::check_git_project(std::path::Path::new(&folder))
+        .expect_err("must refuse");
+
+    assert!(error.to_string().contains("not valid Unicode"), "{error}");
+}

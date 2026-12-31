@@ -69,6 +69,33 @@ fn apply(repo: &Path) -> Command {
     command
 }
 
+/// Puts a recording stand-in first on PATH as git.
+fn record_git(directory: &Path, command: &mut Command) -> PathBuf {
+    let bin = directory.join("bin");
+    fs::create_dir(&bin).unwrap();
+    build_stub(&bin, "git.exe");
+    let marker = directory.join("marker");
+    let mut path = vec![bin];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    command
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("TG_TEST_MARKER", &marker);
+    marker
+}
+
+const REMEDY: &str =
+    "install or update the tensor-grep Python package, or run without --checkpoint";
+
+/// The sidecar answers with `reply` in place of the installed package.
+fn apply_with_reply(directory: &Path, repo: &Path, reply: &str) -> Output {
+    let script = directory.join("reply.py");
+    fs::write(&script, format!("print('{reply}')\n")).unwrap();
+    apply(repo)
+        .env("TG_SIDECAR_SCRIPT", script)
+        .output()
+        .unwrap()
+}
+
 fn checkpoint(output: &Output) -> Value {
     assert!(
         output.status.success(),
@@ -94,18 +121,10 @@ fn metadata_naming_another_computer_starts_no_git() {
     fs::create_dir(&repo).unwrap();
     fs::write(repo.join("app.py"), "foo()\n").unwrap();
     fs::write(repo.join(".git"), "gitdir: //host.invalid/share\n").unwrap();
-    let bin = dir.path().join("bin");
-    fs::create_dir(&bin).unwrap();
-    build_stub(&bin, "git.exe");
-    let marker = dir.path().join("marker");
-    let mut path = vec![bin];
-    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let mut command = apply(&repo);
+    let marker = record_git(dir.path(), &mut command);
 
-    let output = apply(&repo)
-        .env("PATH", std::env::join_paths(path).unwrap())
-        .env("TG_TEST_MARKER", &marker)
-        .output()
-        .unwrap();
+    let output = command.output().unwrap();
 
     assert!(!marker.exists(), "git was started");
     assert_refused(&repo, &output, "names a path on another drive or computer");
@@ -123,6 +142,7 @@ fn a_check_that_cannot_run_refuses_the_checkpoint() {
         .unwrap();
 
     assert_refused(&repo, &output, "git was not started");
+    assert_refused(&repo, &output, REMEDY);
 }
 
 #[test]
@@ -164,4 +184,44 @@ fn a_project_filter_does_not_stop_the_checkpoint() {
 
     assert_eq!(summary["mode"], "git-worktree-snapshot");
     assert_eq!(summary["file_count"], 4);
+}
+
+#[test]
+fn a_bare_repository_layout_is_checked_without_dot_git() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join("app.py"), "foo()\n").unwrap();
+    fs::write(repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(repo.join("commondir"), "//host.invalid/share\n").unwrap();
+    let mut command = apply(&repo);
+    let marker = record_git(dir.path(), &mut command);
+
+    let output = command.output().unwrap();
+
+    assert!(!marker.exists(), "git was started");
+    assert_refused(&repo, &output, "names a path on another drive or computer");
+}
+
+#[test]
+fn an_older_package_is_told_what_to_do() {
+    let dir = tempdir().unwrap();
+    let repo = repository(dir.path());
+    let reply =
+        r#"{"stdout":"","stderr":"Unsupported sidecar command: git_check","exit_code":2,"pid":1}"#;
+
+    let output = apply_with_reply(dir.path(), &repo, reply);
+
+    assert_refused(&repo, &output, REMEDY);
+}
+
+#[test]
+fn an_empty_reason_is_still_readable() {
+    let dir = tempdir().unwrap();
+    let repo = repository(dir.path());
+    let reply = r#"{"stdout":"","stderr":"","exit_code":1,"pid":1}"#;
+
+    let output = apply_with_reply(dir.path(), &repo, reply);
+
+    assert_refused(&repo, &output, "the settings check gave no reason");
 }
