@@ -87,3 +87,9 @@ def test_native_help_uses_configured_binary(
     help_test()
 
     assert calls == [[str(executable), command, "--help"]]
+
+
+def test_the_configured_binary_above_is_forgotten() -> None:
+    from tensor_grep.cli.runtime_paths import resolve_native_tg_binary
+
+    assert resolve_native_tg_binary.cache_info().currsize == 0
