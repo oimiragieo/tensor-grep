@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-JOBS = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+WORKFLOW = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))
+JOBS = WORKFLOW["jobs"]
 
 
 def test_release_depends_on_required_verdict_and_verified_packages():
@@ -14,6 +15,17 @@ def test_release_depends_on_required_verdict_and_verified_packages():
     steps = JOBS["publish-github-release-assets"]["steps"]
     upload = next(step for step in steps if step.get("name") == "Upload GitHub release assets")
     assert upload["with"]["draft"] is True
+
+
+@pytest.mark.parametrize("job", ["publish-github-release-assets", "publish-pypi"])
+def test_publishing_stops_when_the_tag_is_not_the_tested_commit(job):
+    checkout, verify = JOBS[job]["steps"][:2]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert verify == {
+        "name": "Verify checkout matches the release commit",
+        "run": 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
+    }
+    assert "defaults" not in WORKFLOW.keys() | JOBS[job].keys()
 
 
 @pytest.mark.parametrize(
