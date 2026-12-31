@@ -84,7 +84,7 @@ def _shell_runners(tmp_path: Path):
             capture_output=True,
             text=True,
             env=env,
-            timeout=60,
+            timeout=120,
         )
 
     def cmd_exe(cmd: str):

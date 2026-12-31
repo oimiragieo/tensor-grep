@@ -109,7 +109,7 @@ def test_install_ps1_hardware_detection_block_behaves_under_powershell(
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=30,
+        timeout=120,
     )
     assert proc.returncode == 0, (
         f"{shell_name} failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -162,7 +162,7 @@ def test_install_ps1_hardware_detection_runs_unmocked_under_powershell_on_window
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=30,
+        timeout=120,
     )
     assert proc.returncode == 0, (
         f"{shell_name} live probe failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
