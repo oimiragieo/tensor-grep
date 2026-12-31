@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import stat
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath
@@ -101,8 +102,10 @@ def unsaved_paths(
         parents = PurePosixPath(path).parents
         return any(os.path.normcase(name) in known for name in (path, *(f"{p}/" for p in parents)))
 
-    def content(path: Path) -> bytes | None:
-        return path.read_bytes() if path.is_file() else None
+    def content(path: Path) -> str | bytes | None:  # never reads through a link
+        if path.is_symlink():
+            return os.readlink(path)
+        return _content_digest(path) if path.is_file() else None
 
     rules = [p for p in {*entries, *new_paths} if p.split("/")[-1] == ".gitignore"]
     if not isinstance(ignored, list) and any(
@@ -115,8 +118,9 @@ def unsaved_paths(
         created = created + raw_time.isdigit() if time_known else math.inf
         missing: dict[int, list[Path]] = defaultdict(list)
         for path in saved:
-            if not os.path.lexists(root / path) and (snapshot_dir / path).is_file():
-                missing[(snapshot_dir / path).stat().st_size].append(snapshot_dir / path)
+            copy = snapshot_dir / path
+            if not os.path.lexists(root / path) and copy.is_file() and not copy.is_symlink():
+                missing[copy.stat().st_size].append(copy)
         digests: dict[int, set[bytes]] = {}
 
         def older(path: str) -> bool:
@@ -124,7 +128,7 @@ def unsaved_paths(
             if min(info.st_mtime, info.st_ctime) >= created:  # Windows: st_ctime is the creation
                 return False
             size = info.st_size
-            if size not in missing or not (root / path).is_file():
+            if size not in missing or not stat.S_ISREG(info.st_mode):
                 return True
             if size not in digests:
                 digests[size] = {_content_digest(copy) for copy in missing[size]}

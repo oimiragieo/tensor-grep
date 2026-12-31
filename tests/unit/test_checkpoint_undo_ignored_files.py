@@ -328,3 +328,22 @@ def test_a_failed_undo_keeps_the_edit_in_a_file_renamed_only_in_case(
 
     assert (root / "a.py").read_text(encoding="utf-8") == "edited\n"
     assert (root / "b.py").read_text(encoding="utf-8") == "b = 2\n"
+
+
+@requires_checkpoint_creation
+def test_an_ignore_file_replaced_by_a_link_is_not_read_through_the_link(
+    root: Path, tmp_path: Path
+) -> None:
+    checkpoint_id = _create(root, old_format=True)
+    outside = tmp_path / "outside"
+    (root / ".gitignore").rename(outside)
+    try:
+        (root / ".gitignore").symlink_to(outside)
+    except OSError:
+        pytest.skip("links need a privilege on this computer")
+    (root / "new.py").write_text("new\n", encoding="utf-8")
+
+    result = checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    assert "new.py" in result.kept_paths  # same text behind the link, but the ignore file differs
+    assert outside.exists() and not (root / ".gitignore").is_symlink()
