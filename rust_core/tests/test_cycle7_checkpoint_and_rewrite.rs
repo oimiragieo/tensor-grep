@@ -60,6 +60,17 @@ fn resolve_python() -> PathBuf {
     PathBuf::from("python")
 }
 
+/// `tg` with the repository's Python named, as `test_c21_run_policy.rs` does.
+#[cfg(windows)]
+fn tg() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tg"));
+    command
+        .env("PYTHONPATH", repo_root().join("src"))
+        .env("TG_SIDECAR_PYTHON", resolve_python())
+        .env_remove("VIRTUAL_ENV");
+    command
+}
+
 #[cfg(windows)]
 fn init_git_repo(repo: &Path) {
     for args in [
@@ -96,7 +107,7 @@ fn c7_01_native_git_root_checkpoint_roundtrips_with_python_undo() {
     fs::write(&target_file, "foo()\n").unwrap();
     init_git_repo(&repo);
 
-    let apply_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+    let apply_out = tg()
         .current_dir(&repo)
         .args([
             "run",
@@ -153,7 +164,7 @@ fn c7_01_native_git_root_checkpoint_roundtrips_with_python_undo() {
     assert_eq!(fs::read_to_string(&target_file).unwrap(), "foo()\n");
 
     // Negative/control arm: subdirectory inside the same git repo stays filesystem-snapshot
-    let sub_out = Command::new(env!("CARGO_BIN_EXE_tg"))
+    let sub_out = tg()
         .current_dir(&repo)
         .args([
             "run",
@@ -412,7 +423,7 @@ fn c7_01_native_git_root_checkpoint_handles_dangling_symlink_and_gitlink_submodu
         assert!(add_link.status.success());
     }
 
-    let root_apply = Command::new(env!("CARGO_BIN_EXE_tg"))
+    let root_apply = tg()
         .current_dir(&main_repo)
         .args([
             "run",
