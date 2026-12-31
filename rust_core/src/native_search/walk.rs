@@ -658,6 +658,9 @@ pub(super) fn build_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher>
         builder.line_terminator(Some(b'\0'));
     } else if config.crlf {
         builder.crlf(true);
+    } else {
+        // Refuses a pattern that needs a line break, as rg does, instead of finding nothing.
+        builder.line_terminator(Some(b'\n'));
     }
     if patterns.len() == 1 {
         builder.build(patterns[0]).with_context(|| {

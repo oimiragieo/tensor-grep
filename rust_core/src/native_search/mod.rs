@@ -376,9 +376,7 @@ fn strip_native_line_terminator_for_config<'a>(
 }
 
 /// Produce the exact bytes to write for a matched line using a precompiled `RegexMatcher`,
-/// applying `--replace` only when the line is valid UTF-8. A line that is not valid UTF-8
-/// passes through completely unmodified -- `--replace` combined with binary/Latin-1 content has
-/// no well-defined substitution semantics.
+/// applying `--replace` to the bytes, so also in a line that is not valid UTF-8, as rg does.
 pub fn render_native_matched_line_bytes_with_matcher<'a>(
     matcher: &RegexMatcher,
     replacement: Option<&str>,
@@ -387,9 +385,6 @@ pub fn render_native_matched_line_bytes_with_matcher<'a>(
     let Some(replacement) = replacement else {
         return Ok(Cow::Borrowed(raw));
     };
-    if std::str::from_utf8(raw).is_err() {
-        return Ok(Cow::Borrowed(raw));
-    }
 
     let mut caps = matcher
         .new_captures()
