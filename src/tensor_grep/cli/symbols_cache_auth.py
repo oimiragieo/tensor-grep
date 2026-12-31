@@ -23,8 +23,21 @@ def _os_account_state_root() -> Path:
         get_folder = shell.SHGetKnownFolderPath
         get_folder.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p]
         get_folder.restype = ctypes.c_long
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        open_token = ctypes.WinDLL("advapi32").OpenProcessToken
+        open_token.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        # Without the user's token Windows expands USERPROFILE from this process's environment.
+        token, access = wintypes.HANDLE(), 0x4 | 0x8  # TOKEN_IMPERSONATE | TOKEN_QUERY
+        if not open_token(kernel.GetCurrentProcess(), access, ctypes.byref(token)):
+            raise OSError("machine key account directory unavailable")
         allocated = ctypes.c_void_p()
-        if get_folder(ctypes.byref(identifier), 0, None, ctypes.byref(allocated)) != 0:
+        try:
+            failed = get_folder(ctypes.byref(identifier), 0, token, ctypes.byref(allocated)) != 0
+        finally:
+            kernel.CloseHandle(token)
+        if failed:
             raise OSError("machine key account directory unavailable")
         try:
             return Path(ctypes.wstring_at(allocated))

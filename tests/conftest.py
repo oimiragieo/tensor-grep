@@ -21,11 +21,6 @@ if str(SRC_DIR) not in pythonpath_entries:
 
 
 def pytest_configure(config):
-    if sys.platform == "win32":
-        # Windows remembers the first answer per process, so ask before a test swaps USERPROFILE.
-        from tensor_grep.cli.symbols_cache_auth import _os_account_state_root
-
-        _os_account_state_root()
     try:
         import torch
 
