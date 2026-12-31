@@ -41,7 +41,7 @@ pub(super) fn ensure_template_vars_captured(
     pattern: &Pattern,
     template: &str,
 ) -> Result<()> {
-    if has_anonymous_capture(pattern_text) && has_anonymous_capture(template) {
+    if pattern_text.contains("$$$") && has_anonymous_capture(template) {
         anyhow::bail!(
             "Invalid rewrite: `$$$` without a name cannot be used in the replacement; name it in both, for example `$$$ARGS`"
         );
@@ -100,15 +100,15 @@ pub(super) fn render_replacement(
     for (var, name) in template_vars(template) {
         out.push_str(&template[at..var.start].replace('\n', &own_line_break));
         at = var.end;
-        // One name can stand for a single and for a multiple capture.
+        // One name can stand for a single and for a multiple capture, which may be empty.
         let single = env.get_match(name).map(|node| vec![node.clone()]);
-        let multiple = env.get_multiple_matches(name);
-        let nodes = match single {
-            Some(single) if multiple.is_empty() || !template[var.clone()].starts_with("$$$") => {
-                single
-            }
-            _ => multiple,
-        };
+        let multiple = env.get_labels(name).cloned();
+        let nodes = if template[var.clone()].starts_with("$$$") {
+            multiple.or(single)
+        } else {
+            single.or(multiple)
+        }
+        .unwrap_or_default();
         let (Some(first), Some(last)) = (nodes.first(), nodes.last()) else {
             continue;
         };

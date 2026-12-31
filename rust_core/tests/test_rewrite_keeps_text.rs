@@ -104,6 +104,17 @@ fn a_name_used_for_one_and_for_many_keeps_both() {
         ),
         "bar(2, 3, 1)\n"
     );
+    // Nothing captured is not the same as no capture.
+    assert_eq!(
+        rewritten(
+            "py",
+            "python",
+            "foo().bar(1)\n",
+            "foo($$$A).bar($A)",
+            "foo2($$$A).bar($A)",
+        ),
+        "foo2().bar(1)\n"
+    );
 }
 
 #[test]
@@ -130,6 +141,7 @@ fn an_unknown_variable_is_refused_before_anything_is_written() {
         ("foo($A, $B)", "$$$REST", "$$$REST"),
         ("foo($_A, $B)", "bar($_A, $B)", "$_A"),
         ("foo($$$)", "bar($$$)", "$$$"),
+        ("foo($$$ARGS)", "bar($$$)", "$$$"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_tg"))
             .args(["run", "--lang", "python", "-p", pattern, "-r", template])
