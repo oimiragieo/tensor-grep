@@ -574,6 +574,9 @@ jobs:
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 75 }}
     permissions:
       contents: read
+    env:
+      # Link-time optimization doubles the compile time. Main and releases keep it.
+      CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'pull_request' && 'off' || 'fat' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1078,6 +1081,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    env:
+      # Link-time optimization doubles the compile time. Main and releases keep it.
+      CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'pull_request' && 'off' || 'fat' }}
     strategy:
       fail-fast: false
       # CI-cost discipline (2026-09-13): this matrix is deliberately NOT gated to the monthly

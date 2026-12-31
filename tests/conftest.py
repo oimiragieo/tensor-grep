@@ -345,6 +345,21 @@ def _host_kernel_is_not_a_wsl_signal():
         runtime_paths._kernel_reports_wsl = original
 
 
+@pytest.fixture(autouse=True)
+def _program_lookups_start_fresh():
+    """What one test makes of ripgrep, or of a folder it names, must not reach the next one.
+
+    A test that patched ``shutil.which`` left "no ripgrep" cached for the whole worker process.
+    """
+    from tensor_grep.cli import runtime_paths
+    from tensor_grep.io import trusted_paths
+
+    yield
+    runtime_paths._find_rg.cache_clear()
+    trusted_paths._NAMED.clear()
+    trusted_paths._TYPED.clear()
+
+
 _CI_HOTSPOT_ROWS: pytest.StashKey[list[tuple[str, float, float, str]]] = pytest.StashKey()
 
 
