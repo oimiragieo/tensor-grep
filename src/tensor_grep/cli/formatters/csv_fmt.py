@@ -2,7 +2,7 @@ import csv
 import io
 
 from tensor_grep.cli.formatters.base import OutputFormatter
-from tensor_grep.core.result import SearchResult
+from tensor_grep.core.result import SearchResult, is_context_match
 
 
 def _safe_cell(value: str) -> str:
@@ -25,6 +25,8 @@ class CsvFormatter(OutputFormatter):
             return output.getvalue().rstrip("\r\n")
         writer.writerow(["file", "line_number", "text"])
         for match in result.matches:
+            if is_context_match(match):
+                continue
             writer.writerow([
                 _safe_cell(match.file),
                 match.line_number,

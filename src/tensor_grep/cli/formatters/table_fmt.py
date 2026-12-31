@@ -1,5 +1,5 @@
 from tensor_grep.cli.formatters.base import OutputFormatter
-from tensor_grep.core.result import SearchResult
+from tensor_grep.core.result import SearchResult, is_context_match
 
 
 def _escape_tsv_cell(value: str) -> str:
@@ -15,6 +15,8 @@ class TableFormatter(OutputFormatter):
             return "\n".join(lines)
         lines = ["File\tLine\tMatch"]
         for match in result.matches:
+            if is_context_match(match):
+                continue
             lines.append(
                 f"{_escape_tsv_cell(match.file)}\t{match.line_number}\t"
                 f"{_escape_tsv_cell(match.text)}"
