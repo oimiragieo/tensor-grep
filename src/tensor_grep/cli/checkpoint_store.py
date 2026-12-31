@@ -794,7 +794,7 @@ def _snapshot_entries(scope: _CheckpointScope) -> tuple[dict[str, bool], list[st
         return _git_snapshot_entries(scope.root)
     return filesystem_snapshot_entries(
         scope.root,
-        is_build_output=build_output_check(scope.root, _git_ls_files),
+        is_build_output=build_output_check(_git_ls_files),
         walk_fn=os.walk,
     ), []
 

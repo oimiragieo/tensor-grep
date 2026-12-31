@@ -20,6 +20,7 @@ _IGNORED_DIRS = frozenset(
 )
 _BUILD_DIRS = frozenset({"artifacts", "build", "dist", "site", "target"})
 DISCOVERY_IGNORED_DIRS = _IGNORED_DIRS | (_BUILD_DIRS - {"artifacts"})
+_JUNCTION = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
 _CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55"  # https://bford.info/cachedir/
 
 
@@ -66,34 +67,40 @@ def filesystem_snapshot_entries(
     return dict(sorted(entries.items()))
 
 
-def build_output_check(
-    root: Path, git_ls_files: Callable[..., list[str]]
-) -> Callable[[Path], bool]:
+def build_output_check(git_ls_files: Callable[..., list[str]]) -> Callable[[Path], bool]:
     """Tell a folder of build output from source in a folder of that name.
 
-    Output is what git ignores or what carries the cache tag that Cargo and others write.
+    Output is what the nearest repository ignores or what carries the cache tag that Cargo and
+    others write. A junction is not followed, like a symlink.
     """
 
     @cache
-    def ignored() -> frozenset[str]:
+    def ignored(repository: Path) -> frozenset[str]:
+        # Asked at the top: git fails for a folder deep inside an ignored one.
         try:
             listed = git_ls_files(
-                root, "--others", "--ignored", "--exclude-standard", "--directory"
+                repository, "--others", "--ignored", "--exclude-standard", "--directory"
             )
         except (FileNotFoundError, subprocess.CalledProcessError):
-            return frozenset()  # no git or no repository: save the folder
+            return frozenset()  # git is missing or refuses: save the folder
         return frozenset(listed)
 
     def is_build_output(directory: Path) -> bool:
-        if not has_build_name(directory):
+        if not has_build_name(directory) or not directory.is_dir():
             return False
-        tag = directory / "CACHEDIR.TAG"
-        if tag.is_file() and not tag.is_symlink():
-            with tag.open("rb") as handle:
-                if handle.read(len(_CACHE_TAG)) == _CACHE_TAG:
+        if getattr(directory.lstat(), "st_reparse_tag", 0) == _JUNCTION:
+            return True
+        for repository in directory.parents:
+            if os.path.lexists(repository / ".git"):
+                relative = PurePosixPath(directory.relative_to(repository).as_posix())
+                if any(f"{p}/" in ignored(repository) for p in (relative, *relative.parents)):
                     return True
-        relative = PurePosixPath(directory.relative_to(root).as_posix())
-        return any(f"{path}/" in ignored() for path in (relative, *relative.parents))
+                break
+        tag = directory / "CACHEDIR.TAG"
+        if not tag.is_file() or tag.is_symlink():
+            return False
+        with tag.open("rb") as handle:
+            return handle.read(len(_CACHE_TAG)) == _CACHE_TAG
 
     return is_build_output
 

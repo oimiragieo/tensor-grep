@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -71,3 +72,41 @@ def test_below_a_repository_only_ignored_build_folders_are_not_saved(tmp_path: P
     _write(tmp_path / "pkg" / "out" / "target" / "c.o", "output\n")
 
     assert _saved(tmp_path / "pkg")[1] == {"build/a.py"}
+
+
+@pytest.mark.parametrize("scope", ["ign", "ign/sub"])
+@requires_checkpoint_creation
+def test_build_folders_below_an_ignored_folder_are_not_saved(tmp_path: Path, scope: str) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
+    _write(tmp_path / ".gitignore", "ign/\n")
+    _write(tmp_path / scope / "a.py", "a\n")
+    _write(tmp_path / scope / "build" / "b.py", "output\n")
+    _write(tmp_path / scope / "x" / "dist" / "c.py", "output\n")
+
+    assert _saved(tmp_path / scope)[1] == {"a.py"}
+
+
+@requires_checkpoint_creation
+def test_the_rules_of_a_nested_repository_count(tmp_path: Path) -> None:
+    app = tmp_path / "app"
+    subprocess.run(["git", "init", "-q", str(app)], check=True, capture_output=True)
+    _write(app / ".gitignore", "dist/\n")
+    _write(app / "dist" / "big.js", "output\n")
+    _write(app / "build" / "a.py", "a\n")
+
+    assert _saved(tmp_path)[1] == {"app/.gitignore", "app/build/a.py"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions exist on Windows only")
+@requires_checkpoint_creation
+def test_a_junction_with_a_build_name_is_not_followed(tmp_path: Path) -> None:
+    _write(tmp_path / "outside" / "secret.txt", "secret\n")
+    root = tmp_path / "project"
+    _write(root / "a.py", "a\n")
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(root / "build"), str(tmp_path / "outside")],
+        check=True,
+        capture_output=True,
+    )
+
+    assert _saved(root)[1] == {"a.py"}
