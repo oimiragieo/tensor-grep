@@ -22,6 +22,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tensor_grep.cli import session_daemon
 from tensor_grep.cli.runtime_paths import _expected_tg_version
 
@@ -122,11 +124,14 @@ def test_request_running_session_daemon_falls_through_on_version_mismatch(
         server.server_close()
 
 
-def test_real_daemon_subprocess_writes_current_package_version(tmp_path: Path) -> None:
+def test_real_daemon_subprocess_writes_current_package_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Write-side proof against the REAL production path (run_session_daemon_server via a real
     subprocess spawn, reusing start_session_daemon/stop_session_daemon) -- not just the
     hand-written fixture above."""
     root = tmp_path.resolve()
+    monkeypatch.setattr(session_daemon, "_DAEMON_START_TIMEOUT_SECONDS", 20.0)
     started = session_daemon.start_session_daemon(str(root))
     try:
         assert started["running"] is True

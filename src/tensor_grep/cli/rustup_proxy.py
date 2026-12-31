@@ -29,7 +29,6 @@ _ERROR_NO_MORE_FILES = 18
 _FileSig = tuple[int, int, int, int, int, int]
 _DirSig = tuple[int, int]
 _CACHE_LOCK = threading.RLock()
-_SETTINGS_TOML_CACHE: tuple[int, int, int, int, dict[str, Any]] | None = None
 _RUST_PATH_STATE_CACHE: dict[
     tuple[str, str, str, str, str, str, str, str],
     tuple[
@@ -50,10 +49,8 @@ _WIN_ATTR_API: tuple[Any, Any] | None = None
 
 
 def clear_rustup_proxy_caches() -> None:
-    """Clear bounded rustup settings and PATH lookup caches."""
-    global _SETTINGS_TOML_CACHE
+    """Clear the bounded PATH lookup cache."""
     with _CACHE_LOCK:
-        _SETTINGS_TOML_CACHE = None
         _RUST_PATH_STATE_CACHE.clear()
 
 
@@ -218,7 +215,6 @@ def _is_rustup_proxy_binary(candidate: Path) -> bool:
 
 
 def _load_rustup_settings(settings_path: Path) -> dict[str, Any] | None:
-    global _SETTINGS_TOML_CACHE
     try:
         fd, st = _open_regular_file(settings_path)
     except (FileNotFoundError, NotADirectoryError):
@@ -228,11 +224,6 @@ def _load_rustup_settings(settings_path: Path) -> dict[str, Any] | None:
     try:
         if st.st_size > _RUSTUP_SETTINGS_FILE_MAX_BYTES:
             return None
-        key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-        with _CACHE_LOCK:
-            cached = _SETTINGS_TOML_CACHE
-            if cached is not None and cached[:4] == key:
-                return cached[4]
         settings_text = _read_bounded_utf8_from_fd(fd, st, _RUSTUP_SETTINGS_FILE_MAX_BYTES)
     except OSError:
         return None
@@ -241,12 +232,9 @@ def _load_rustup_settings(settings_path: Path) -> dict[str, Any] | None:
     if settings_text is None:
         return None
     try:
-        parsed = tomllib.loads(settings_text)
+        return tomllib.loads(settings_text)
     except (ValueError, RecursionError):  # ValueError: also a number too long to convert
         return None
-    with _CACHE_LOCK:
-        _SETTINGS_TOML_CACHE = (*key, parsed)
-    return parsed
 
 
 def _resolve_rustup_active_toolchain(workspace_root: Path | None = None) -> str | None:
