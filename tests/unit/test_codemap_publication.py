@@ -5,6 +5,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -326,8 +327,17 @@ with publication_lock(Path(sys.argv[1]), Path(sys.argv[2]), create=True):
             process.stdin.write("x")
             process.stdin.flush()
         process.wait(timeout=15)
-        with publication_lock(output, index, create=False) as state:
-            assert state.unchanged()
+        # Windows frees the locks of a terminated process shortly after its end, not at once.
+        deadline = time.monotonic() + (10 if create else 0)
+        while True:
+            try:
+                with publication_lock(output, index, create=False) as state:
+                    assert state.unchanged()
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
     finally:
         if process.poll() is None:
             process.kill()

@@ -157,7 +157,6 @@ _DOCTOR_GPU_PROBE_PATH_NOT_FOUND_STATUS_CROSS_DOMAIN = (
 _DOCTOR_GPU_PROBE_PATH_NOT_FOUND_STATUS_SAME_DOMAIN = (
     _doctor_report._DOCTOR_GPU_PROBE_PATH_NOT_FOUND_STATUS_SAME_DOMAIN
 )
-_DOCTOR_LSP_WORKSPACE_ERROR_MARKERS = _doctor_report._DOCTOR_LSP_WORKSPACE_ERROR_MARKERS
 _DOCTOR_RUST_ANALYZER_MISSING_COMPONENT_TOOLCHAIN_RE = (
     _doctor_report._DOCTOR_RUST_ANALYZER_MISSING_COMPONENT_TOOLCHAIN_RE
 )
@@ -193,7 +192,6 @@ _doctor_lsp_missing_rust_analyzer_component_lines = (
 _doctor_lsp_probe_timeout_seconds = _doctor_report._doctor_lsp_probe_timeout_seconds
 _doctor_lsp_provider_statuses = _doctor_report._doctor_lsp_provider_statuses
 _doctor_lsp_providers_by_language = _doctor_report._doctor_lsp_providers_by_language
-_doctor_lsp_workspace_error_lines = _doctor_report._doctor_lsp_workspace_error_lines
 _doctor_mcp_stdio_launcher_warning = _doctor_report._doctor_mcp_stdio_launcher_warning
 _doctor_native_frontdoor_flavor_mismatch_note = (
     _doctor_report._doctor_native_frontdoor_flavor_mismatch_note

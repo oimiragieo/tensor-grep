@@ -84,8 +84,11 @@ def _require_native_tg():
     helpers = _helpers()
     required = os.environ.get("TG_REQUIRE_RG_PARITY", "").strip().lower() in {"1", "true", "yes"}
     tg_binary = helpers.resolve_native_tg_binary()
-    if tg_binary is None:
-        message = "renderer-invariant guard needs the native tg binary (cargo build --release in rust_core/)"
+    if tg_binary is None or helpers.resolve_pinned_rg_binary() is None:
+        message = (
+            "renderer-invariant guard needs the native tg binary (cargo build --release in "
+            "rust_core/) and ripgrep, which `tg search -l` runs"
+        )
         if required:
             pytest.fail(f"TG_REQUIRE_RG_PARITY=1 but {message}")
         pytest.skip(message)

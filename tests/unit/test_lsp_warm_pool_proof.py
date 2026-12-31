@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +124,9 @@ while True:
         )
         write_msg({"jsonrpc": "2.0", "id": msg_id, "result": symbols})
     elif method == "shutdown":
+        for number in range(int(os.environ.get("TG_TEST_LSP_SHUTDOWN_LINES", "0"))):
+            sys.stderr.write(f"closing {number}\\n")
+        sys.stderr.flush()
         write_msg({"jsonrpc": "2.0", "id": msg_id, "result": None})
     elif method == "exit":
         break
@@ -313,3 +317,31 @@ def test_warm_lsp_pool_proof_hardcases_fail_closed(
         assert slow_status["health_status"] == "unhealthy"
     finally:
         manager.stop_all()
+
+
+@pytest.mark.parametrize(("delay", "shutdown_lines"), [(0.3, 0), (0.0, 3), (0.0, 60)])
+def test_a_workspace_error_survives_a_late_reader_and_shutdown_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delay: float, shutdown_lines: int
+) -> None:
+    script = _write_lsp_fixture(tmp_path)
+    monkeypatch.setattr(
+        lsp_external_provider,
+        "_provider_command",
+        lambda language: [sys.executable, str(script), language],
+    )
+    read_lines = lsp_external_provider._iter_lsp_stderr_lines
+
+    def late_lines(stream: Any) -> Iterator[str]:
+        for line in read_lines(stream):
+            time.sleep(delay)
+            yield line
+
+    monkeypatch.setattr(lsp_external_provider, "_iter_lsp_stderr_lines", late_lines)
+    monkeypatch.setenv("TG_TEST_LSP_STDERR", "FetchWorkspaceError: Cargo.toml not loaded")
+    monkeypatch.setenv("TG_TEST_LSP_SHUTDOWN_LINES", str(shutdown_lines))
+    status = lsp_external_provider.ExternalLSPProviderManager().provider_status(
+        language="rust", workspace_root=tmp_path, verify_health=True, probe_timeout_seconds=10.0
+    )
+    assert status["lsp_proof"] is True
+    [reported] = doctor_report._doctor_apply_lsp_workspace_warnings([status])
+    assert reported["lsp_proof"] is False

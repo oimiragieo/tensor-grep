@@ -21,13 +21,30 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
 fn os_account_state_root() -> Result<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr;
+    use windows_sys::Win32::Security::{TOKEN_IMPERSONATE, TOKEN_QUERY};
     use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
 
+    // Without the user's token Windows expands USERPROFILE from this process's environment.
+    let mut raw_token = ptr::null_mut();
+    let access = TOKEN_QUERY | TOKEN_IMPERSONATE;
+    if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut raw_token) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("OpenProcessToken failed");
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+
     let mut raw_path = ptr::null_mut();
-    let result =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, ptr::null_mut(), &mut raw_path) };
+    let result = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_LocalAppData,
+            0,
+            token.as_raw_handle(),
+            &mut raw_path,
+        )
+    };
     if result < 0 || raw_path.is_null() {
         unsafe { CoTaskMemFree(raw_path.cast()) };
         anyhow::bail!("SHGetKnownFolderPath(FOLDERID_LocalAppData) failed: {result:#x}");
@@ -395,6 +412,27 @@ mod tests {
         assert_ne!(a, [0u8; 32]);
         assert_ne!(b, [0u8; 32]);
         assert_ne!(a, b);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_changed_userprofile_does_not_move_the_key_folder() {
+        const EXPECTED: &str = "TG_TEST_EXPECTED_ACCOUNT_ROOT";
+        let root = os_account_state_root().expect("account folder should resolve");
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            assert_eq!(root.as_os_str(), expected);
+            return;
+        }
+        // A fresh process: Windows remembers the first answer for the life of a process.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("AppData").join("Local")).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("a_changed_userprofile_does_not_move_the_key_folder")
+            .env("USERPROFILE", home.path())
+            .env(EXPECTED, &root)
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]

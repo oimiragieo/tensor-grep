@@ -1401,6 +1401,8 @@ class ExternalLSPProviderManager:
             if stop_after_probe:  # finish teardown FIRST so its failures reach the report
                 client.stop()
                 stopped = True
+                seen = status["stderr_tail"]  # stop() waited for late warnings: add those
+                status["stderr_tail"] = seen + [x for x in client.stderr_tail() if x not in seen]
             teardown_error = client.teardown_error if stop_after_probe else None
             if probe_succeeded and not teardown_error:
                 status["health_status"] = "ready"

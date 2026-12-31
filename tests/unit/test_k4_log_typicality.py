@@ -94,12 +94,12 @@ def test_k4_uniform_and_varied_normal_logs_have_low_false_positives() -> None:
 
 
 def _cpu_ms(lines: list[str]) -> float:
-    """The best of three in processor time: a busy machine makes a single wall-clock run slow."""
+    """The best of three in this thread's processor time, so other work does not count."""
     runs = []
     for _ in range(3):
-        start = time.process_time()
+        start = time.thread_time()
         score_log_typicality(lines)
-        runs.append((time.process_time() - start) * 1000.0)
+        runs.append((time.thread_time() - start) * 1000.0)
     return min(runs)
 
 

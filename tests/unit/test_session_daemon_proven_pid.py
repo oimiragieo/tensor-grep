@@ -256,6 +256,8 @@ def _probe_with_creation_gate(
     finally:
         gate.release.set()
         threading.settrace(previous)
+        # Python 3.12 keeps every later test about ten times slower without this.
+        sys.settrace(sys.gettrace())
     assert threading.gettrace() is previous
     return proven, {
         "creation_branch_hits": gate.hits,

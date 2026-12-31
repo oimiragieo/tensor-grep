@@ -103,9 +103,14 @@ async def _run_stdio_resilience_session(repo: Path, sample: Path) -> None:
                 if tool_name == "tg_checkpoint" and action == "list":
                     # tg_checkpoint(list) returns unsupported_option by design; verify fast JSON.
                     assert parsed["error"]["code"] == "unsupported_option"
-                elif tool_name == "tg_rewrite" and action == "plan" and not native_tg_available:
+                elif (
+                    tool_name == "tg_rewrite"
+                    and action == "plan"
+                    and not native_tg_available
+                    # A test running in parallel may have built one since; then the plan must work.
+                    and parsed["routing_reason"] == "native-tg-unavailable"
+                ):
                     # Without a standalone native tg binary, tg_rewrite(plan) fails closed.
-                    assert parsed["routing_reason"] == "native-tg-unavailable"
                     assert parsed["error"]["code"] == "unavailable"
                 else:
                     assert result.is_error is False, f"{tool_name}({action}) failed: {text}"

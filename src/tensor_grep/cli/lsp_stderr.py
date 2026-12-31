@@ -160,3 +160,24 @@ def collect_closed_request_error(
     stderr_lines = list(getattr(session, "stderr_tail", ()))
     reason = format_closed_request_error(method, returncode=returncode, stderr_lines=stderr_lines)
     return reason, returncode
+
+
+_DOCTOR_LSP_WORKSPACE_ERROR_MARKERS = (
+    "fetchworkspaceerror",
+    "failed to fetch workspace",
+    "workspace was not loaded",
+    "no workspace folder",
+    "could not load workspace",
+    "rooturi",
+)
+
+
+def _doctor_lsp_workspace_error_lines(stderr_lines: list[str]) -> list[str]:
+    """Return stderr lines that indicate a workspace/fetch failure."""
+    matches: list[str] = []
+    for raw in stderr_lines:
+        line = str(raw)
+        lowered = line.lower()
+        if any(marker in lowered for marker in _DOCTOR_LSP_WORKSPACE_ERROR_MARKERS):
+            matches.append(line)
+    return matches
