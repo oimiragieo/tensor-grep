@@ -386,6 +386,7 @@ def test_checkpoint_undo_does_not_rewrite_positional_double_dash_json(
             removed_paths=0,
             diverged_paths=[],
             divergence_unchecked_paths=[],
+            kept_paths=[],
         )
 
     monkeypatch.setattr("tensor_grep.cli.checkpoint_store.undo_checkpoint", _fake_undo)

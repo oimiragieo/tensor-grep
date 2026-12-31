@@ -5,8 +5,9 @@ Split out of ``checkpoint_store.py`` (file-size ratchet), mirroring ``checkpoint
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from pathlib import Path
+from collections.abc import Iterable, Mapping
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 
 def resolved_rel_within(root_resolved: Path, target: Path) -> str | None:
@@ -56,6 +57,31 @@ def undo_prune_candidates(root: Path, removed: list[Path]) -> list[Path]:
                 break
             found.add(parent)
     return sorted(found, key=lambda d: len(d.parts), reverse=True)
+
+
+def unsaved_paths(
+    root: Path, snapshot_dir: Path, metadata: Mapping[str, Any], new_paths: Iterable[str]
+) -> list[str]:
+    """Those of ``new_paths`` that may be older than the checkpoint, which saved no copy.
+
+    Changed ignore rules make a file look new that was ignored at create time. A checkpoint
+    without that record cannot tell the two apart, so then every new path counts.
+    """
+    ignored = metadata.get("ignored_paths")
+    if isinstance(ignored, list):
+        known = {item for item in ignored if isinstance(item, str)}
+        return sorted(
+            path
+            for path in new_paths
+            if path in known or any(f"{p}/" in known for p in PurePosixPath(path).parents)
+        )
+
+    def content(path: Path) -> bytes | None:
+        return path.read_bytes() if path.is_file() else None
+
+    rules = [p for p in {*metadata["entries"], *new_paths} if p.split("/")[-1] == ".gitignore"]
+    changed = any(content(root / p) != content(snapshot_dir / p) for p in rules)
+    return sorted(new_paths) if changed else []
 
 
 def validate_scoped_paths(

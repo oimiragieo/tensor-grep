@@ -43,6 +43,7 @@ from tensor_grep.cli.checkpoint_scope import (
     resolved_rel_within,  # noqa: F401 -- used by checkpoint_create through this facade
     scope_violation,
     undo_prune_candidates,
+    unsaved_paths,
     validate_scoped_paths,
 )
 from tensor_grep.cli.checkpoint_undo_io import (
@@ -333,6 +334,8 @@ class CheckpointUndoResult:
     # Paths whose mtime could not be read, so divergence is UNKNOWN for them -- distinct from
     # "checked and unchanged". Empty by default; the CLI emits it only when non-empty.
     divergence_unchecked_paths: list[str] = field(default_factory=list)
+    # Files undo left alone because git ignored them at create time, so no copy exists.
+    kept_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -733,6 +736,18 @@ def _write_index(root: Path, records: list[CheckpointRecord], *, owner: Any | No
     _write_json_atomic(index_path, [asdict(record) for record in records], root=root, owner=owner)
 
 
+def _git_ls_files(root: Path, *options: str) -> list[str]:
+    listing = run_subprocess(
+        git_cmd("-C", str(root), "ls-files", *options, "-z"),
+        env=git_env(),
+        capture_output=True,
+        text=False,
+        check=True,
+        timeout_seconds=configured_git_timeout_seconds(),
+    ).stdout
+    return [p.decode("utf-8", errors="surrogateescape") for p in listing.split(b"\x00") if p]
+
+
 def _git_snapshot_entries(root: Path) -> tuple[dict[str, bool], list[str]]:
     """Return (entries, skipped_nested_repos) for a git-worktree-snapshot checkpoint scope.
 
@@ -749,30 +764,12 @@ def _git_snapshot_entries(root: Path) -> tuple[dict[str, bool], list[str]]:
     entry (mode 120000, not a gitlink), and the copy loop's `follow_symlinks=False` copies
     the link itself. Skipping it would silently drop a legitimately tracked path.
     """
-    git_timeout = configured_git_timeout_seconds()
-    tracked = run_subprocess(
-        git_cmd("-C", str(root), "ls-files", "-z"),
-        env=git_env(),
-        capture_output=True,
-        text=False,
-        check=True,
-        timeout_seconds=git_timeout,
-    ).stdout.split(b"\x00")
-    untracked = run_subprocess(
-        git_cmd("-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"),
-        env=git_env(),
-        capture_output=True,
-        text=False,
-        check=True,
-        timeout_seconds=git_timeout,
-    ).stdout.split(b"\x00")
+    tracked = _git_ls_files(root)
+    untracked = _git_ls_files(root, "--others", "--exclude-standard")
 
     entries: dict[str, bool] = {}
     skipped_nested_repos: list[str] = []
-    for raw in [*tracked, *untracked]:
-        if not raw:
-            continue
-        rel = raw.decode("utf-8", errors="surrogateescape")
+    for rel in [*tracked, *untracked]:
         parts = Path(rel).parts
         if _CHECKPOINT_DIRNAME in parts or any(_is_tg_cache_part(part) for part in parts):
             continue
@@ -867,6 +864,9 @@ def _write_checkpoint_metadata(
     }
     if scoped_paths is not None:
         payload["scoped_paths"] = scoped_paths
+    if result.mode == "git-worktree-snapshot" and scope_kind != "file":
+        ignored = ("--others", "--ignored", "--exclude-standard", "--directory")
+        payload["ignored_paths"] = _git_ls_files(root, *ignored)
     _write_json_atomic(_metadata_path(root, result.checkpoint_id), payload, root=root, owner=owner)
 
 
@@ -1251,7 +1251,10 @@ def undo_checkpoint(
             what = "Current tree path"
             if msg := scope_violation(root_resolved, root / rel_p, rel_p, scoped_paths, what):
                 raise CheckpointCorruptError(msg)
-    expected_paths = set(entries.keys())
+    new_paths = set(current_entries) - set(entries)
+    kept_paths: list[str] = []
+    if mode == "git-worktree-snapshot" and only_rewritten is False:
+        kept_paths = unsaved_paths(root, snapshot_dir, metadata, new_paths)
 
     # Build a list of (staged_source, final_target, is_dir_symlink) tuples to restore.
     staging_pairs: list[tuple[Path, Path, bool]] = []
@@ -1309,7 +1312,7 @@ def undo_checkpoint(
         try:
             removal_targets = [
                 root / Path(rel_path)
-                for rel_path in sorted(set(current_entries) - expected_paths, reverse=True)
+                for rel_path in sorted(new_paths.difference(kept_paths), reverse=True)
             ] + [resolved_targets[rel_path] for rel_path, exists in entries.items() if not exists]
             for remove_path in [] if only_rewritten is not False else removal_targets:
                 if os.path.lexists(remove_path):
@@ -1493,4 +1496,5 @@ def undo_checkpoint(
         removed_paths=removed_paths,
         diverged_paths=diverged_paths,
         divergence_unchecked_paths=divergence_unchecked_paths,
+        kept_paths=kept_paths,
     )
