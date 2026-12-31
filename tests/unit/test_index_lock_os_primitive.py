@@ -87,7 +87,12 @@ def test_sidecar_lock_is_released_when_the_holder_process_dies(tmp_path: Path) -
     proc = subprocess.Popen([sys.executable, "-c", code])
     try:
         deadline = time.monotonic() + 30
-        while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+        # The file exists a moment before it has its content.
+        while (
+            not (ready.exists() and ready.read_text())
+            and proc.poll() is None
+            and time.monotonic() < deadline
+        ):
             time.sleep(0.05)
         assert ready.exists() and ready.read_text() == "held", f"child not ready (rc={proc.poll()})"
         assert il.try_os_file_lock(sidecar) is None  # held by the child
