@@ -134,3 +134,21 @@ def test_tampered_manifest_fails_digest(tmp_path: Path) -> None:
     result = verify_audit_manifest(manifest_path)
     assert result["checks"]["digest_valid"] is False
     assert result["valid"] is False
+
+
+def test_a_manifest_with_a_non_ascii_path_verifies(tmp_path: Path) -> None:
+    """The native writer hashes the UTF-8 text itself, not `\\u` escapes."""
+    manifest = _base_manifest()
+    manifest["path"] = manifest["files"][0]["path"] = "J\u00f6rg/\u00fc \U0001f600.py"
+    text = json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False)
+    manifest["manifest_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    assert verify_audit_manifest(path)["checks"]["digest_valid"] is True
+
+
+def test_a_manifest_with_half_a_character_is_invalid_and_no_crash(tmp_path: Path) -> None:
+    path = tmp_path / "manifest.json"
+    manifest = {**_base_manifest(), "path": "\ud800", "manifest_sha256": "0" * 64}
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert verify_audit_manifest(path)["checks"]["digest_valid"] is False

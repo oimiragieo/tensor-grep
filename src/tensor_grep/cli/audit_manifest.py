@@ -57,11 +57,12 @@ def _envelope(*, routing_reason: str = "audit-manifest-verify") -> dict[str, Any
 
 
 def _canonical_manifest_bytes(manifest: dict[str, Any]) -> bytes:
-    # Keep byte-for-byte parity with the native writer's sorted pretty JSON.
+    # Keep byte-for-byte parity with the native writer's sorted pretty JSON, which is UTF-8.
     canonical = dict(manifest)
     canonical.pop("manifest_sha256", None)
     canonical.pop("signature", None)
-    return json.dumps(canonical, indent=2, sort_keys=True).encode("utf-8")
+    text = json.dumps(canonical, indent=2, sort_keys=True, ensure_ascii=False)
+    return text.encode("utf-8", "surrogatepass")
 
 
 def _digests_equal(left: str, right: str) -> bool:
