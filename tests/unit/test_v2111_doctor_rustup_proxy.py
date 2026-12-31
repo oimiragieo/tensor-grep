@@ -197,7 +197,11 @@ def test_deeply_nested_document_symbol_probe_fails_closed_without_recursion_erro
                 "capabilities": {},
                 "last_error": None,
                 "lsp_provider_response": True,
+                "stderr_tail": [],
             }
+
+        def stderr_tail(self) -> list[str]:
+            return []
 
         def stop(self) -> None:
             return None
@@ -263,7 +267,11 @@ def test_wide_200k_document_symbol_list_raises_at_node_cap_without_eager_allocat
                 "capabilities": {},
                 "last_error": None,
                 "lsp_provider_response": True,
+                "stderr_tail": [],
             }
+
+        def stderr_tail(self) -> list[str]:
+            return []
 
         def stop(self) -> None:
             return None

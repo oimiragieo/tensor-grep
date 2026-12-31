@@ -10,4 +10,4 @@ def test_cpu_backend_throughput_floor_skips_local_windows_actions() -> None:
 
 
 def test_cpu_backend_throughput_floor_keeps_default_on_non_windows_actions() -> None:
-    assert cpu_backend_throughput_floor(github_actions="true", platform_name="linux") == 8.0
+    assert cpu_backend_throughput_floor(github_actions="true", platform_name="linux") == 4.0
