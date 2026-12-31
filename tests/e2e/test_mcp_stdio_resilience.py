@@ -86,8 +86,6 @@ async def _run_stdio_resilience_session(repo: Path, sample: Path) -> None:
                 ),
             ]
 
-            native_tg_available = resolve_native_tg_binary() is not None
-
             for tool_name, arguments in tool_calls:
                 result = await asyncio.wait_for(
                     session.call_tool(tool_name, arguments),
@@ -103,8 +101,13 @@ async def _run_stdio_resilience_session(repo: Path, sample: Path) -> None:
                 if tool_name == "tg_checkpoint" and action == "list":
                     # tg_checkpoint(list) returns unsupported_option by design; verify fast JSON.
                     assert parsed["error"]["code"] == "unsupported_option"
-                elif tool_name == "tg_rewrite" and action == "plan" and not native_tg_available:
+                elif (
+                    tool_name == "tg_rewrite"
+                    and action == "plan"
+                    and resolve_native_tg_binary() is None
+                ):
                     # Without a standalone native tg binary, tg_rewrite(plan) fails closed.
+                    # Asked after the call, because a test running in parallel may build one.
                     assert parsed["routing_reason"] == "native-tg-unavailable"
                     assert parsed["error"]["code"] == "unavailable"
                 else:

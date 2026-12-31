@@ -522,7 +522,9 @@ def _agent_argv() -> list[list[str]]:
     return captured
 
 
-@pytest.mark.parametrize(("label", "build", "positionals"), _BUILDERS, ids=lambda v: str(v)[:60])
+@pytest.mark.parametrize(
+    ("label", "build", "positionals"), _BUILDERS, ids=[case[0] for case in _BUILDERS]
+)
 def test_the_sentinel_precedes_every_positional(label, build, positionals) -> None:  # type: ignore[no-untyped-def]
     """THE PROPERTY. Position, not presence.
 
@@ -580,7 +582,9 @@ def test_the_sentinel_precedes_every_positional(label, build, positionals) -> No
         )
 
 
-@pytest.mark.parametrize(("label", "build", "positionals"), _BUILDERS, ids=lambda v: str(v)[:60])
+@pytest.mark.parametrize(
+    ("label", "build", "positionals"), _BUILDERS, ids=[case[0] for case in _BUILDERS]
+)
 def test_the_positionals_are_the_trailing_run(label, build, positionals) -> None:  # type: ignore[no-untyped-def]
     """CONTROL ARM: nothing may sit between the sentinel and the positionals.
 

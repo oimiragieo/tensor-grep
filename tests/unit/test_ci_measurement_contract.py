@@ -44,7 +44,7 @@ def test_PythonTestCommand_DurationsEnabled_PreservesCoverageArguments() -> None
     assert "PYTEST_ADDOPTS" not in step["env"]
     assert step["run"].startswith(
         'uv run pytest tests -v --tb=short -m "not eval" --maxfail=0 '
-        "--durations=30 --durations-min=1"
+        "--durations=30 --durations-min=1 -n 4 --dist loadfile"
     )
     timing_module = "tests/unit/test_k4_log_typicality.py"
     assert "--cov=tensor_grep" in step["run"]

@@ -713,7 +713,7 @@ jobs:
           TG_WINDOWS_SHARD_COUNT: ${{ matrix.os == 'windows-latest' && '3' || matrix.os == 'ubuntu-latest' && '2' || '' }}
         run: >-
           uv run pytest tests -v --tb=short -m "not eval" --maxfail=0 --durations=30 --durations-min=1
-          --junitxml=pytest-timings.xml -o junit_family=xunit1
+          -n 4 --dist loadfile --junitxml=pytest-timings.xml -o junit_family=xunit1
           ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && '--cov=tensor_grep --cov-report= --cov-fail-under=0 --ignore=tests/unit/test_k4_log_typicality.py' || '' }}
 
       # Input for scripts/refresh_shard_durations.py.
