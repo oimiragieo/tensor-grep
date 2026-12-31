@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import textwrap
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from typer.core import TyperGroup
 
@@ -85,6 +85,13 @@ def _bounded_one_line_help(command: click.Command, width: int) -> str:
 
 class TopLevelHelpGroup(TyperGroup):
     """Render only root commands in five plain, task-oriented sections."""
+
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except PermissionError as exc:  # a traceback exits 1, which means 'no match'
+            click.echo(f"Error: {exc}", err=True)
+            ctx.exit(2)
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         super(TyperGroup, self).format_help(ctx, formatter)
