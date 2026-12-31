@@ -1444,6 +1444,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Both revisions share almost every dependency: reuse those builds, never tg's own code.
+          cp -a rust_core/target base-revision/rust_core/target
+          cargo clean --release -p tensor_grep_rs --manifest-path base-revision/rust_core/Cargo.toml
           cd base-revision
           uv venv --python 3.12
           uv pip install -e ".[bench,dev]"

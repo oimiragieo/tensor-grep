@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from tensor_grep.cli.main import app
@@ -45,3 +47,30 @@ def test_checkpoint_create_missing_path_exits_2_and_creates_no_state(tmp_path: P
     assert "Path not found" in result.output
     assert not missing.exists()
     assert _tree(tmp_path) == before, "a refused PATH must not write any state"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["defs", "{}", "hello"], ["orient", "{}"], ["search", "hello", "{}"], ["run", "foo", "{}"]],
+    ids=lambda args: args[0],
+)
+def test_a_path_without_permission_is_an_error_not_a_traceback(
+    args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exit 1 would tell a caller of `tg search` that nothing matched."""
+    locked = tmp_path / "locked.py"
+    real_stat = Path.stat
+
+    def stat(self: Path, **kwargs: object) -> object:
+        if self.name == locked.name:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_stat(self, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "exists", lambda self, **_: bool(self.stat()))
+
+    result = runner.invoke(app, [arg.format(locked) for arg in args])
+
+    assert result.exit_code == 2, result.output
+    assert "Permission denied" in result.output
+    assert locked.name in result.output
