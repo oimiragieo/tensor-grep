@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from tensor_grep.cli import checkpoint_store
+from tensor_grep.cli.checkpoint_create import build_output_check
 from tests.helpers.checkpoint_creation import requires_checkpoint_creation
 
 FOLDERS = ["artifacts", "build", "dist", "site", "target"]
@@ -110,3 +111,23 @@ def test_a_junction_with_a_build_name_is_not_followed(tmp_path: Path) -> None:
     )
 
     assert _saved(root)[1] == {"a.py"}
+
+
+@requires_checkpoint_creation
+def test_a_nested_repository_that_git_may_not_read_does_not_stop_the_checkpoint(
+    tmp_path: Path,
+) -> None:
+    _write(tmp_path / "p" / ".git", "gitdir: //192.0.2.1/share/x\n")
+    _write(tmp_path / "p" / "build" / "a.py", "a\n")
+
+    assert _saved(tmp_path)[1] == {"p/build/a.py"}
+
+
+def test_a_folder_is_saved_when_git_takes_too_long(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "build").mkdir()
+
+    def too_slow(root: Path, *options: str) -> list[str]:
+        raise subprocess.TimeoutExpired("git", 1)
+
+    assert not build_output_check(too_slow)(tmp_path / "build")

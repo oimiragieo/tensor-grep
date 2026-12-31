@@ -10,6 +10,8 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+from tensor_grep.cli.git_project_config import GitRefused
+
 if TYPE_CHECKING:
     from tensor_grep.cli.checkpoint_store import CheckpointCreateResult, _CheckpointScope
 
@@ -81,8 +83,8 @@ def build_output_check(git_ls_files: Callable[..., list[str]]) -> Callable[[Path
             listed = git_ls_files(
                 repository, "--others", "--ignored", "--exclude-standard", "--directory"
             )
-        except (FileNotFoundError, subprocess.CalledProcessError):
-            return frozenset()  # git is missing or refuses: save the folder
+        except (FileNotFoundError, GitRefused, subprocess.SubprocessError):
+            return frozenset()  # no answer from git: save the folder
         return frozenset(listed)
 
     def is_build_output(directory: Path) -> bool:
