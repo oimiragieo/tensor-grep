@@ -21,7 +21,9 @@ pytestmark = pytest.mark.integration
 def _wait_for_files(paths: list[Path], timeout: float) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if all(path.exists() for path in paths):
+        if all(
+            path.exists() and path.stat().st_size for path in paths
+        ):  # written, not just created
             return
         time.sleep(0.02)
     raise AssertionError(f"worker start handshake timed out: {paths}")
