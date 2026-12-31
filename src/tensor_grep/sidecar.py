@@ -1117,6 +1117,23 @@ def _gpu_search(payload: dict[str, Any]) -> tuple[str, str, int]:
     return "\n".join(lines) + "\n" if lines else "", stderr_msg, exit_code
 
 
+def _git_check(root: str) -> tuple[str, str, int]:
+    """Whether the native checkpoint may start git in ``root``, by the rule Python uses."""
+    from tensor_grep.cli.diff_impact_git import git_executable
+    from tensor_grep.cli.git_project_config import may_hold_repository
+
+    # tg asks only when it saw metadata, so seeing none means the two looked at different folders.
+    if not any(map(may_hold_repository, (Path(root), *Path(root).parents))):
+        return "", f"git was not started: no repository metadata found at or above {root}\n", 1
+    try:
+        git = git_executable(root, "ls-files")
+    except OSError as exc:  # GitRefused
+        return "", f"{exc}\n", 1
+    if not os.path.isfile(git):
+        return "", "git was not started: Python found no git to check the project with\n", 1
+    return "", "", 0
+
+
 def _dispatch_request(request: dict[str, Any]) -> tuple[str, str, int]:
     command = request.get("command")
     args = request.get("args") or []
@@ -1133,6 +1150,9 @@ def _dispatch_request(request: dict[str, Any]) -> tuple[str, str, int]:
         if not isinstance(payload, dict):
             return "", "gpu_search requires a JSON payload\n", 2
         return _gpu_search(payload)
+
+    if command == "git_check":
+        return _git_check(str(args[0]))
 
     if command in {"run", "scan", "test", "new"}:
         return _dispatch_cli(command, [str(arg) for arg in args])

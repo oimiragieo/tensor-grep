@@ -72,7 +72,7 @@ fn create_checkpoint_with_publisher<P>(
 where
     P: FnMut(CheckpointArtifact, &AnchoredTarget, &[u8]) -> Result<(), AtomicPublishError>,
 {
-    let scope = detect_checkpoint_scope(path);
+    let scope = detect_checkpoint_scope(path)?;
     let root = scope.root.clone();
     let mode = scope.mode.clone();
     let created_at = created_at.to_owned();

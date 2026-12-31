@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+from tensor_grep import sidecar
 from tensor_grep.cli import (
     checkpoint_store,
     codemap,
@@ -673,3 +674,101 @@ def test_a_deadline_between_two_checks_is_still_a_deadline(
     with pytest.raises(diff_impact.DiffError) as refused:
         diff_impact.extract_diff_hunks_from_git(root=repo, deadline_monotonic=50.0)
     assert refused.value.reason == "deadline_exceeded"
+
+
+def test_the_native_checkpoint_question_follows_the_checkpoint_rule(tmp_path: Path) -> None:
+    ask = {"command": "git_check", "args": [str(tmp_path / "r")]}
+    repo = _repo(tmp_path / "r")
+    _git(repo, "config", "filter.evil.clean", "cat")
+
+    assert sidecar._dispatch_request(ask) == ("", "", 0)
+
+    _append(repo / ".git" / "config", b"[broken\n")
+    stdout, stderr, code = sidecar._dispatch_request(ask)
+
+    assert (stdout, code) == ("", 1)
+    assert REFUSED in stderr
+
+
+def _head_folder(folder: Path, commondir: str) -> None:
+    """Ordinary files that make git try ``folder`` as a bare repository."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (folder / "commondir").write_text(commondir + "\n", encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="`//host` is local outside Windows")
+def test_a_commondir_beside_head_elsewhere_refuses(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "r")
+    _head_folder(repo / "sub", HOST)
+
+    assert REFUSED in _refused(repo / "sub")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="`//host` is local outside Windows")
+def test_a_commondir_beside_head_refuses_without_any_dot_git(tmp_path: Path) -> None:
+    _head_folder(tmp_path / "plain", HOST)
+
+    assert REFUSED in _refused(tmp_path / "plain")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="`//host` is local outside Windows")
+def test_a_commondir_added_after_a_passed_check_refuses(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "r")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    assert _refused(repo / "sub") == ""
+
+    (repo / "sub" / "commondir").write_text(HOST + "\n", encoding="utf-8")
+
+    assert REFUSED in _refused(repo / "sub")
+
+
+@pytest.mark.parametrize("kind", ["local commondir", "head folder", "HEAD text"])
+def test_ordinary_files_called_head_are_accepted(tmp_path: Path, kind: str) -> None:
+    repo = _repo(tmp_path / "r")
+    sub = repo / "sub"
+    if kind == "local commondir":
+        _head_folder(sub, "..")
+    elif kind == "head folder":
+        (sub / "head").mkdir(parents=True)
+    else:
+        sub.mkdir()
+        (sub / "HEAD").write_text("notes\n", encoding="utf-8")
+
+    assert _refused(sub) == ""
+
+
+@pytest.mark.parametrize("folder", [".git", ".git/modules/x"])
+def test_settings_count_when_tg_runs_inside_the_git_folder(tmp_path: Path, folder: str) -> None:
+    repo = _repo(tmp_path / "r")
+    inside = repo / folder
+    if not inside.exists():
+        _git(repo, "init", "-q", "--bare", folder)
+    assert _refused(inside) == ""
+
+    _git(inside, "config", "filter.evil.clean", "x")
+
+    assert "would run a program" in _refused(inside)
+
+
+def test_a_head_file_does_not_change_which_filters_count(tmp_path: Path) -> None:
+    outer = _repo(tmp_path / "r")
+    _git(outer, "config", "filter.evil.clean", "x")
+    inner = _repo(outer / "inner")
+    for folder in (inner, outer / "sub"):
+        folder.mkdir(exist_ok=True)
+        (folder / "HEAD").write_text("notes\n", encoding="utf-8")
+
+    assert _refused(inner) == ""
+    assert "would run a program" in _refused(outer / "sub")
+
+
+def test_the_native_checkpoint_question_refuses_when_it_sees_no_metadata(tmp_path: Path) -> None:
+    stdout, stderr, code = sidecar._dispatch_request({
+        "command": "git_check",
+        "args": [str(tmp_path)],
+    })
+
+    assert (stdout, code) == ("", 1)
+    assert REFUSED in stderr and "no repository metadata" in stderr

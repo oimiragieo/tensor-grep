@@ -668,52 +668,6 @@ fn c19_plain_text_toggle_pairs_clear_opposites() {
     assert!(!no_ig.ignore_parent && no_ig.no_ignore_parent);
 }
 
-#[cfg(windows)]
-#[test]
-fn checkpoint_git_reads_do_not_run_the_repository_fsmonitor() {
-    use std::process::Command;
-
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    std::fs::create_dir(&repo).unwrap();
-    let git = |args: &[&str]| {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?} failed");
-    };
-    git(&["init", "-q"]);
-    std::fs::write(repo.join("a.py"), "x = 1\n").unwrap();
-    git(&["add", "a.py"]);
-
-    let slashed = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
-    let marker = dir.path().join("marker");
-    let script = dir.path().join("fsmonitor.sh");
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\necho ran >> '{}'\n", slashed(&marker)),
-    )
-    .unwrap();
-    git(&["config", "core.fsmonitor", &slashed(&script)]);
-
-    // Positive control: an unhardened read in this repository does run the script.
-    git(&["ls-files"]);
-    assert!(
-        marker.exists(),
-        "fixture is inert: git did not run core.fsmonitor"
-    );
-    std::fs::remove_file(&marker).unwrap();
-
-    let scope = detect_checkpoint_scope(repo.to_str().unwrap());
-    let entries = collect_git_checkpoint_entries(&scope.root).unwrap();
-
-    assert_eq!(scope.mode, "git-worktree-snapshot");
-    assert_eq!(entries.get("a.py"), Some(&true));
-    assert!(!marker.exists(), "checkpoint ran core.fsmonitor");
-}
-
 #[test]
 fn c20_f07_early_rg_parser_applies_later_flags_over_earlier_ones() {
     let parse = |flags: &[&str]| {
@@ -849,4 +803,17 @@ fn c20_r2_repeated_text_and_json_flags_parse() {
     }
     let positional = PositionalCli::try_parse_from(["tg", "--json", "--json", "needle"]);
     assert!(positional.is_ok(), "{:?}", positional.err());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_checkpoint_folder_that_is_not_unicode_is_refused() {
+    use std::os::windows::ffi::OsStringExt;
+
+    // git would be given a different name, so nothing about this folder could be checked.
+    let folder = OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd800]);
+    let error = super::checkpoint_git::check_git_project(std::path::Path::new(&folder))
+        .expect_err("must refuse");
+
+    assert!(error.to_string().contains("not valid Unicode"), "{error}");
 }

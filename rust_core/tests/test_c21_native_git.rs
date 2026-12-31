@@ -60,11 +60,25 @@ fn repository(directory: &Path) -> PathBuf {
     repo
 }
 
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn repo_python() -> PathBuf {
+    repo_root().join(".venv").join("Scripts").join("python.exe")
+}
+
 fn apply_with_checkpoint(repo: &Path, path: OsString, marker: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tg"))
         .current_dir(repo)
         .env("PATH", path)
         .env("TG_TEST_MARKER", marker)
+        .env("PYTHONPATH", repo_root().join("src"))
+        .env("TG_SIDECAR_PYTHON", repo_python())
+        .env_remove("VIRTUAL_ENV")
         .args([
             "run",
             "--lang",
