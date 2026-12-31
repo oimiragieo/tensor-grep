@@ -40,6 +40,7 @@ from tensor_grep.cli.checkpoint_retention import (
 )
 from tensor_grep.cli.checkpoint_scope import (
     matches_scoped_paths,
+    paths_added_since,
     resolved_rel_within,  # noqa: F401 -- used by checkpoint_create through this facade
     scope_violation,
     undo_prune_candidates,
@@ -1251,13 +1252,12 @@ def undo_checkpoint(
             what = "Current tree path"
             if msg := scope_violation(root_resolved, root / rel_p, rel_p, scoped_paths, what):
                 raise CheckpointCorruptError(msg)
-    new_paths = set(current_entries) - set(entries)
+    new_paths = paths_added_since(entries, current_entries)
     kept_paths: list[str] = []
     if mode == "git-worktree-snapshot" and only_rewritten is False:
         kept_paths = unsaved_paths(root, snapshot_dir, metadata, new_paths)
 
-    # Build a list of (staged_source, final_target, is_dir_symlink) tuples to restore.
-    staging_pairs: list[tuple[Path, Path, bool]] = []
+    staging_pairs: list[tuple[Path, Path, bool]] = []  # staged, target, is_dir_symlink
     staging_dir_obj = tempfile.TemporaryDirectory(prefix="tg-undo-staging-")
     try:
         staging_root = Path(staging_dir_obj.name)

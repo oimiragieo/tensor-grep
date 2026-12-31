@@ -302,3 +302,29 @@ def test_a_name_changed_only_in_case_is_restored_and_not_reported(root: Path) ->
     assert "a.py" in os.listdir(root)
     assert (root / "a.py").read_text(encoding="utf-8") == "a = 1\n"
     assert result.kept_paths == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="names differ by case only on Windows")
+@requires_checkpoint_creation
+def test_a_failed_undo_keeps_the_edit_in_a_file_renamed_only_in_case(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (root / "b.py").write_text("b = 1\n", encoding="utf-8")
+    checkpoint_id = _create(root, old_format=False)
+    _git(root, "mv", "a.py", "A.py")
+    (root / "A.py").write_text("edited\n", encoding="utf-8")
+    (root / "b.py").write_text("b = 2\n", encoding="utf-8")
+    real = checkpoint_store.publish_restored_file
+
+    def fail_for_b(*args: object, **kwargs: object) -> object:
+        if any(isinstance(arg, Path) and arg == root / "b.py" for arg in args):
+            raise PermissionError(13, "held by another program")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(checkpoint_store, "publish_restored_file", fail_for_b)
+
+    with pytest.raises(PermissionError):
+        checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    assert (root / "a.py").read_text(encoding="utf-8") == "edited\n"
+    assert (root / "b.py").read_text(encoding="utf-8") == "b = 2\n"

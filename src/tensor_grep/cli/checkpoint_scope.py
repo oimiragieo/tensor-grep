@@ -65,6 +65,12 @@ def undo_prune_candidates(root: Path, removed: list[Path]) -> list[Path]:
     return sorted(found, key=lambda d: len(d.parts), reverse=True)
 
 
+def paths_added_since(entries: Mapping[str, bool], current: Iterable[str]) -> set[str]:
+    """Current paths without an entry. A saved file under a new case is no new file on Windows."""
+    saved_names = {os.path.normcase(path) for path, exists in entries.items() if exists}
+    return {p for p in current if p not in entries and os.path.normcase(p) not in saved_names}
+
+
 def _content_digest(path: Path) -> bytes:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").digest()
@@ -82,13 +88,8 @@ def unsaved_paths(
     """
     entries: dict[str, bool] = metadata["entries"]
     saved = {path for path, exists in entries.items() if exists}
-    saved_names = {os.path.normcase(path) for path in saved}
-    # Git also lists a staged file that is gone, and a saved one under a new case.
-    new_paths = {
-        path
-        for path in new_paths
-        if os.path.lexists(root / path) and os.path.normcase(path) not in saved_names
-    }
+    # Git also lists a staged file that is gone.
+    new_paths = {path for path in new_paths if os.path.lexists(root / path)}
     ignored = metadata.get("ignored_paths")
     nested = metadata.get("skipped_nested_repos")
     known = {f"{item.rstrip('/')}/" for item in nested or [] if isinstance(item, str)}
