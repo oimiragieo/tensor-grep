@@ -4,12 +4,27 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from collections.abc import Callable, Iterable
-from pathlib import Path
+from functools import cache
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 if TYPE_CHECKING:
     from tensor_grep.cli.checkpoint_store import CheckpointCreateResult, _CheckpointScope
+
+
+_IGNORED_DIRS = frozenset(
+    ".git .hg .svn .venv node_modules __pycache__ .pytest_cache "
+    ".mypy_cache .ruff_cache .tensor-grep .tg_cache".split()
+)
+_BUILD_DIRS = frozenset({"artifacts", "build", "dist", "site", "target"})
+DISCOVERY_IGNORED_DIRS = _IGNORED_DIRS | (_BUILD_DIRS - {"artifacts"})
+_CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55"  # https://bford.info/cachedir/
+
+
+def has_build_name(path: Path) -> bool:
+    return os.path.normcase(path.name) in _BUILD_DIRS
 
 
 def _raise_walk_error(exc: OSError) -> NoReturn:
@@ -19,7 +34,7 @@ def _raise_walk_error(exc: OSError) -> NoReturn:
 def filesystem_snapshot_entries(
     root: Path,
     *,
-    is_ignored_dir: Callable[[str], bool],
+    is_build_output: Callable[[Path], bool],
     walk_fn: Callable[..., Iterable[tuple[str, list[str], list[str]]]] = os.walk,
 ) -> dict[str, bool]:
     entries: dict[str, bool] = {}
@@ -31,7 +46,12 @@ def filesystem_snapshot_entries(
     # C4-F1: pass onerror=_raise_walk_error so unreadable subdirectories fail closed instead of
     # being silently omitted from create/undo snapshots.
     for dirpath, dirnames, filenames in walk_fn(root, followlinks=False, onerror=_raise_walk_error):
-        dirnames[:] = sorted(name for name in dirnames if not is_ignored_dir(name))
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if os.path.normcase(name) not in _IGNORED_DIRS
+            and not is_build_output(Path(dirpath) / name)
+        )
         for filename in sorted(filenames):
             full = Path(dirpath) / filename
             if full.is_symlink():
@@ -40,10 +60,42 @@ def filesystem_snapshot_entries(
                 relative = full.relative_to(root)
             except ValueError:
                 continue
-            if any(is_ignored_dir(part) for part in relative.parts):
+            if os.path.normcase(filename) in _IGNORED_DIRS or is_build_output(full):
                 continue
             entries[relative.as_posix()] = True
     return dict(sorted(entries.items()))
+
+
+def build_output_check(
+    root: Path, git_ls_files: Callable[..., list[str]]
+) -> Callable[[Path], bool]:
+    """Tell a folder of build output from source in a folder of that name.
+
+    Output is what git ignores or what carries the cache tag that Cargo and others write.
+    """
+
+    @cache
+    def ignored() -> frozenset[str]:
+        try:
+            listed = git_ls_files(
+                root, "--others", "--ignored", "--exclude-standard", "--directory"
+            )
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            return frozenset()  # no git or no repository: save the folder
+        return frozenset(listed)
+
+    def is_build_output(directory: Path) -> bool:
+        if not has_build_name(directory):
+            return False
+        tag = directory / "CACHEDIR.TAG"
+        if tag.is_file() and not tag.is_symlink():
+            with tag.open("rb") as handle:
+                if handle.read(len(_CACHE_TAG)) == _CACHE_TAG:
+                    return True
+        relative = PurePosixPath(directory.relative_to(root).as_posix())
+        return any(f"{path}/" in ignored() for path in (relative, *relative.parents))
+
+    return is_build_output
 
 
 def create_checkpoint_with_owner(

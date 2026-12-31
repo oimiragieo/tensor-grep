@@ -350,6 +350,8 @@ The JSON schemas emitted by `tensor-grep search --json`, `tensor-grep search --n
 
 - Python checkpoint undo removes files relative to validated parent directories and restores them by atomic replacement, so restoration does not write through a target's hardlink aliases. Failed-undo rollback checks the journaled leaf identity before restoring or deleting and retains recovery data if a different leaf is present. A same-user replacement in the final check-to-rename or check-to-unlink window remains outside the guarantee.
 
+- Outside git, or for a folder below the top of a repository, `tg checkpoint create` saves `artifacts`, `build`, `dist`, `site` and `target` folders, except those that git ignores or that carry a `CACHEDIR.TAG`. Undo restores what was saved there and never removes a new file there. Version-control, dependency and cache folders such as `.git` and `node_modules` are not saved.
+
 - An interrupted or otherwise incomplete checkpoint undo leaves repository state **UNKNOWN**. There is no automatic retry, replay, or background reclaimer. Do not claim that recovery data or original working bytes were retained unless the returned result and an explicit filesystem inspection establish that fact; inspect the repository and checkpoint state before choosing any manual recovery or retry.
 
 - `tg checkpoint create [PATH] --label TEXT` accepts an optional trimmed label of 1-120 printable
