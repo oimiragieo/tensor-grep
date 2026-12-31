@@ -1060,14 +1060,21 @@ def test_search_force_cpu_alias_matches_cpu_flag(parity_env) -> None:
     assert force_result.stderr == cpu_result.stderr
 
 
-def test_native_top_level_pcre2_version_matches_public_contract(parity_env) -> None:
-    _skip_if_native_binary_missing("native")
+def test_native_top_level_pcre2_version_answers_as_ripgrep_does(parity_env) -> None:
+    """Also with a ripgrep built without PCRE2: it says so and exits 1."""
+    rg = shutil.which("rg")
+    if rg is None:
+        pytest.skip("ripgrep is not installed")
 
     result = _run_native_front_door(["--pcre2-version"], cwd=parity_env)
+    expected = _run_and_decode([rg, "--pcre2-version"], cwd=parity_env)
 
-    assert result.returncode == 0, result.stderr
     assert "PCRE2" in result.stdout
-    assert result.stderr.strip() == ""
+    assert (result.returncode, result.stdout, result.stderr) == (
+        expected.returncode,
+        expected.stdout,
+        expected.stderr,
+    )
 
 
 def test_native_pcre2_without_ripgrep_fails_closed(parity_env) -> None:

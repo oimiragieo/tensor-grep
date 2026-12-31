@@ -1272,7 +1272,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --disable-pip-version-check -q -e ".[dev,ast]" ast-grep-cli==0.41.1
+          # tg itself is already built; the Python extension needs no optimization here.
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_LTO=off \
+            python -m pip install --disable-pip-version-check -q -e ".[dev,ast]" ast-grep-cli==0.41.1
           suites=(tests/e2e/test_routing_parity.py)
           [ "$RUNNER_OS" = Windows ] || suites=(tests/e2e '--ignore-glob=tests/e2e/test_native_*.py')
           python -m pytest "${suites[@]}" -m "not eval" --maxfail=0 --tb=short -rs -p no:cacheprovider
