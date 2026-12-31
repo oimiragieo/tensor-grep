@@ -1303,13 +1303,13 @@ pub(super) fn compile_rewrite_pattern_with_tsx_fallback(
     let ts_attempt = Pattern::try_new(pattern, language);
     match ts_attempt {
         Ok(compiled_pattern) if !compiled_pattern.has_error() => {
-            render::ensure_template_vars_captured(&compiled_pattern, replacement)?;
+            render::ensure_template_vars_captured(pattern, &compiled_pattern, replacement)?;
             let tsx_pattern = compile_tsx_pattern_if_applicable(pattern, language);
             Ok((compiled_pattern, tsx_pattern, false))
         }
         Ok(_) | Err(_) if language == SupportLang::TypeScript => {
             if let Some(tsx) = compile_tsx_fallback_only(pattern, language) {
-                render::ensure_template_vars_captured(&tsx, replacement)?;
+                render::ensure_template_vars_captured(pattern, &tsx, replacement)?;
                 return Ok((tsx.clone(), Some(tsx), true));
             }
             match ts_attempt {

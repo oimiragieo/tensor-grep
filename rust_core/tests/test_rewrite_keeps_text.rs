@@ -83,6 +83,44 @@ fn moved_code_keeps_its_indentation() {
 }
 
 #[test]
+fn code_between_the_parts_of_a_string_moves_along() {
+    let source =
+        "def f():\n    if x:\n        raise E(\n            \"a\"\n            \"b\"\n        )\n";
+    assert_eq!(
+        rewritten("py", "python", source, "if $C:\n    $$$B", "$$$B"),
+        "def f():\n    raise E(\n        \"a\"\n        \"b\"\n    )\n"
+    );
+}
+
+#[test]
+fn a_name_used_for_one_and_for_many_keeps_both() {
+    assert_eq!(
+        rewritten(
+            "py",
+            "python",
+            "foo(1, 2, 3)\n",
+            "foo($A, $$$A)",
+            "bar($$$A, $A)"
+        ),
+        "bar(2, 3, 1)\n"
+    );
+}
+
+#[test]
+fn a_dollar_with_a_digit_is_plain_text() {
+    assert_eq!(
+        rewritten(
+            "js",
+            "javascript",
+            "f(a);\n",
+            "f($A)",
+            "$A.replace(r, \"$1-$$2\")"
+        ),
+        "a.replace(r, \"$1-$$2\");\n"
+    );
+}
+
+#[test]
 fn an_unknown_variable_is_refused_before_anything_is_written() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("a.py");
@@ -91,6 +129,7 @@ fn an_unknown_variable_is_refused_before_anything_is_written() {
         ("foo($A, $B)", "bar($A, $C)", "$C"),
         ("foo($A, $B)", "$$$REST", "$$$REST"),
         ("foo($_A, $B)", "bar($_A, $B)", "$_A"),
+        ("foo($$$)", "bar($$$)", "$$$"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_tg"))
             .args(["run", "--lang", "python", "-p", pattern, "-r", template])
