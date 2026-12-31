@@ -1457,7 +1457,7 @@ fn detect_checkpoint_scope_matches_git_root_and_nested_posix_entries() {
             .success());
     }
     let link_ok = std::os::windows::fs::symlink_file("m", repo.join("d")).is_ok();
-    let root_scope = detect_checkpoint_scope(repo.to_str().unwrap());
+    let root_scope = detect_checkpoint_scope(repo.to_str().unwrap()).unwrap();
     assert_eq!(root_scope.mode, "git-worktree-snapshot");
     assert!(!root_scope.root.to_string_lossy().starts_with(r"\\?\"));
     let entries = collect_git_checkpoint_entries(&checkpoint_absolute_path(&repo)).unwrap();
@@ -1468,7 +1468,9 @@ fn detect_checkpoint_scope_matches_git_root_and_nested_posix_entries() {
         assert_eq!(entries.get("d"), Some(&true));
     }
     assert_eq!(
-        detect_checkpoint_scope(repo.join("pkg").to_str().unwrap()).mode,
+        detect_checkpoint_scope(repo.join("pkg").to_str().unwrap())
+            .unwrap()
+            .mode,
         "filesystem-snapshot"
     );
 }

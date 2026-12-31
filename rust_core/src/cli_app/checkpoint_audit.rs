@@ -542,7 +542,7 @@ pub(crate) fn checkpoint_absolute_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-pub(crate) fn detect_checkpoint_scope(path: &str) -> CheckpointScope {
+pub(crate) fn detect_checkpoint_scope(path: &str) -> anyhow::Result<CheckpointScope> {
     let candidate = Path::new(path);
     let resolved = checkpoint_absolute_path(candidate);
     if resolved.is_file() || (!resolved.exists() && resolved.extension().is_some()) {
@@ -554,12 +554,12 @@ pub(crate) fn detect_checkpoint_scope(path: &str) -> CheckpointScope {
             .file_name()
             .map(PathBuf::from)
             .map(|relative| checkpoint_rel_path(&relative));
-        return CheckpointScope {
+        return Ok(CheckpointScope {
             root,
             mode: "filesystem-snapshot".to_string(),
             original_path: resolved,
             target_relative,
-        };
+        });
     }
 
     let probe_root = if resolved.is_dir() {
@@ -571,6 +571,7 @@ pub(crate) fn detect_checkpoint_scope(path: &str) -> CheckpointScope {
             .unwrap_or_else(|| PathBuf::from("."))
     };
 
+    super::checkpoint_git::check_git_project(&probe_root)?;
     let (root, mode) = match super::checkpoint_git::checkpoint_git(&[&probe_root, candidate])
         .args([
             "-C",
@@ -591,12 +592,12 @@ pub(crate) fn detect_checkpoint_scope(path: &str) -> CheckpointScope {
         }
         _ => (probe_root, "filesystem-snapshot".to_string()),
     };
-    CheckpointScope {
+    Ok(CheckpointScope {
         root,
         mode,
         original_path: resolved,
         target_relative: None,
-    }
+    })
 }
 
 #[cfg(windows)]

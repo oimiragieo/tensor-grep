@@ -706,7 +706,7 @@ fn checkpoint_git_reads_do_not_run_the_repository_fsmonitor() {
     );
     std::fs::remove_file(&marker).unwrap();
 
-    let scope = detect_checkpoint_scope(repo.to_str().unwrap());
+    let scope = detect_checkpoint_scope(repo.to_str().unwrap()).unwrap();
     let entries = collect_git_checkpoint_entries(&scope.root).unwrap();
 
     assert_eq!(scope.mode, "git-worktree-snapshot");

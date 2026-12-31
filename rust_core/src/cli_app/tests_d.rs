@@ -989,7 +989,7 @@ fn test_create_checkpoint_refuses_symlink_at_index_path() {
     // is byte-identical to the one create_checkpoint computes internally (both must agree
     // post-canonicalization, or the symlink would land at the wrong path).
     let path_str = file_path.to_str().unwrap();
-    let scope = detect_checkpoint_scope(path_str);
+    let scope = detect_checkpoint_scope(path_str).unwrap();
     let storage_dir = checkpoint_storage_dir(&scope.root);
     std::fs::create_dir_all(&storage_dir).unwrap();
     let index_path = storage_dir.join("index.json");
@@ -1036,7 +1036,7 @@ fn test_create_checkpoint_cleanup_respects_platform_ownership_on_index_parse_fai
     std::fs::write(&file_path, "def add(x, y): return x + y\n").unwrap();
 
     let path_str = file_path.to_str().unwrap();
-    let scope = detect_checkpoint_scope(path_str);
+    let scope = detect_checkpoint_scope(path_str).unwrap();
     let storage_dir = checkpoint_storage_dir(&scope.root);
     std::fs::create_dir_all(&storage_dir).unwrap();
     let index_path = storage_dir.join("index.json");
@@ -1111,7 +1111,7 @@ fn test_create_checkpoint_does_not_disclose_symlink_target() {
     let path_str = repo_path.to_str().unwrap();
     let result = create_checkpoint(path_str).expect("checkpoint creation must still succeed");
 
-    let scope = detect_checkpoint_scope(path_str);
+    let scope = detect_checkpoint_scope(path_str).unwrap();
     let snapshot_dir = checkpoint_snapshot_dir(&scope.root, &result.checkpoint_id);
     let snapshotted_link = snapshot_dir.join("link.txt");
 
@@ -1157,7 +1157,7 @@ fn test_create_checkpoint_still_copies_regular_files_byte_identical() {
     let result = create_checkpoint(path_str).expect("checkpoint creation must succeed");
     assert_eq!(result.file_count, 2);
 
-    let scope = detect_checkpoint_scope(path_str);
+    let scope = detect_checkpoint_scope(path_str).unwrap();
     let snapshot_dir = checkpoint_snapshot_dir(&scope.root, &result.checkpoint_id);
     assert_eq!(
         std::fs::read(snapshot_dir.join("a.py")).unwrap(),

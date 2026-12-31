@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+from tensor_grep import sidecar
 from tensor_grep.cli import (
     checkpoint_store,
     codemap,
@@ -673,3 +674,17 @@ def test_a_deadline_between_two_checks_is_still_a_deadline(
     with pytest.raises(diff_impact.DiffError) as refused:
         diff_impact.extract_diff_hunks_from_git(root=repo, deadline_monotonic=50.0)
     assert refused.value.reason == "deadline_exceeded"
+
+
+def test_the_native_checkpoint_question_follows_the_checkpoint_rule(tmp_path: Path) -> None:
+    ask = {"command": "git_check", "args": [str(tmp_path / "r")]}
+    repo = _repo(tmp_path / "r")
+    _git(repo, "config", "filter.evil.clean", "cat")
+
+    assert sidecar._dispatch_request(ask) == ("", "", 0)
+
+    _append(repo / ".git" / "config", f"[include]\n\tpath = {HOST}/x\n".encode())
+    stdout, stderr, code = sidecar._dispatch_request(ask)
+
+    assert (stdout, code) == ("", 1)
+    assert REFUSED in stderr

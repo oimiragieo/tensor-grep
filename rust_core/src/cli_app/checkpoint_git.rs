@@ -4,23 +4,50 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
+#[cfg(windows)]
+use tensor_grep_rs::python_sidecar::execute_sidecar_command;
 use tensor_grep_rs::trusted_program::resolve_program;
+
+const GIT: &[&str] = &[if cfg!(windows) { "git.exe" } else { "git" }];
+
+/// Asks Python whether the project's git metadata lets git start, so checkpoints follow the same
+/// rule as the other commands (`git_project_config.py`). No clear yes means no.
+#[cfg(windows)]
+pub(crate) fn check_git_project(root: &Path) -> anyhow::Result<()> {
+    // Without repository metadata there is nothing to check, and without git nothing to start.
+    if !root
+        .ancestors()
+        .any(|folder| folder.join(".git").symlink_metadata().is_ok())
+        || resolve_program(GIT, &[root]).is_err()
+    {
+        return Ok(());
+    }
+    let root = tensor_grep_rs::clean_windows_extended_path(root);
+    let reason = match execute_sidecar_command("git_check", vec![root], None) {
+        Ok(answer) if answer.exit_code == 0 => return Ok(()),
+        Ok(answer) => answer.stderr,
+        Err(error) => format!(
+            "git was not started: its settings check needs the tensor-grep Python package: {} {}",
+            error.message, error.stderr
+        ),
+    };
+    anyhow::bail!("cannot create a checkpoint: {}", reason.trim())
+}
 
 /// Git for checkpoint reads of an untrusted repository: its config must not get to run an
 /// fsmonitor script. Mirrors `diff_impact_git.py::git_cmd` / `git_env`.
 pub(crate) fn checkpoint_git(targets: &[&Path]) -> Command {
-    let git = resolve_program(&[if cfg!(windows) { "git.exe" } else { "git" }], targets)
-        .unwrap_or_else(|notice| {
-            if let Some(notice) = notice {
-                static WARNED: Once = Once::new();
-                WARNED.call_once(|| eprintln!("warning: {notice}"));
-            }
-            // Absolute and absent: the spawn fails exactly as when git is not installed.
-            env::current_exe()
-                .ok()
-                .and_then(|exe| Some(exe.parent()?.join("_unresolved").join("git.exe")))
-                .unwrap_or_else(|| PathBuf::from(r"C:\_unresolved\git.exe"))
-        });
+    let git = resolve_program(GIT, targets).unwrap_or_else(|notice| {
+        if let Some(notice) = notice {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| eprintln!("warning: {notice}"));
+        }
+        // Absolute and absent: the spawn fails exactly as when git is not installed.
+        env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("_unresolved").join("git.exe")))
+            .unwrap_or_else(|| PathBuf::from(r"C:\_unresolved\git.exe"))
+    });
     let mut command = Command::new(git);
     command.args(["-c", "core.quotepath=false", "-c", "core.fsmonitor=false"]);
     for name in [
