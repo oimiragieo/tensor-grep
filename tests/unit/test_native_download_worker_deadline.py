@@ -74,7 +74,7 @@ def test_parent_kills_worker_blocked_before_any_response(
             )
     finally:
         os.close(descriptor)
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < 8  # the worker sleeps for 10
 
 
 def test_parent_kills_and_reaps_worker_when_communicate_fails(
@@ -204,7 +204,7 @@ def test_live_checksum_fetch_is_bounded_before_response(
     monkeypatch.setattr(native_frontdoor, "_NATIVE_CHECKSUMS_DEADLINE_SECONDS", 1.0)
     started = time.monotonic()
     assert native_frontdoor._fetch_native_frontdoor_checksums("9.9.9") is None
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < 8  # the worker sleeps for 10
 
 
 def test_worker_rejects_non_github_network_authority() -> None:

@@ -330,3 +330,19 @@ def test_c20_e14_mkdocs_material_is_version_pinned() -> None:
 def test_c20_e17_native_build_smoke_has_a_timeout() -> None:
     workflow = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assert workflow["jobs"]["native-build-smoke"].get("timeout-minutes", 0) >= 30
+
+
+def test_only_jobs_that_check_behavior_use_the_quick_build() -> None:
+    jobs = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+    level = "CARGO_PROFILE_RELEASE_OPT_LEVEL"
+    quick = {name for name, job in jobs.items() if job.get("env", {}).get(level) == "0"}
+
+    assert quick == {
+        "agent-readiness",
+        "docs-governance",
+        "smoke",
+        "static-analysis",
+        "windows-agent-readiness",
+    }
+    for name in ("build-release-native-assets", "build-wheels-pypi", "benchmark-regression"):
+        assert "CARGO_PROFILE" not in str(jobs[name]), name

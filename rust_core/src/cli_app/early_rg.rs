@@ -596,9 +596,9 @@ pub(crate) fn plain_text_native_probe_file(path: &Path) -> bool {
 /// Two independent gates, both fail-closed:
 ///
 /// 1. TEXT SCAN for a line terminator or NUL, literal OR escaped. `rg` rejects these outright
-///    (rc=2 plus a diagnostic); the native matcher accepts them and succeeds with zero matches
-///    (rc=1, empty stderr), which is an exit-code REGRESSION an agent branching on 2-vs-1 would
-///    misread as "no matches". The scan is deliberately over-broad -- it also refuses `\x..` and
+///    (rc=2 plus a diagnostic). The native matcher also refuses a line terminator, but accepts
+///    NUL and succeeds with zero matches (rc=1, empty stderr), which an agent branching on
+///    2-vs-1 would misread as "no matches". The scan is deliberately over-broad -- it also refuses `\x..` and
 ///    `\u..` escapes wholesale rather than decoding them, and refuses `\n`-looking text even under
 ///    `-F` where it is a harmless literal -- because over-refusal costs only a `rg` spawn while
 ///    under-refusal costs correctness.

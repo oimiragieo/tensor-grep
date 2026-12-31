@@ -2,6 +2,8 @@
 
 use regex_syntax::ast::{parse::Parser, ErrorKind};
 
+pub(crate) const LINE_BREAK_HINT: &str = "Hint: A search goes line by line. To match across lines, use --multiline (-U), which needs ripgrep.";
+
 pub const LITERAL_PATTERN_HINT: &str =
     "Hint: If you intended literal code, retry with --fixed-strings (-F).";
 const MAX_HINT_PATTERN_BYTES: usize = 16 * 1024;

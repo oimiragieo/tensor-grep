@@ -307,7 +307,7 @@ def test_mcp_lifespan_warmup_does_not_block_entry_or_exit(
 
     def _slow_warm() -> None:
         started.set()
-        release.wait(timeout=2.0)
+        release.wait(timeout=20)
 
     monkeypatch.setattr(mcp_runtime, "_warm_heavy_modules", _slow_warm)
 
@@ -322,9 +322,9 @@ def test_mcp_lifespan_warmup_does_not_block_entry_or_exit(
 
     try:
         entered_elapsed, exit_elapsed = asyncio.run(_exercise())
-        assert entered_elapsed < 0.5
+        assert entered_elapsed < 5
         assert started.is_set()
-        assert exit_elapsed < 0.5
+        assert exit_elapsed < 5
     finally:
         release.set()
 

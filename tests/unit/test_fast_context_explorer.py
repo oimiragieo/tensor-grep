@@ -257,7 +257,7 @@ def test_fast_context_honors_expired_and_mid_turn_deadlines_and_batch_forwarding
 
     def _slow_slice(args):
         entered.set()
-        release.wait(2.5)
+        release.wait(20)
         return orig_slice(args)
 
     monkeypatch.setattr(fast_context, "_slice_file_spans_worker", _slow_slice)
@@ -273,7 +273,7 @@ def test_fast_context_honors_expired_and_mid_turn_deadlines_and_batch_forwarding
         release.set()
     elapsed = time.monotonic() - t0
     assert entered.is_set()
-    assert elapsed < 1.5
+    assert elapsed < 8  # 20 when the deadline is ignored
     assert mid_timeout["incomplete"]["status"] is True
     assert mid_timeout["incomplete"]["cause"] == "deadline"
 

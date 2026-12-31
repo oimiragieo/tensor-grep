@@ -1,6 +1,6 @@
 use super::{IndexQueryResult, RegexCandidateSelection, TrigramIndex, MAX_INDEXED_FILE_BYTES};
 use anyhow::{Context, Result};
-use grep_regex::RegexMatcher;
+use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -47,6 +47,22 @@ pub(crate) fn fixed_string_prefilter_trigrams(
     safe_prefilter_trigrams(pattern.as_bytes(), ignore_case)
 }
 
+/// The index is searched line by line, so a pattern that needs a line break is an error, as in rg.
+fn refuse_line_break(pattern: &str, fixed_strings: bool) -> Result<()> {
+    let built = RegexMatcherBuilder::new()
+        .fixed_strings(fixed_strings)
+        .line_terminator(Some(b'\n'))
+        .build(pattern);
+    match built {
+        // The JSON answer shows only this text, not the cause.
+        Err(error) if matches!(error.kind(), ErrorKind::NotAllowed(_)) => anyhow::bail!(
+            "failed to compile index search pattern '{pattern}': {error}\n{}",
+            crate::regex_hint::LINE_BREAK_HINT
+        ),
+        _ => Ok(()), // any other error is reported by the index matcher
+    }
+}
+
 pub(crate) enum SearchMatcher {
     Fixed { needle: String },
     Regex(regex::Regex),
@@ -54,6 +70,7 @@ pub(crate) enum SearchMatcher {
 
 impl SearchMatcher {
     pub(crate) fn new(pattern: &str, ignore_case: bool, fixed_strings: bool) -> Result<Self> {
+        refuse_line_break(pattern, fixed_strings)?;
         if fixed_strings && !ignore_case {
             return Ok(Self::Fixed {
                 needle: pattern.to_string(),

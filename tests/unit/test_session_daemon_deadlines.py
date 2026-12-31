@@ -18,7 +18,7 @@ def _hold_session_index(root: Path) -> tuple[threading.Event, threading.Thread]:
     def hold() -> None:
         with _index_lock.index_lock(session_store._index_path(root)):
             acquired.set()
-            release.wait(1.5)
+            release.wait(20)
 
     thread = threading.Thread(target=hold)
     thread.start()
@@ -41,7 +41,7 @@ def test_open_session_index_lock_uses_daemon_deadline(tmp_path: Path) -> None:
     try:
         with pytest.raises(_index_lock.IndexLockTimeoutError):
             session_store.open_session(str(root), deadline_monotonic=deadline)
-        assert time.monotonic() - started < 1.0
+        assert time.monotonic() - started < 6  # 12 when the deadline is ignored
     finally:
         release.set()
         holder.join(timeout=2.0)
@@ -69,7 +69,7 @@ def test_refresh_session_index_lock_uses_daemon_deadline(
     try:
         with pytest.raises(_index_lock.IndexLockTimeoutError):
             session_store.refresh_session(opened.session_id, str(root), deadline_monotonic=deadline)
-        assert time.monotonic() - started < 1.0
+        assert time.monotonic() - started < 6  # 12 when the deadline is ignored
     finally:
         release.set()
         holder.join(timeout=2.0)

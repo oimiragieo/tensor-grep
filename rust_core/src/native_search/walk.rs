@@ -658,17 +658,26 @@ pub(super) fn build_matcher(config: &NativeSearchConfig) -> Result<RegexMatcher>
         builder.line_terminator(Some(b'\0'));
     } else if config.crlf {
         builder.crlf(true);
-    }
-    if patterns.len() == 1 {
-        builder.build(patterns[0]).with_context(|| {
-            crate::regex_hint::native_pattern_error_detail(patterns[0], config.fixed_strings)
-        })
     } else {
-        builder.build_many(&patterns).with_context(|| {
-            let joined = patterns.join(" | ");
-            crate::regex_hint::native_pattern_error_detail(&joined, config.fixed_strings)
-        })
+        // Refuses a pattern that needs a line break, as rg does, instead of finding nothing.
+        builder.line_terminator(Some(b'\n'));
     }
+    let built = if patterns.len() == 1 {
+        builder.build(patterns[0])
+    } else {
+        builder.build_many(&patterns)
+    };
+    built.map_err(|error| {
+        let mut detail = crate::regex_hint::native_pattern_error_detail(
+            &patterns.join(" | "),
+            config.fixed_strings,
+        );
+        if matches!(error.kind(), grep_regex::ErrorKind::NotAllowed(_)) {
+            // The JSON answer shows only this text, not the cause.
+            detail = format!("{detail}: {error}\n{}", crate::regex_hint::LINE_BREAK_HINT);
+        }
+        anyhow::Error::new(error).context(detail)
+    })
 }
 
 /// Fail-closed pre-flight for the plain-text native route: can `build_matcher` -- the EXACT

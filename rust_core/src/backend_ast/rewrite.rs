@@ -683,8 +683,11 @@ pub(super) fn compile_batch_rewrites_by_lang(
     let mut compiled_by_lang: BTreeMap<String, Vec<CompiledBatchRewrite>> = BTreeMap::new();
     for rewrite in rewrites {
         let language = resolve_language(&rewrite.lang)?;
-        let (compiled_pattern, tsx_pattern, tsx_only) =
-            compile_rewrite_pattern_with_tsx_fallback(&rewrite.pattern, language)?;
+        let (compiled_pattern, tsx_pattern, tsx_only) = compile_rewrite_pattern_with_tsx_fallback(
+            &rewrite.pattern,
+            &rewrite.replacement,
+            language,
+        )?;
         compiled_by_lang
             .entry(canonical_language_key(language).to_string())
             .or_default()

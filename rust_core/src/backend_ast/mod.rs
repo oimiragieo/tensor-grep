@@ -673,7 +673,7 @@ impl AstBackend {
     ) -> Result<RewritePlan> {
         let language = resolve_language(lang)?;
         let (compiled_pattern, tsx_pattern, tsx_only) =
-            compile_rewrite_pattern_with_tsx_fallback(pattern, language)?;
+            compile_rewrite_pattern_with_tsx_fallback(pattern, replacement, language)?;
         let (total_files_scanned, prepared_files) = Self::collect_prepared_single_rewrite_files(
             &compiled_pattern,
             tsx_pattern.as_ref(),
@@ -787,7 +787,7 @@ impl AstBackend {
     ) -> Result<RewritePlan> {
         let language = resolve_language(lang)?;
         let (compiled_pattern, tsx_pattern, tsx_only) =
-            compile_rewrite_pattern_with_tsx_fallback(pattern, language)?;
+            compile_rewrite_pattern_with_tsx_fallback(pattern, replacement, language)?;
         let files = collect_source_files(Path::new(path), language)?;
         ensure_rewrite_files_within_size_limit(&files)?;
         #[cfg(test)]
@@ -1011,10 +1011,7 @@ impl AstBackend {
                 ensure_valid_utf8_range(source, file, &byte_range)?;
                 let original_text = source[byte_range.clone()].to_string();
                 let metavar_env = extract_metavar_env(source, matched.get_env());
-                let edit = matched.replace_by(replacement);
-                let inserted_bytes = edit.inserted_text;
-                let replacement_text = String::from_utf8(inserted_bytes)
-                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string());
+                let replacement_text = render::render_replacement(source, &matched, replacement);
 
                 edits.push(RewriteEdit {
                     id: String::new(),
@@ -1088,10 +1085,8 @@ impl AstBackend {
                     ensure_valid_utf8_range(source, file, &byte_range)?;
                     let original_text = source[byte_range.clone()].to_string();
                     let metavar_env = extract_metavar_env(source, matched.get_env());
-                    let edit = matched.replace_by(rewrite.replacement.as_str());
-                    let inserted_bytes = edit.inserted_text;
-                    let replacement_text = String::from_utf8(inserted_bytes)
-                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string());
+                    let replacement_text =
+                        render::render_replacement(source, &matched, &rewrite.replacement);
 
                     edits.push(RewriteEdit {
                         id: String::new(),
@@ -1237,6 +1232,7 @@ impl AstBackend {
 }
 
 mod helpers;
+mod render;
 mod rewrite;
 use helpers::*;
 pub(crate) use helpers::{collect_source_files, file_matches_language};
@@ -1301,16 +1297,19 @@ fn tsx_only_compiled_pattern(tsx: Pattern) -> CompiledAstPattern {
 
 pub(super) fn compile_rewrite_pattern_with_tsx_fallback(
     pattern: &str,
+    replacement: &str,
     language: SupportLang,
 ) -> Result<(Pattern, Option<Pattern>, bool)> {
     let ts_attempt = Pattern::try_new(pattern, language);
     match ts_attempt {
         Ok(compiled_pattern) if !compiled_pattern.has_error() => {
+            render::ensure_template_vars_captured(pattern, &compiled_pattern, replacement)?;
             let tsx_pattern = compile_tsx_pattern_if_applicable(pattern, language);
             Ok((compiled_pattern, tsx_pattern, false))
         }
         Ok(_) | Err(_) if language == SupportLang::TypeScript => {
             if let Some(tsx) = compile_tsx_fallback_only(pattern, language) {
+                render::ensure_template_vars_captured(pattern, &tsx, replacement)?;
                 return Ok((tsx.clone(), Some(tsx), true));
             }
             match ts_attempt {

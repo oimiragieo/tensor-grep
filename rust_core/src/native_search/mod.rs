@@ -376,9 +376,7 @@ fn strip_native_line_terminator_for_config<'a>(
 }
 
 /// Produce the exact bytes to write for a matched line using a precompiled `RegexMatcher`,
-/// applying `--replace` only when the line is valid UTF-8. A line that is not valid UTF-8
-/// passes through completely unmodified -- `--replace` combined with binary/Latin-1 content has
-/// no well-defined substitution semantics.
+/// applying `--replace` to the bytes, so also in a line that is not valid UTF-8, as rg does.
 pub fn render_native_matched_line_bytes_with_matcher<'a>(
     matcher: &RegexMatcher,
     replacement: Option<&str>,
@@ -387,9 +385,6 @@ pub fn render_native_matched_line_bytes_with_matcher<'a>(
     let Some(replacement) = replacement else {
         return Ok(Cow::Borrowed(raw));
     };
-    if std::str::from_utf8(raw).is_err() {
-        return Ok(Cow::Borrowed(raw));
-    }
 
     let mut caps = matcher
         .new_captures()
@@ -1239,7 +1234,10 @@ fn supports_native_fixed_multi_pattern_search(
         && !config.read_stdin
         && !config.paths.iter().any(|path| path == Path::new("-"))
         && config.fixed_strings
-        && !patterns.iter().any(|pattern| pattern.is_empty())
+        // `build_matcher` refuses a line break; this shortcut does not use it.
+        && !patterns
+            .iter()
+            .any(|pattern| pattern.is_empty() || pattern.contains('\n'))
         && !config.ignore_case
         && !config.smart_case
         && !config.word_boundary
