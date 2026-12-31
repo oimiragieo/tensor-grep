@@ -1272,7 +1272,7 @@ fn native_replace_interpolates_numbered_named_and_escaped_dollar_captures() {
 }
 
 #[test]
-fn native_replace_preserves_non_utf8_bytes_unmodified() {
+fn native_replace_keeps_the_other_bytes_of_a_non_utf8_line() {
     let config = NativeSearchConfig {
         pattern: "hit".to_string(),
         replace: Some("X".to_string()),
@@ -1280,10 +1280,10 @@ fn native_replace_preserves_non_utf8_bytes_unmodified() {
     };
     let raw = b"hit \xff\xfe raw";
 
-    let rendered = render_native_matched_line_bytes(&config, raw)
-        .expect("non-UTF-8 line passthrough must not error");
+    let rendered =
+        render_native_matched_line_bytes(&config, raw).expect("a non-UTF-8 line must not error");
 
-    assert_eq!(rendered.as_ref(), raw);
+    assert_eq!(rendered.as_ref(), b"X \xff\xfe raw"); // as rg -r
 }
 
 #[test]

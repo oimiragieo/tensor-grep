@@ -35,12 +35,10 @@ fn a_line_break_in_the_pattern_is_an_error_and_not_no_match() {
         ] {
             let args = [mode, pattern, &["a.py"]].concat();
             let out = tg(dir.path(), &args);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
-            assert!(
-                stderr.contains("not allowed in a regex"),
-                "{args:?}: {stderr}"
-            );
+            // The JSON modes report an error on stdout.
+            let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+            assert!(said.contains("not allowed in a regex"), "{args:?}: {said}");
         }
     }
     // Every line used to be printed here.
