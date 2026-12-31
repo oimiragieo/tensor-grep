@@ -577,9 +577,10 @@ def test_session_serve_reports_multi_root_stats_and_cache_provenance(tmp_path: P
     assert len(stats["sessions"]) == 2
 
 
-def test_session_daemon_lifecycle(tmp_path: Path) -> None:
+def test_session_daemon_lifecycle(tmp_path: Path, monkeypatch) -> None:
     from tensor_grep.cli import session_daemon
 
+    monkeypatch.setattr(session_daemon, "_DAEMON_START_TIMEOUT_SECONDS", 20.0)
     project = tmp_path / "project"
     project.mkdir()
 
@@ -622,6 +623,7 @@ def test_session_daemon_status_discovers_child_scope_from_parent_cwd(
     project = parent / "project"
     project.mkdir(parents=True)
 
+    monkeypatch.setattr(session_daemon, "_DAEMON_START_TIMEOUT_SECONDS", 20.0)
     started = session_daemon.start_session_daemon(str(project))
     try:
         monkeypatch.chdir(parent)

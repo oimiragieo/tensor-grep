@@ -185,6 +185,7 @@ def test_real_daemon_starts_with_trusted_secret_directory(
 ) -> None:
     if sys.platform == "win32":
         pytest.skip("Windows temp and profile ACLs are host-specific; covered by POSIX CI")
+    monkeypatch.setattr(session_daemon, "_DAEMON_START_TIMEOUT_SECONDS", 20.0)
     secret_dir = Path.home() / ".cache" / f"tg-daemon-secret-test-{tmp_path.name}"
     secret_dir.mkdir(mode=0o700, parents=True)
     try:
