@@ -282,6 +282,12 @@ A main push skips the code and benchmark jobs when the pull request it lands alr
 Pushes that can publish always run everything: a merged `automation/release` PR, any push while
 the current version has no tag, and a rerun of the push that tagged it. So does a push for which any of this cannot be confirmed.
 
+A release PR (`automation/release`) that changes nothing but the version number and Markdown skips them
+too (`is_release_pull`): its merge publishes, so that run tests everything before the tag.
+
+All jobs start after `repo-hygiene`. `smoke` runs beside them, and `ci-required` and the release
+still need it.
+
 The stable matrix tests Linux and Windows. Scheduled runs add macOS and advisory Rust nightly
 on Linux and Windows. Monthly runs also test Python 3.13 and 3.14. Windows splits whole modules
 between three deterministic shards balanced on `tests/windows_shard_durations.json`; an unlisted
