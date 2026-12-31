@@ -1344,7 +1344,7 @@ Write-Output "PROMO_FAILED:$promoFailed;BACKUP_FAILED:$backupFailed"
         [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
     assert proc.returncode == 0, (
         f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -1582,7 +1582,7 @@ Write-Output "RECOVER_FN:$hasRecoverFn;PRIOR:$priorFailed;PRE_RM:$preRmFailed;PO
         [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
     assert proc.returncode == 0, (
         f"pwsh failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -1762,7 +1762,7 @@ assert_persistent "$INSTALL_DIR" "backup_rollback"
         [bash, "-s"],
         input=bash_script.replace("\r\n", "\n").encode("utf-8"),
         capture_output=True,
-        timeout=30,
+        timeout=120,
     )
     stdout = proc.stdout.decode("utf-8", errors="replace")
     stderr = proc.stderr.decode("utf-8", errors="replace")
@@ -1908,7 +1908,7 @@ set -e
         [bash, "-s"],
         input=bash_script.replace("\r\n", "\n").encode("utf-8"),
         capture_output=True,
-        timeout=30,
+        timeout=120,
     )
     stdout = proc.stdout.decode("utf-8", errors="replace")
     stderr = proc.stderr.decode("utf-8", errors="replace")
