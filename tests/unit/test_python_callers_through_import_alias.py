@@ -133,3 +133,14 @@ def test_a_rename_edits_the_import_and_leaves_the_alias(tmp_path: Path) -> None:
         "lib.py": {0: [(4, 8)]},
         "use.py": {0: [(16, 20)]},
     }
+
+
+def test_the_symbol_itself_wins_on_a_line_that_also_uses_the_alias(tmp_path: Path) -> None:
+    (tmp_path / "lib.py").write_text("def work(x):\n    return x\n", encoding="utf-8")
+    (tmp_path / "use.py").write_text(
+        "from lib import work, work as w\nx = w(work)\n", encoding="utf-8"
+    )
+    rows = repo_map.build_symbol_refs("work", tmp_path)["references"]
+    assert [row.get("alias") for row in rows if row["line"] == 2 and "w(work)" in row["text"]] == [
+        None
+    ]

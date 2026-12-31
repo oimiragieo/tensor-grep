@@ -887,7 +887,10 @@ def _python_references_and_calls(
     lines = _repo_map.lang_registry.split_source_lines(source)
     references: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
-    renamed = re.search(rf"\b{re.escape(symbol)}(?:[\s\\]|#.*\n)+as\b", source) is not None
+    renamed = (
+        symbol in source  # far cheaper than the search below, and false for most files
+        and re.search(rf"\b{re.escape(symbol)}(?:[\s\\]|#.*\n)+as\b", source) is not None
+    )
 
     # Manual recursive walk (equivalent to ast.NodeVisitor's generic_visit dispatch, which the
     # prior Visitor class relied on) so we can thread `parent` + `in_annotation` context down to
@@ -955,7 +958,7 @@ def _python_references_and_calls(
             else:
                 child_in_annotation = in_annotation or field_name in ("annotation", "returns")
             # Decorators, defaults and annotations belong to the scope around the function.
-            outside = isinstance(node, _PYTHON_FUNCTIONS) and field_name != "body"
+            outside = renamed and field_name != "body" and isinstance(node, _PYTHON_FUNCTIONS)
             child_names = names if outside else inner
             if isinstance(value, list):
                 for item in value:
@@ -965,6 +968,7 @@ def _python_references_and_calls(
                 _walk(value, node, child_in_annotation, child_names)
 
     _walk(tree, None, False, frozenset({symbol}))
-    references.sort(key=lambda item: (item["file"], item["line"], item["text"]))
-    calls.sort(key=lambda item: (item["file"], item["line"], item["text"]))
+    # One row per line is kept later: the symbol itself wins over an alias.
+    references.sort(key=lambda row: (row["file"], row["line"], row["text"], row.get("alias", "")))
+    calls.sort(key=lambda row: (row["file"], row["line"], row["text"], row.get("alias", "")))
     return references, calls
