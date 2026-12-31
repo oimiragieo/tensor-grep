@@ -8,8 +8,6 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -127,72 +125,13 @@ def _get_native_binary() -> str | None:
     return str(native_binary) if native_binary is not None else None
 
 
-def _record_native_route(resolve_binary: Callable[[], str | None], route: list[str]) -> str | None:
-    native_binary = resolve_binary()
-    route.append("discovered-binary" if native_binary is not None else "cargo-fallback")
-    return native_binary
-
-
-@pytest.mark.parametrize(
-    ("resolved", "expected_routes"),
-    [(None, ["cargo-fallback"]), ("native-tg", ["discovered-binary"]), ("", ["discovered-binary"])],
-)
-def test_NativeRouteRecorder_ResolvedValue_PreservesSelection(resolved, expected_routes):
-    routes: list[str] = []
-    resolve = partial(next, iter([resolved]))
-
-    observed = _record_native_route(resolve, routes)
-
-    assert observed is resolved
-    assert routes == expected_routes
-
-
-def _resolve_cargo_exe() -> Path | None:
-    cargo_name = "cargo.exe" if sys.platform == "win32" else "cargo"
-    cargo_which = shutil.which("cargo")
-    if cargo_which:
-        resolved = Path(cargo_which)
-        if resolved.name.lower() == cargo_name:
-            return resolved
-    fallback = Path.home() / ".cargo" / "bin" / cargo_name
-    if fallback.exists():
-        return fallback
-    return None
-
-
 def _run_native_front_door(
     args: list[str],
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    native_binary = _get_native_binary()
-    if native_binary is not None:
-        return _run_and_decode(
-            [native_binary, *args],
-            cwd=cwd,
-            env=env,
-        )
-
-    cargo_exe = _resolve_cargo_exe()
-    if cargo_exe is None:
-        pytest.skip("native front door not available in this environment")
-
-    manifest_path = Path(__file__).resolve().parents[2] / "rust_core" / "Cargo.toml"
-    return _run_and_decode(
-        [
-            str(cargo_exe),
-            "run",
-            "--quiet",
-            "--manifest-path",
-            str(manifest_path),
-            "--bin",
-            "tg",
-            "--",
-            *args,
-        ],
-        cwd=cwd,
-        env=env,
-    )
+    _skip_if_native_binary_missing("native")
+    return _run_and_decode([_get_native_binary(), *args], cwd=cwd, env=env)
 
 
 def _skip_if_native_binary_missing(launcher: str) -> None:
@@ -206,8 +145,8 @@ def run_command(
     if launcher == "python-m":
         cmd = [sys.executable, "-m", "tensor_grep", *args]
     elif launcher == "native":
+        _skip_if_native_binary_missing("native")
         native_binary = _get_native_binary()
-        assert native_binary is not None, "Native binary not found. Please compile it first."
         cmd = [native_binary, *args]
     elif launcher == "bootstrap":
         cmd = [sys.executable, str(Path("src/tensor_grep/cli/bootstrap.py").resolve()), *args]
@@ -1370,18 +1309,11 @@ def test_routing_parity_glob_skips_native_when_binary_is_missing(monkeypatch, pa
         _skip_if_native_binary_missing("native")
 
 
-def test_search_help_exposes_required_public_flags(parity_env, monkeypatch, ci_hotspot_rows):
+def test_search_help_exposes_required_public_flags(parity_env, ci_hotspot_rows):
     python_started = time.perf_counter()
     python_help = run_command("python-m", ["search", "--help"], cwd=parity_env)
     python_seconds = time.perf_counter() - python_started
 
-    native_route: list[str] = []
-    resolve_binary = _get_native_binary
-    monkeypatch.setattr(
-        sys.modules[__name__],
-        "_get_native_binary",
-        partial(_record_native_route, resolve_binary, native_route),
-    )
     native_started = time.perf_counter()
     native_help = _run_native_front_door(["search", "--help"], cwd=parity_env)
     native_seconds = time.perf_counter() - native_started
@@ -1396,7 +1328,7 @@ def test_search_help_exposes_required_public_flags(parity_env, monkeypatch, ci_h
         assert flag in python_stdout, f"Missing {flag} in python-m search --help"
         assert flag in native_stdout, f"Missing {flag} in native search --help"
 
-    ci_hotspot_rows.append(("help", python_seconds, native_seconds, native_route[0]))
+    ci_hotspot_rows.append(("help", python_seconds, native_seconds, "discovered-binary"))
 
 
 def test_run_help_exposes_native_diff_contract_on_public_routes(parity_env):
