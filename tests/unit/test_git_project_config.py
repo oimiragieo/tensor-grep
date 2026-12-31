@@ -791,6 +791,9 @@ def test_a_refused_checkpoint_says_why_and_changes_nothing(
     )
 
     assert code == 1
-    assert "larger than 10 bytes" in json.loads(payload)["error"]["message"]
-    assert "Traceback" not in capsys.readouterr().err
+    assert "git was not started" in json.loads(payload)["error"]["message"]
+    assert "larger than" not in payload  # an MCP answer never quotes an exception
+    stderr = capsys.readouterr().err
+    assert "larger than 10 bytes" in stderr
+    assert "Traceback" not in stderr
     assert source.read_text(encoding="utf-8") == "foo()\n"

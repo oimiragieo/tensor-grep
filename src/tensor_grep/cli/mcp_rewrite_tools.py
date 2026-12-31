@@ -1348,8 +1348,16 @@ def execute_rewrite_apply_json(
 
         try:
             checkpoint_payload = create_checkpoint(path).__dict__
-        except GitRefused as exc:  # expected: the user has to know the reason
-            return _rewrite_error(f"Failed to create checkpoint: {exc}", code="checkpoint"), 1
+        except GitRefused as exc:  # expected, so no traceback
+            print(f"Error: cannot create a checkpoint: {exc}", file=sys.stderr)
+            return (
+                _rewrite_error(
+                    "Failed to create checkpoint: git was not started in this project; "
+                    "the reason is on stderr.",
+                    code="checkpoint",
+                ),
+                1,
+            )
         except Exception as exc:
             _log_tool_exception("create_checkpoint", exc)
             return (
