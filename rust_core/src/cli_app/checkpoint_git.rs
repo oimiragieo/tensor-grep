@@ -39,6 +39,17 @@ pub(crate) fn checkpoint_git(targets: &[&Path]) -> Command {
     ] {
         command.env_remove(name);
     }
-    command.env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+    // No hooks, and no transport: a partial clone must not fetch while tg reads it.
+    command.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "safe.bareRepository=explicit",
+    ]);
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("GIT_NO_LAZY_FETCH", "1");
     command
 }

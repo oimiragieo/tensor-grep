@@ -277,6 +277,8 @@ def test_bounded_git_cochanges_never_caches_on_git_failure_or_timeout(
     """git log timeout or non-zero exit must never write git_cochanges_v1.json or memo."""
     import subprocess
 
+    from tensor_grep.cli import diff_impact_git
+
     repo = tmp_path / "repo"
     git_dir = repo / ".git" / "refs" / "heads"
     git_dir.mkdir(parents=True)
@@ -293,6 +295,8 @@ def test_bounded_git_cochanges_never_caches_on_git_failure_or_timeout(
             del timeout
             return (b"", b"")
 
+    # The repository check starts git too; only the `git log` below is under test.
+    monkeypatch.setattr(diff_impact_git, "inspect_project", lambda *a, **k: (None, None))
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _FailProc())
     from tensor_grep.cli.repo_map_cache import request_graph_memo
 

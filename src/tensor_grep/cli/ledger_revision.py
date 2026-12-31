@@ -17,7 +17,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from tensor_grep.cli.diff_impact_git import git_executable
+from tensor_grep.cli.diff_impact_git import git_env, git_executable
+from tensor_grep.cli.git_project_config import GitRefused
 from tensor_grep.cli.process_containment import close_streams_bounded, spawn_contained
 from tensor_grep.cli.subprocess_policy import (
     deadline_capped_timeout_seconds,
@@ -90,6 +91,7 @@ def _run_git_bytes(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=False,
+        env=git_env(),
     )
     if proc.stdout is None or proc.stderr is None:
         try:
@@ -212,6 +214,13 @@ def _run_git_bytes(
         stdout=stdout_bytes,
         stderr=stderr_bytes,
     )
+
+
+def _git(root: Path, command: str, deadline_monotonic: float | None) -> str:
+    try:
+        return git_executable(root, command, deadline_monotonic=deadline_monotonic)
+    except GitRefused as exc:
+        raise _UnavailableError(str(exc)) from exc
 
 
 def _run_git_checked(
@@ -348,7 +357,7 @@ def _collect_staged_records(
     records: list[tuple[str, str, str, str]] = []
     for batch in batches:
         args = [
-            git_executable(toplevel),
+            _git(toplevel, "ls-files", deadline_monotonic),
             "--no-optional-locks",
             "-c",
             "core.fsmonitor=false",
@@ -856,7 +865,7 @@ def _check_no_suppressed_index_entries(
     timeout_seconds: float,
 ) -> None:
     args = [
-        git_executable(toplevel),
+        _git(toplevel, "ls-files", deadline_monotonic),
         "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",
@@ -899,7 +908,7 @@ def _capture_revision_identity(
     deadline_monotonic = time.monotonic() + timeout_seconds
     commit_out = _run_git_checked(
         [
-            git_executable(root),
+            _git(root, "rev-parse", deadline_monotonic),
             "--no-optional-locks",
             "-C",
             str(root),
@@ -920,7 +929,7 @@ def _capture_revision_identity(
         raise _UnavailableError("git rev-parse HEAD returned no output")
     top_out = _run_git_checked(
         [
-            git_executable(root),
+            _git(root, "rev-parse", deadline_monotonic),
             "--no-optional-locks",
             "-C",
             str(root),
@@ -941,7 +950,7 @@ def _capture_revision_identity(
     toplevel = Path(os.fsdecode(raw_top))
     in_repo = [norm for p in exclude_prefixes if (norm := _normalize_exclude_prefix(p)) is not None]
     status_args = [
-        git_executable(toplevel),
+        _git(toplevel, "status", deadline_monotonic),
         "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",

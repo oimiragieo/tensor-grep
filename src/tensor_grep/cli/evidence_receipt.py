@@ -42,7 +42,7 @@ from tensor_grep.cli.audit_manifest import (
     _resolve_root,
     _utc_now_iso,
 )
-from tensor_grep.cli.diff_impact_git import git_executable
+from tensor_grep.cli.diff_impact_git import git_env, git_executable
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     deadline_capped_timeout_seconds,
@@ -193,8 +193,21 @@ def _repo_revision_identity(
         }
 
     try:
+        command = [
+            git_executable(root, "rev-parse", deadline_monotonic=deadline_monotonic),
+            "-C",
+            str(root),
+            "rev-parse",
+            "HEAD",
+        ]
+        commit_call_timeout = deadline_capped_timeout_seconds(
+            timeout_seconds, deadline_monotonic=deadline_monotonic
+        )
+        if commit_call_timeout is None:
+            return {"status": "unavailable", "reason": "deadline exceeded during the git check"}
         commit_result = run_subprocess(
-            [git_executable(root), "-C", str(root), "rev-parse", "HEAD"],
+            command,
+            env=git_env(),
             timeout_seconds=commit_call_timeout,
             capture_output=True,
             text=False,
@@ -230,21 +243,29 @@ def _repo_revision_identity(
             timeout_seconds=status_call_timeout,
             exclude_prefixes=exclude_prefixes or (),
             exclude_files=exclude_files or (),
+            deadline_monotonic=deadline_monotonic,
         )
 
     try:
+        command = [
+            git_executable(root, deadline_monotonic=deadline_monotonic),
+            "-c",
+            "core.fsmonitor=false",
+            "--no-optional-locks",
+            "-C",
+            str(root),
+            "status",
+            "--porcelain=v1",
+            "-b",
+        ]
+        status_call_timeout = deadline_capped_timeout_seconds(
+            timeout_seconds, deadline_monotonic=deadline_monotonic
+        )
+        if status_call_timeout is None:
+            return {"status": "unavailable", "reason": "deadline exceeded during the git check"}
         status_result = run_subprocess(
-            [
-                git_executable(root),
-                "-c",
-                "core.fsmonitor=false",
-                "--no-optional-locks",
-                "-C",
-                str(root),
-                "status",
-                "--porcelain=v1",
-                "-b",
-            ],
+            command,
+            env=git_env(),
             timeout_seconds=status_call_timeout,
             capture_output=True,
             text=False,
@@ -361,6 +382,7 @@ def _repo_revision_identity_excluding(
     timeout_seconds: float,
     exclude_prefixes: Sequence[str],
     exclude_files: Sequence[str] = (),
+    deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
     """The `exclude_prefixes`-aware sibling of `_repo_revision_identity`'s status half: a SEPARATE
     `-z` status call (never mixed into the default LF-parsed branch above, so that default branch
@@ -368,7 +390,7 @@ def _repo_revision_identity_excluding(
     `rev-parse`)."""
     try:
         status_args = [
-            git_executable(root),
+            git_executable(root, deadline_monotonic=deadline_monotonic),
             "-c",
             "core.fsmonitor=false",
             "--no-optional-locks",
@@ -390,9 +412,15 @@ def _repo_revision_identity_excluding(
                 ":(top)",
                 *(f":(exclude,literal){p}" for p in (*exclude_files, *in_repo_prefixes)),
             ])
+        status_timeout = deadline_capped_timeout_seconds(
+            timeout_seconds, deadline_monotonic=deadline_monotonic
+        )
+        if status_timeout is None:
+            return {"status": "unavailable", "reason": "deadline exceeded during the git check"}
         status_result = run_subprocess(
             status_args,
-            timeout_seconds=timeout_seconds,
+            env=git_env(),
+            timeout_seconds=status_timeout,
             capture_output=True,
             text=False,
             check=False,

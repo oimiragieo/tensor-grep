@@ -42,6 +42,7 @@ from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli.codemap_artifacts import CodemapOutputError
 from tensor_grep.cli.codemap_publication import LOCK_NAME, Publication, publication_lock
 from tensor_grep.cli.diff_impact_git import git_cmd, git_env
+from tensor_grep.cli.git_project_config import GitRefused
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     deadline_capped_timeout_seconds,
@@ -576,14 +577,15 @@ def _tracked_file_set(
     remains; an already-expired budget skips the git call entirely (same `None` degrade the
     caller already handles for every other git-unavailable reason). `None` (the default, every
     pre-existing caller) is a byte-identical no-op."""
-    timeout_seconds = deadline_capped_timeout_seconds(
-        configured_git_timeout_seconds(), deadline_monotonic=deadline_monotonic
-    )
-    if timeout_seconds is None:
-        return None
     try:
+        command = git_cmd("-C", str(root), "ls-files", "-z", deadline_monotonic=deadline_monotonic)
+        timeout_seconds = deadline_capped_timeout_seconds(  # after the check of the project
+            configured_git_timeout_seconds(), deadline_monotonic=deadline_monotonic
+        )
+        if timeout_seconds is None:
+            return None
         result = run_subprocess(
-            git_cmd("-C", str(root), "ls-files", "-z"),
+            command,
             env=git_env(),
             timeout_seconds=timeout_seconds,
             capture_output=True,
@@ -1152,6 +1154,14 @@ def _build_codemap_locked(
         unreadable_hit=post_walk_unreadable,
     )
 
+    # A refused git leaves untracked files in the map, so say so.
+    git_refusal, late = None, False
+    try:
+        git_cmd("-C", str(root), "ls-files", deadline_monotonic=deadline_monotonic)
+    except GitRefused as exc:
+        late = deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+        git_refusal = None if late else str(exc)
+
     raw_universe = sorted(set(rm.get("files", [])) | set(rm.get("tests", [])))
     universe = _filter_ignore(raw_universe, root, tuple(normalized_ignore))
 
@@ -1192,7 +1202,7 @@ def _build_codemap_locked(
     # build_repo_map's own --deadline cutoff signal (capability P0-6): a fired deadline sets rm["partial"]
     # (never present -- not False -- when no deadline was supplied), which is DISTINCT from
     # scan_limit's file-COUNT cap (task #384-#395 deadline program parity with callers/refs/impact).
-    deadline_hit = bool(rm.get("partial"))
+    deadline_hit = bool(rm.get("partial")) or late
     self_verify_ok = _self_verify_universe_coverage(universe, folders)
     # Task #284: `build_repo_map` has emitted `rm["unreadable_paths"]` ({"count", "sample"}) since
     # #276 slice 1 (c0c3404), and `tg orient` already consumes it -- codemap simply ignored it, so
@@ -1206,6 +1216,7 @@ def _build_codemap_locked(
         unreadable_sample = list(unreadable_paths.get("sample") or [])
     unreadable_hit = unreadable_count > 0
     partial = possibly_truncated or deadline_hit or unreadable_hit or not self_verify_ok
+    partial = partial or git_refusal is not None
 
     partial_reason: str | None = None
     remediation: str | None = None
@@ -1232,6 +1243,9 @@ def _build_codemap_locked(
                 f" The scan ALSO hit {budget_cause}; raising it will widen coverage but will not "
                 "recover the unreadable path(s)."
             )
+    elif git_refusal is not None:
+        partial_reason = "git_refused"
+        remediation = f"Untracked files could not be left out of the map: {git_refusal}"
     elif possibly_truncated:
         partial_reason = "scan_limit"
         remediation = (

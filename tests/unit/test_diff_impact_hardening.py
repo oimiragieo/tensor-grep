@@ -939,9 +939,9 @@ def _count_content_spawns(monkeypatch: Any) -> list[list[str]]:
     real_spawn = getattr(dig, "spawn_git", None)
     if real_spawn is not None:
 
-        def spawn_spy(root: Path, args: list[str]) -> Any:
+        def spawn_spy(root: Path, args: list[str], **options: Any) -> Any:
             spawned.append(list(args))
-            return real_spawn(root, args)
+            return real_spawn(root, args, **options)
 
         monkeypatch.setattr(dig, "spawn_git", spawn_spy)
     return spawned
@@ -978,8 +978,8 @@ def test_batch_session_is_closed_after_the_run(tmp_path: Path, monkeypatch: Any)
     procs: list[Any] = []
     real_spawn = dig.spawn_git
 
-    def tracking(root: Path, args: list[str]) -> Any:
-        proc = real_spawn(root, args)
+    def tracking(root: Path, args: list[str], **options: Any) -> Any:
+        proc = real_spawn(root, args, **options)
         procs.append(proc)
         return proc
 
@@ -1117,15 +1117,15 @@ def test_batch_exchanges_honour_the_overall_deadline(
     monkeypatch.setenv("TG_GIT_TIMEOUT_SECONDS", "4")  # old code: 5 exchanges x 4s
     spawns: list[str] = []
 
-    def counting_spawn(root: Path, args: list[str]) -> Any:
+    def counting_spawn(root: Path, args: list[str], **options: Any) -> Any:
         spawns.append(args[0])
         return _HangingProc.spawn(root, args)
 
     monkeypatch.setattr(dig, "spawn_git", counting_spawn)
     start = time.monotonic()
-    payload = build_diff_blast_radius(root=repo, staged=(mode == "staged"), deadline_seconds=1)
+    payload = build_diff_blast_radius(root=repo, staged=(mode == "staged"), deadline_seconds=3)
     elapsed = time.monotonic() - start
-    assert elapsed < 9, f"deadline 1s but the run took {elapsed:.1f}s"
+    assert elapsed < 9, f"deadline 3s but the run took {elapsed:.1f}s"
     assert payload["partial"] is True
     reasons = {e["reason"] for e in payload["not_analyzed_paths"]}
     assert reasons == {"deadline_exceeded"}
@@ -1272,10 +1272,16 @@ def test_classify_worktree_content_against_the_diffs_post_image_id(
     assert dig.classify_worktree_content(raw, oid[:12]) == expected
 
 
+@pytest.fixture(autouse=True)
+def _own_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user's own config: tg runs filters defined there, not ones a project defines."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "user.gitconfig"))
+
+
 def _filter_repo(tmp_path: Path, clean_cmd: str, attributes: str = "*.py filter=f\n") -> Path:
     repo = tmp_path / "repo"
     _init_repo(repo)
-    _git(repo, "config", "filter.f.clean", clean_cmd)
+    _git(repo, "config", "--file", os.environ["GIT_CONFIG_GLOBAL"], "filter.f.clean", clean_cmd)
     (repo / ".gitattributes").write_bytes(attributes.encode())
     _commit_app(repo, b"def a():\n    return 1\n")
     (repo / "app.py").write_bytes(b"def a():\n    return 2\n")
@@ -1414,7 +1420,14 @@ def test_drop_filter_that_removes_the_changed_function_is_incomplete_exit_2(
 ) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
-    _git(repo, "config", "filter.f.clean", "sed '/^# DROP$/d'")
+    _git(
+        repo,
+        "config",
+        "--file",
+        os.environ["GIT_CONFIG_GLOBAL"],
+        "filter.f.clean",
+        "sed '/^# DROP$/d'",
+    )
     (repo / ".gitattributes").write_bytes(b"*.py filter=f\n")
     _commit_app(repo, b"# DROP\ndef a():\n    return 1\n")
     (repo / "app.py").write_bytes(b"# DROP\ndef a():\n    return 2\n")

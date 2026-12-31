@@ -12,7 +12,7 @@ from typing import Any
 
 from tensor_grep.cli._index_lock import atomic_write_json
 from tensor_grep.cli.audit_signing_key import read_bounded_regular_key
-from tensor_grep.cli.diff_impact_git import git_executable
+from tensor_grep.cli.diff_impact_git import git_env, git_executable
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     decode_diagnostic_output,
@@ -336,13 +336,14 @@ def _resolve_git_ref_commit_sha(
     try:
         result = run_subprocess(
             [
-                git_executable(resolved_root),
+                git_executable(resolved_root, "rev-parse"),
                 "-C",
                 str(resolved_root),
                 "rev-parse",
                 "--verify",
                 f"{ref}^{{commit}}",
             ],
+            env=git_env(),
             timeout_seconds=timeout_seconds,
             capture_output=True,
             text=False,
