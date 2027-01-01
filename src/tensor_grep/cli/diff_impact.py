@@ -45,10 +45,7 @@ from tensor_grep.cli.repo_map import (
     build_repo_map,
     build_symbol_blast_radius_from_map,
 )
-from tensor_grep.cli.repo_map_coverage_gaps import (
-    reuse_skipped_folder_names,
-    target_file_gaps,
-)
+from tensor_grep.cli.repo_map_coverage_gaps import reuse_skipped_folder_names, target_file_gaps
 from tensor_grep.cli.repo_map_test_paths import _is_test_file
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,

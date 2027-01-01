@@ -195,3 +195,24 @@ def test_diff_impact_reads_the_folders_once(
         payload = diff_impact.build_diff_blast_radius(root=tmp_path, diff_text=diff)
         assert [s["name"] for s in payload["changed_symbols"]] == ["a", "b"]
         assert len(reads) == expected
+
+
+@pytest.mark.parametrize("before", ["\ufeff", "x =\u00a0"])
+def test_a_name_after_an_invisible_character_counts(tmp_path: Path, before: str) -> None:
+    root = _project(tmp_path, "build")
+    for file in (root / "build").iterdir():
+        file.write_text(f"{before}hidden()\n", encoding="utf-8")
+    assert _skip_gaps(repo_map.build_symbol_defs("hidden", root))
+
+
+def test_a_look_that_reads_too_much_is_not_called_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "build").mkdir()
+    for name in ("a.py", "b.py"):
+        (tmp_path / "build" / name).write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(repo_map_coverage_gaps, "_SKIPPED_FOLDER_MAX_BYTES", 5, raising=False)
+    (gap,) = repo_map_coverage_gaps.skipped_folder_gaps(
+        repo_map.build_repo_map(tmp_path), "hidden", third_party=True, deadline_monotonic=None
+    )
+    assert "limit" in gap["reason"]

@@ -38,11 +38,12 @@ from tensor_grep.cli.symbols_cache import (
 
 _SAMPLE_LIMIT = 5
 _SKIPPED_FOLDER_MAX_FILES = 2000
-_SkippedFolder = tuple[Path, list[tuple[str, frozenset[bytes] | None]], bool]
+_SKIPPED_FOLDER_MAX_BYTES = 32_000_000
+_SkippedFolder = tuple[Path, list[tuple[str, frozenset[str] | None]], bool]
 _SKIPPED_FOLDER_NAMES: ContextVar[dict[Any, list[_SkippedFolder]] | None] = ContextVar(
     "skipped_folder_names", default=None
 )
-_NAME_RE = re.compile(rb"[\w\x80-\xff]+")
+_NAME_RE = re.compile(r"\w+")
 _REPLACEMENT_CHAR = chr(0xFFFD)
 
 PARSE_CAP_REASON = "file(s) over TENSOR_GREP_MAX_PARSE_BYTES were not parsed (skipped, not absent)"
@@ -426,17 +427,18 @@ def _ignore_rules_above(folder: Path, root: Path) -> tuple[Any, ...]:
     return tuple(_rm._load_gitignore_matcher(str(parent)) for parent in reversed(chain))
 
 
-def _names_in_file(path: Path) -> frozenset[bytes] | None:
-    """Every identifier in the file, or None when it is too large or unreadable."""
+def _names_in_file(path: Path) -> tuple[int, frozenset[str] | None]:
+    """Bytes read and every identifier, or None when the file is too large or unreadable."""
     from tensor_grep.cli import repo_map as _rm
 
     try:
         if path.stat().st_size > _rm._SYMBOL_LITERAL_SEED_MAX_BYTES:
-            return None
+            return 0, None
         data = read_content_bytes(str(path))
     except OSError:
-        return None
-    return frozenset() if b"\0" in data[:8192] else frozenset(_NAME_RE.findall(data))
+        return 0, None
+    text = "" if b"\0" in data[:8192] else data.decode("utf-8", "replace")
+    return len(data), frozenset(_NAME_RE.findall(text))
 
 
 @contextlib.contextmanager
@@ -459,10 +461,10 @@ def _look_into_skipped_folders(
     key = (root, tuple(tops), third_party)
     if memo is not None and key in memo:
         return memo[key]
-    looked = 0
+    looked = read = 0
     result: list[_SkippedFolder] = []
     for top in tops:
-        sources: list[tuple[str, frozenset[bytes] | None]] = []
+        sources: list[tuple[str, frozenset[str] | None]] = []
         complete = True
         walk = _rm._UnreadablePathFlag()
         walk.skipped.append(top)
@@ -478,12 +480,15 @@ def _look_into_skipped_folders(
             for current in _rm._iter_repo_bucket_files(folder, rules, unreadable_hit=walk):
                 late = deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
                 spec = lang_registry.spec_for_path(current)
-                if late or (spec is not None and looked >= _SKIPPED_FOLDER_MAX_FILES):
+                full = looked >= _SKIPPED_FOLDER_MAX_FILES or read >= _SKIPPED_FOLDER_MAX_BYTES
+                if late or (spec is not None and full):
                     complete = False
                     break
                 if spec is not None:
                     looked += 1
-                    sources.append((spec.language_id, _names_in_file(current)))
+                    size, names = _names_in_file(current)
+                    read += size
+                    sources.append((spec.language_id, names))
         result.append((Path(top), sources, complete and not walk.hit))
     if memo is not None:
         memo[key] = result
@@ -504,7 +509,7 @@ def skipped_folder_gaps(
     from tensor_grep.cli import repo_map as _rm
 
     root = _rm._repo_map_root_dir(repo_map)
-    wanted = set(_NAME_RE.findall(symbol.encode("utf-8")))
+    wanted = set(_NAME_RE.findall(symbol))
     folders: list[str] = []
     languages: dict[str, int] = {}
     for top, sources, complete in _look_into_skipped_folders(
