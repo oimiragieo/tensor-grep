@@ -14,6 +14,8 @@ from typing import Any, Protocol
 
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 _WORKER_CLEANUP_SECONDS = 0.5
+_STALL_SECONDS = 15.0  # no new bytes for this long: the connection hangs, start again
+_PROGRESS_CHECK_SECONDS = 1.0
 
 
 def _trusted_windows_directory() -> Path:
@@ -111,6 +113,10 @@ def _worker_path() -> Path:
     return Path(__file__).with_name("native_download_worker.py").resolve(strict=True)
 
 
+class _StalledDownload(TimeoutError):
+    """The worker was stopped because no data arrived; time for another try may be left."""
+
+
 def download_to_open_file(
     url: str,
     descriptor: int,
@@ -120,7 +126,51 @@ def download_to_open_file(
     label: str,
     request_timeout: float,
 ) -> None:
-    """Stream through an isolated child while the parent enforces one wall-clock deadline."""
+    """Download within one wall-clock deadline; start again when the connection hangs."""
+    while True:
+        try:
+            return _download_once(
+                url,
+                descriptor,
+                max_bytes=max_bytes,
+                deadline=deadline,
+                label=label,
+                request_timeout=request_timeout,
+            )
+        except _StalledDownload:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            os.ftruncate(descriptor, 0)
+
+
+def _wait_while_data_arrives(
+    process: subprocess.Popen[bytes], descriptor: int, stop_at: float, label: str
+) -> bytes:
+    size, grew_at = os.fstat(descriptor).st_size, time.monotonic()
+    while True:
+        left = max(stop_at - time.monotonic(), 0.001)
+        try:
+            return process.communicate(timeout=min(left, _PROGRESS_CHECK_SECONDS))[1]
+        except subprocess.TimeoutExpired:
+            now = time.monotonic()
+            if now >= stop_at:
+                raise
+            previous, size = size, os.fstat(descriptor).st_size
+            if size != previous:
+                grew_at = now
+            elif now - grew_at >= _STALL_SECONDS:
+                raise _StalledDownload(f"{label} download stopped receiving data") from None
+
+
+def _download_once(
+    url: str,
+    descriptor: int,
+    *,
+    max_bytes: int,
+    deadline: float,
+    label: str,
+    request_timeout: float,
+) -> None:
+    """Stream through an isolated child while the parent enforces the deadline."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError(f"{label} download exceeded its deadline")
@@ -142,9 +192,7 @@ def download_to_open_file(
         env=isolated_subprocess_environment(sys.executable),
     )
     try:
-        _, stderr = process.communicate(
-            timeout=max((deadline - cleanup_seconds) - time.monotonic(), 0.001)
-        )
+        stderr = _wait_while_data_arrives(process, descriptor, deadline - cleanup_seconds, label)
     except BaseException as failure:
         cleanup_failures: list[BaseException] = []
         try:

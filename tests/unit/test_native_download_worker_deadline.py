@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import http.server
 import importlib.metadata
 import os
 import ssl
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -384,6 +388,8 @@ def test_download_worker_and_stream_handle_http_response_closing_fp_at_eof(
             self.fp = None
             return self._payload
 
+        read1 = read
+
     payload = b"a" * 64 + b"  tg-windows-amd64-cpu.exe\n"
 
     # 1. Worker path
@@ -439,3 +445,177 @@ def test_download_worker_and_stream_handle_http_response_closing_fp_at_eof(
                 read_timeout=5.0,
             )
         )
+
+
+_COUNTING_WORKER = """
+import sys, time
+from pathlib import Path
+runs = Path(__file__).with_name("runs")
+runs.write_text((runs.read_text() if runs.exists() else "") + "x")
+def send(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+"""
+
+
+def _run_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, *, stall: float
+) -> tuple[bytes, int]:
+    worker = tmp_path / "worker.py"
+    worker.write_text(_COUNTING_WORKER + body, encoding="utf-8")
+    monkeypatch.setattr(native_download_stream, "_worker_path", lambda: worker)
+    monkeypatch.setattr(native_download_stream, "_STALL_SECONDS", stall)
+    data = native_download_stream.download_bytes(
+        "https://example.invalid",
+        max_bytes=1024,
+        deadline=time.monotonic() + 60.0,
+        label="fixture",
+        request_timeout=30.0,
+    )
+    return data, len((tmp_path / "runs").read_text())
+
+
+def test_a_download_that_hangs_is_started_again_from_the_beginning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = """
+if len(runs.read_text()) == 1:
+    send(b"half of the first try")
+    time.sleep(100)
+send(b"asset")
+"""
+    data, runs = _run_worker(tmp_path, monkeypatch, body, stall=3.0)
+    assert data == b"asset"
+    assert runs >= 2
+
+
+def test_a_slow_download_that_still_moves_is_not_restarted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = """
+for _ in range(24):
+    send(b"x")
+    time.sleep(0.5)
+"""
+    assert _run_worker(tmp_path, monkeypatch, body, stall=8.0) == (b"x" * 24, 1)
+
+
+def test_a_refused_download_is_not_repeated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(RuntimeError, match="HTTP Error 404"):
+        _run_worker(tmp_path, monkeypatch, 'sys.exit("HTTP Error 404")\n', stall=30.0)
+    assert (tmp_path / "runs").read_text() == "x"
+
+
+def test_the_worker_writes_each_piece_as_it_arrives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The parent takes a file that does not grow for a hanging connection.
+    output = tmp_path / "download.tmp"
+    seen: list[int] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "20")
+            self.end_headers()
+            self.wfile.write(b"first half")
+            give_up = time.monotonic() + 10
+            while output.stat().st_size < 10 and time.monotonic() < give_up:
+                time.sleep(0.02)
+            seen.append(output.stat().st_size)
+            self.wfile.write(b"other half")
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(
+        native_download_worker,
+        "_open_with_trusted_tls",
+        lambda url, **_kw: urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            url, timeout=30
+        ),
+    )
+    try:
+        with output.open("wb") as stream:
+            native_download_worker._download(
+                f"http://127.0.0.1:{server.server_address[1]}/asset",
+                stream,
+                max_bytes=1024,
+                deadline_seconds=60.0,
+                request_timeout=30.0,
+                label="fixture",
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert output.read_bytes() == b"first halfother half"
+    assert seen == [10]
+
+
+class _ScriptedWorkers:
+    """Workers on a controlled clock: each writes one byte at once, then hangs or finishes."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, finishing_run: int | None) -> None:
+        self.clock = 0.0
+        self.started_at: list[float] = []
+        self.reaped = 0
+        workers = self
+
+        class Worker:
+            def __init__(self, _command: list[str], *, stdout: int, **_kw: object) -> None:
+                workers.started_at.append(workers.clock)
+                self.stdout = stdout
+                self.finishes = len(workers.started_at) == finishing_run
+                self.wrote = self.killed = False
+                self.returncode = 0
+
+            def communicate(self, timeout: float) -> tuple[None, bytes]:
+                if self.killed:
+                    workers.reaped += 1
+                    return None, b""
+                if not self.wrote:
+                    os.write(self.stdout, b"x")
+                    self.wrote = True
+                if self.finishes:
+                    return None, b""
+                workers.clock += timeout
+                raise subprocess.TimeoutExpired("worker", timeout)
+
+            def kill(self) -> None:
+                self.killed = True
+
+        monkeypatch.setattr(
+            native_download_stream, "time", SimpleNamespace(monotonic=lambda: self.clock)
+        )
+        monkeypatch.setattr(native_download_stream.subprocess, "Popen", Worker)
+
+    def download(self) -> bytes:
+        return native_download_stream.download_bytes(
+            "https://example.invalid",
+            max_bytes=1024,
+            deadline=30.0,
+            label="fixture",
+            request_timeout=30.0,
+        )
+
+
+def test_a_download_that_hangs_after_its_first_bytes_is_retried_in_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workers = _ScriptedWorkers(monkeypatch, finishing_run=2)
+    assert workers.download() == b"x"
+    assert len(workers.started_at) == 2
+    assert 15.0 <= workers.started_at[1] <= 17.0
+
+
+def test_retries_do_not_extend_the_total_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    workers = _ScriptedWorkers(monkeypatch, finishing_run=None)
+    with pytest.raises(TimeoutError, match="fixture download exceeded its deadline"):
+        workers.download()
+    assert len(workers.started_at) == 2
+    assert workers.reaped == 2
+    assert workers.clock <= 30.0

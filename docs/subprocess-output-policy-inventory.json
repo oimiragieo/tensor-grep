@@ -307,7 +307,7 @@
     "identity": "cli/checkpoint_store.py:_detect_checkpoint_scope:run_subprocess:706a9425d38ab5a788ac8289189bfb3dca755a51645555f822c1dfb5b9453dea:0",
     "path": "cli/checkpoint_store.py",
     "function": "_detect_checkpoint_scope",
-    "line": 397,
+    "line": 388,
     "column": 20,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -327,7 +327,7 @@
     "identity": "cli/checkpoint_store.py:_git_ls_files:run_subprocess:c3ed6e90bb4f013178257f81f556ced079e2ed9c804f3fb2210cb689f5f91268:0",
     "path": "cli/checkpoint_store.py",
     "function": "_git_ls_files",
-    "line": 741,
+    "line": 732,
     "column": 14,
     "target": "run_subprocess",
     "policy": "filesystem-path-bytes",
@@ -864,10 +864,10 @@
     "producer_fingerprint": "4cb367db38f1bd9ba052bede06e2c4f1b1c04ce5150e0f182af1d80b8ab184b5"
   },
   {
-    "identity": "cli/native_download_stream.py:download_to_open_file:subprocess.Popen:381754152df2568fb4743d81d7b35228cd67bb26790df325638c115c176f7904:0",
+    "identity": "cli/native_download_stream.py:_download_once:subprocess.Popen:381754152df2568fb4743d81d7b35228cd67bb26790df325638c115c176f7904:0",
     "path": "cli/native_download_stream.py",
-    "function": "download_to_open_file",
-    "line": 128,
+    "function": "_download_once",
+    "line": 174,
     "column": 14,
     "target": "subprocess.Popen",
     "policy": "bytes-protocol",
@@ -881,7 +881,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "381754152df2568fb4743d81d7b35228cd67bb26790df325638c115c176f7904",
-    "producer_fingerprint": "4ade885189e25e6a5f72b5b3d9ea14323351cd1078195f3bc9c91bc1a42324d0"
+    "producer_fingerprint": "eccc0208274e31914963e2e23a07b259ef952fc6a835ab8177df31d09853da0e"
   },
   {
     "identity": "cli/native_frontdoor.py:_candidate_versions_from_pip_index:capture_probe:33137882b633378fc1f0a31a4bc692b02913df452e6901a547fd21c563515a5e:0",

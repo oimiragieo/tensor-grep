@@ -72,10 +72,10 @@ _REVIEWED_NON_RERAISING: dict[tuple[str, str, int], str] = {
     ("cli/managed_runtime_activation.py", "schedule_managed_activation", 2): (
         "second cleanup capture marks the worker possibly live and propagates the exception"
     ),
-    ("cli/native_download_stream.py", "download_to_open_file", 1): (
+    ("cli/native_download_stream.py", "_download_once", 1): (
         "stream cleanup captures child/pipe teardown errors alongside the primary download error"
     ),
-    ("cli/native_download_stream.py", "download_to_open_file", 2): (
+    ("cli/native_download_stream.py", "_download_once", 2): (
         "stream finalizer captures cleanup errors so partial temp cleanup still runs before re-raising"
     ),
     ("cli/native_frontdoor.py", "_publish_native_publication_target", 1): (
