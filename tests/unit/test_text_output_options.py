@@ -16,6 +16,11 @@ from tensor_grep.core.result import MatchLine, SearchResult
 TEXT = b"first\n \t hello in\nlast\n"
 
 
+@pytest.fixture(autouse=True)
+def _use_the_python_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")  # an installed tg program would answer instead
+
+
 def _search(root: Path, *options: str):
     return CliRunner().invoke(app, ["search", "--cpu", *options, "hello", str(root)])
 

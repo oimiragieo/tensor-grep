@@ -62,6 +62,7 @@ from tensor_grep.cli.investigation_options import (
 from tensor_grep.cli.investigation_options import (
     _set_semantic_rank_fallback_reason as _set_semantic_rank_fallback_reason,
 )
+from tensor_grep.cli.marked_text import search_decoded
 from tensor_grep.cli.output_envelope import (
     _looks_like_binary_path,
     _ordered_path_output,
@@ -787,7 +788,11 @@ def _execute_search_command(
                     span.set_attribute("backend", backend.__class__.__name__)
                     span.set_attribute("path", current_file)
                 try:
-                    result = backend.search(current_file, pattern, config=file_search_config)
+                    result = search_decoded(
+                        lambda path: backend.search(path, pattern, config=file_search_config),
+                        current_file,
+                        file_search_config,
+                    )
                 except PassthroughExecutionError as exc:
                     _self._exit_search_error("backend_error", str(exc), json_mode=json)
                 except BackendExecutionError as exc:
