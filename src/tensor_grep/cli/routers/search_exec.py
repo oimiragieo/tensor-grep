@@ -55,6 +55,7 @@ from tensor_grep.cli.error_handling import (
     _validate_search_regex,
 )
 from tensor_grep.cli.formatters.base import OutputFormatter
+from tensor_grep.cli.formatters.ripgrep_fmt import unsupported_text_options
 from tensor_grep.cli.investigation_options import (
     _note_late_rerank_degraded as _note_late_rerank_degraded,
 )
@@ -454,6 +455,26 @@ def _execute_search_command(
 
             _write_defaulted_scope_note()
         sys.exit(exit_code)
+
+    prints_matching_lines = (
+        format_type == "rg"
+        and not (json or ndjson or citations)
+        and not (files or files_with_matches or files_without_match)
+        and not (config.count or config.count_matches or config.quiet)
+    )
+    unsupported_options = unsupported_text_options(config) if prints_matching_lines else []
+    if unsupported_options:
+        _exit_search_error(
+            "unsupported_flag",
+            f"{', '.join(unsupported_options)} is not supported when tg prints the results itself, "
+            "as in this search. Drop the option, or "
+            + (
+                "drop options that need tg's own output, such as --cpu, --rank or --stats."
+                if rg_is_available
+                else "install ripgrep."
+            ),
+            json_mode=False,
+        )
 
     empty_pattern_file_short_circuit = False
     stdin_pattern_file = bool(file and "-" in file)
