@@ -16,6 +16,7 @@ builders take their `repo_map` helpers through a function-local import.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import re
 import time
@@ -56,12 +57,14 @@ _REMEDIATION = {
     "parse-cap": "raise TENSOR_GREP_MAX_PARSE_BYTES (bytes) or narrow PATH",
     "syntax-error": "fix the syntax error(s) in the listed file(s) or exclude them from PATH",
     "unreadable": "fix the file permissions or exclude the file(s) from PATH",
+    "utf-16": "re-encode the listed file(s) as UTF-8 or exclude them from PATH",
     "lossy-decode": "re-encode the listed file(s) as UTF-8 or exclude them from PATH",
 }
 _REASON = {
     "parse-cap": PARSE_CAP_REASON,
     "syntax-error": SYNTAX_ERROR_REASON,
     "unreadable": UNREADABLE_REASON,
+    "utf-16": "file(s) are UTF-16; no symbols were found in them",
     "lossy-decode": LOSSY_DECODE_REASON,
 }
 
@@ -361,13 +364,17 @@ def _classify_uncached(
             except SyntaxError as exc:
                 cause = type(exc.__cause__).__name__ if exc.__cause__ is not None else None
                 record("syntax-error", language, current, cause)
-        if _REPLACEMENT_CHAR in text:
+        if text.count(chr(0)) * 3 > len(text):
+            record("utf-16", language, current)
+        elif _REPLACEMENT_CHAR in text:
             # A VALID UTF-8 file may legitimately contain a literal U+FFFD, so confirm with a
             # strict decode (only for files that already contain one -- rare).
             try:
-                read_content_bytes(current).decode("utf-8-sig")
+                data = read_content_bytes(current)
+                data.decode("utf-8-sig")
             except UnicodeDecodeError:
-                record("lossy-decode", language, current)
+                utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+                record("utf-16" if utf16 else "lossy-decode", language, current)
             except OSError:
                 record("unreadable", language, current)
     return buckets
@@ -675,6 +682,14 @@ def universe_gaps(
         )
         if gap.get("affects_completeness") != "never"
     ]
+
+
+def missing_parser_gaps(
+    files: list[Path], root: Path | None, **limits: Any
+) -> list[dict[str, Any]]:
+    """Languages whose symbols are all missing because their parser is not installed."""
+    gaps = _language_coverage_gaps_for_universe(files, root, **limits)
+    return [gap for gap in gaps if "(fail-closed)" in gap["reason"]]
 
 
 def target_file_gaps(target: Path) -> list[dict[str, Any]]:

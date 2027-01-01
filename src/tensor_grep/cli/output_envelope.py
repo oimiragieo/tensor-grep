@@ -631,7 +631,10 @@ def _scan_truncation_warning(payload: dict[str, Any]) -> str | None:
     # the next drift.
     deadline_hit = isinstance(deadline_limit, dict) and deadline_limit.get("deadline_exceeded")
     if deadline_hit or payload.get("partial"):
-        return _deadline_warning_from_limit(payload, "the scan stopped early at its --deadline")
+        unread = None if deadline_hit else coverage_gap_banner(payload)
+        return unread or _deadline_warning_from_limit(
+            payload, "the scan stopped early at its --deadline"
+        )
     # FAIL-CLOSED TAIL -- the class fix, of which the deadline branch above is one instance.
     #
     # Two predicates decide two halves of the same contract: `_scan_incomplete` decides the EXIT
