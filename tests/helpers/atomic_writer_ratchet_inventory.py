@@ -90,6 +90,14 @@ _SANCTIONED_SITES: dict[tuple[str, str, str], str] = {
         "`main.py::_doctor_gpu_search_runtime_probe` above (same probe.log sentinel pattern), "
         "never published outside the function's own scope."
     ),
+    ("marked_text.py", "search_decoded", "builtin.open"): (
+        "The file is created inside a `TemporaryDirectory(prefix='tg-text-')` opened in THIS SAME "
+        "function: a private decoded copy for one search, deleted afterwards and never published."
+    ),
+    ("marked_text.py", "search_decoded", "shutil.copyfileobj"): (
+        "The file is created inside a `TemporaryDirectory(prefix='tg-text-')` opened in THIS SAME "
+        "function: a private decoded copy for one search, deleted afterwards and never published."
+    ),
     ("mcp_batch_worker.py", "_write", "os.write"): (
         "Writes bounded JSON protocol chunks to the already-open result pipe duplicated from "
         "stdout. `check_json_size` and `iter_json_bytes` enforce `MAX_WORKER_OUTPUT_BYTES`; "
@@ -384,6 +392,8 @@ _EXPECTED_SANCTIONED = {
     ("agent_capsule.py", "_agent_gpu_evidence", "Path.write_text"),
     ("checkpoint_undo_io.py", "stage_snapshot_entry", "os.open"),
     ("checkpoint_undo_io.py", "stage_snapshot_entry", "os.write"),
+    ("marked_text.py", "search_decoded", "builtin.open"),
+    ("marked_text.py", "search_decoded", "shutil.copyfileobj"),
     ("mcp_batch_worker.py", "_write", "os.write"),
     ("mcp_batch_worker.py", "main", "os.open"),
     ("mcp_batch_worker.py", "main", "builtin.open"),

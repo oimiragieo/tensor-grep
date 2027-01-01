@@ -49,6 +49,7 @@ def search_with_cpu_fallback(
     """
     from tensor_grep.backends.base import PassthroughExecutionError
     from tensor_grep.backends.cpu_backend import CPUBackend
+    from tensor_grep.cli.marked_text import search_decoded
 
     if (
         isinstance(exc, PassthroughExecutionError)
@@ -61,7 +62,11 @@ def search_with_cpu_fallback(
         f"tensor-grep: search backend failed on {current_file} ({exc}); "
         "retried on the CPU backend.\n"
     )
-    result = CPUBackend().search(current_file, pattern, config=config)
+    result = search_decoded(
+        lambda path, options: CPUBackend().search(path, pattern, config=options),
+        current_file,
+        config,
+    )
     result.fallback_reason = cpu_fallback_reason(current_file, exc)
     return result
 

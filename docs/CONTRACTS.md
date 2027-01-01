@@ -85,6 +85,9 @@ Paths are repository-relative POSIX paths. Search citations identify individual 
   (exit 2). MCP `citations=true` on
 `tg_search`, `tg_find`, `tg_agent_capsule`, `tg_context_render`, `tg_query`, or `tg_context`
 returns this same five-key envelope without snippets or MCP metadata fields.
+- When `tg` prints matching lines itself (ripgrep is missing, or an option such as `--cpu`, `--rank`
+  or `--ltl` is used), `--byte-offset`, `--passthru`, `--field-match-separator`, and, with context
+  lines, `--context-separator` and `--field-context-separator` are refused (exit 2).
 
 Current validated rows:
 - `-i/--ignore-case`

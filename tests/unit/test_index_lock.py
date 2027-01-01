@@ -244,36 +244,26 @@ def test_heartbeat_keeps_mtime_fresh_during_long_hold(tmp_path: Path) -> None:
 
 
 def test_heartbeat_stops_propping_up_a_lock_it_no_longer_owns(tmp_path: Path) -> None:
-    """Defensive property of `_heartbeat_loop`: once the token on disk no longer matches
-    the heartbeat's own token, it must stop touching mtime rather than propping up whatever
-    (or whoever) is there now."""
-    index_path = tmp_path / "index.json"
-    lock_path = _index_lock._lock_path_for(index_path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    """Once the token on disk is not its own, `_heartbeat_loop` must end by itself and leave the
+    lock's mtime alone, rather than propping up whoever holds the path now."""
+    lock_path = tmp_path / "index.lock"
+    lock_path.write_text("999999\nsomeone-elses-token\n", encoding="utf-8")
+    old = time.time() - 60.0
+    os.utime(lock_path, (old, old))
+    before = lock_path.stat().st_mtime_ns
 
-    my_token = "my-token"
-    lock_path.write_text(f"{os.getpid()}\n{my_token}\n", encoding="utf-8")
     stop = threading.Event()
     thread = threading.Thread(
-        target=_index_lock._heartbeat_loop, args=(lock_path, my_token, stop, 0.02)
+        target=_index_lock._heartbeat_loop, args=(lock_path, "my-token", stop, 0.01)
     )
     thread.start()
-    time.sleep(0.05)  # let at least one beat land while it's still "ours"
-
-    # Someone else takes over the same path (as a real stale-reclaim would).
-    lock_path.write_text("999999\nsomeone-elses-token\n", encoding="utf-8")
-    other_mtime = time.time() - 5.0
-    os.utime(lock_path, (other_mtime, other_mtime))
-
-    # Give the heartbeat thread time to notice the mismatch and self-stop, then a further
-    # window during which it must NOT have touched the file again.
-    time.sleep(0.2)
-    age_after_takeover = time.time() - lock_path.stat().st_mtime
+    thread.join(timeout=30.0)
+    ended_by_itself = not thread.is_alive()
     stop.set()
-    thread.join(timeout=2.0)
-    assert not thread.is_alive()
+    thread.join(timeout=30.0)
 
-    assert age_after_takeover >= 5.0 - 0.25  # untouched since the "someone else" write
+    assert ended_by_itself
+    assert lock_path.stat().st_mtime_ns == before
 
 
 def test_repeated_acquire_release_hammer_windows(tmp_path: Path) -> None:
