@@ -168,7 +168,7 @@ def test_deleting_unused_code_and_a_text_file_is_not_critical(project: Path) -> 
     payload = diff_impact.build_diff_blast_radius(root=project)
     assert sorted(_removed(payload)) == ["LIMIT", "zz"]
     assert payload["risk_tier"] == "low"
-    assert payload["downgrade_reasons"] == []
+    assert payload["downgrade_reasons"] == ["deleted_files_symbols_not_analyzed"]  # the README
 
 
 def test_a_script_with_its_own_main_does_not_use_the_deleted_one(project: Path) -> None:
@@ -225,3 +225,67 @@ def test_a_deadline_while_reading_the_old_version_is_partial(
     payload = diff_impact.build_diff_blast_radius(root=project)
     assert payload["partial"] is True
     assert "deadline_exceeded" in payload["downgrade_reasons"]
+
+
+def _commit_files(project: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_text(text, encoding="utf-8")
+    _git(project, "add", "--", *files)
+    _git(project, "commit", "-qm", "f")
+
+
+def test_a_method_removed_from_a_base_class_behind_a_re_export(project: Path) -> None:
+    child = (
+        "from shop import Base\n\n\nclass C(Base):\n    def save(self):\n        super().save()\n"
+    )
+    base = "class Base:\n    def other(self):\n        return 1\n"
+    _commit_files(
+        project,
+        {
+            "shop/__init__.py": "from .billing.core import Base\n",
+            "shop/billing/__init__.py": "",
+            "shop/billing/core.py": base + "\n    def save(self):\n        return 2\n",
+            **{f"child{i}.py": child for i in range(3)},
+        },
+    )
+    (project / "shop/billing/core.py").write_text(base, encoding="utf-8")
+    assert diff_impact.build_diff_blast_radius(root=project)["caller_count"] >= 3
+
+
+def test_a_caller_that_names_the_old_path_of_a_moved_file(project: Path) -> None:
+    use = "from lib import pay\n\n\nclass O:\n    def pay(self):\n        return pay(1)\n"
+    _commit_files(project, {f"use{i}.py": use for i in range(6)})
+    _git(project, "mv", "lib.py", "bank.py")
+    (project / "bank.py").write_text(_KEEP, encoding="utf-8")
+    _git(project, "add", "--", "bank.py")
+    assert diff_impact.build_diff_blast_radius(root=project, staged=True)["caller_count"] >= 6
+
+
+def test_a_removed_default_export_is_disclosed(project: Path) -> None:
+    keep = "export function keep() {\n  return 0;\n}\n"
+    _commit_files(
+        project,
+        {
+            "a.ts": keep + "export default function pay(x) {\n  return x;\n}\n",
+            "b.ts": "import charge from './a';\nexport function run() {\n  return charge(1);\n}\n",
+        },
+    )
+    (project / "a.ts").write_text(keep, encoding="utf-8")
+    payload = diff_impact.build_diff_blast_radius(root=project)
+    assert "removed_symbols_not_analyzed" in payload["downgrade_reasons"]
+
+
+def test_a_deleted_file_in_an_unknown_language_is_disclosed(project: Path) -> None:
+    _commit_files(project, {"lib.rb": "def pay(x)\n  x\nend\n"})
+    (project / "lib.rb").unlink()
+    payload = diff_impact.build_diff_blast_radius(root=project)
+    assert payload["downgrade_reasons"] == ["deleted_files_symbols_not_analyzed"]
+
+
+def test_unused_deleted_code_has_complete_evidence(project: Path) -> None:
+    _commit_files(project, {"old.py": "def zz():\n    return 1\n"})
+    (project / "old.py").unlink()
+    payload = diff_impact.build_diff_blast_radius(root=project)
+    assert payload["risk_tier"] == "low"
+    assert payload["risk_cap_evidence"] == "complete"

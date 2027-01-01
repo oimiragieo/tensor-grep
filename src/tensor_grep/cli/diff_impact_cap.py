@@ -29,8 +29,10 @@ def collect_test_reference_evidence(
 ) -> tuple[bool, bool]:
     complete = initial_complete and analysis_complete and bool(changed_symbols)
     has_test_reference = False
-    if not analysis_complete or not changed_symbols:
+    if not analysis_complete:
         return False, False
+    if not changed_symbols:  # nothing left to look up, e.g. only unused removed symbols
+        return initial_complete, False
     origins_by_name: dict[str, set[str]] = {}
     for symbol in changed_symbols:
         name = str(symbol.get("name", ""))

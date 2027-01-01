@@ -1209,7 +1209,9 @@ def build_diff_blast_radius(
         to_look_up = changed_symbols + used_elsewhere(removed, repo_m, deadline_monotonic)
         changed_symbols = changed_symbols + removed
         repo_m = with_old_definitions(repo_m, removed, root)
-    if old_side_problem:
+    if any(lang_registry.spec_for_path(path) is None for path in deleted_paths):
+        downgrade_reasons.append("deleted_files_symbols_not_analyzed")
+    elif old_side_problem:
         kind = "deleted_files" if deleted_files else "removed"
         downgrade_reasons.append(f"{kind}_symbols_not_analyzed")
     if old_side_problem == "deadline":

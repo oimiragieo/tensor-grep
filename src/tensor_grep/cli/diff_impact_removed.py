@@ -147,13 +147,16 @@ def removed_symbols(
                 problem = "unread"
                 continue
             count = Counter(symbol["name"] for symbol in old)
-            removed.extend(
+            gone = [
                 {**symbol, "file": path.as_posix(), "removed": True}
                 for symbol in old
                 if count[symbol["name"]] > new[symbol["name"]]
                 and (path.as_posix(), symbol["name"]) not in known
                 and _is_removed_here(symbol, lines)
-            )
+            ]
+            removed += gone
+            if gone and any("export default" in text for text in lines.values()):
+                problem = "unread"  # shortcut: importers of a default export choose their own name
     return removed, problem
 
 
@@ -165,8 +168,7 @@ def used_elsewhere(
     """The removed symbols whose name occurs in a file that may mean them.
 
     One pass over the files, so that deleting hundreds of unused functions needs no search for each.
-    A file with its own definition of the name (every script has a `main`) counts only if it also
-    names the module that lost it."""
+    Every script has its own `main`, so such a file counts only if it also names the other module."""
     wanted = {symbol["name"]: set(_NAME_RE.findall(symbol["name"])) for symbol in removed}
     modules: dict[str, set[str]] = {}
     for symbol in removed:
@@ -189,7 +191,8 @@ def used_elsewhere(
         used.update(
             name
             for name, parts in wanted.items()
-            if parts <= names and ((str(file), name) not in own or modules[name] & names)
+            if parts <= names
+            and (name != "main" or (str(file), name) not in own or modules[name] & names)
         )
     return [symbol for symbol in removed if symbol["name"] in used]
 
