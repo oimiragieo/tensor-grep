@@ -64,6 +64,7 @@ from tensor_grep.cli.checkpoint_undo_io import (
     remove_empty_directories,
     rollback_overwrites,
     rollback_removes,
+    save_unrestored,
     stage_snapshot_entry,
     still_ours,
     unlink_with_pinned_parent,
@@ -1414,9 +1415,7 @@ def undo_checkpoint(
                         overwrite_error = exc
                     finally:
                         # First, because a removed file can have the name of a folder made here.
-                        remove_empty_directories(
-                            root, created_folders, [entry[4] for entry in committed_overwrites]
-                        )
+                        remove_empty_directories(root, created_folders, committed_overwrites)
                         rollback_failures.extend(
                             rollback_removes(
                                 root,
@@ -1439,7 +1438,10 @@ def undo_checkpoint(
                 cause = overwrite_error if overwrite_error is not None else original_error
                 raise CheckpointUndoUnsafeError(
                     "Checkpoint undo rollback is incomplete. Original files could not all be "
-                    f"restored safely; check {failed_path} before retrying.",
+                    f"restored safely; check {failed_path} before retrying."
+                    + save_unrestored(
+                        root, rollback_failures, committed_removes, committed_overwrites
+                    ),
                     path=str(failed_path),
                 ) from cause
             if overwrite_error is not None:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import itertools
 import os
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from tensor_grep.cli._index_lock import (
@@ -380,15 +382,49 @@ def make_parents(directory: Path, created: list[Path]) -> None:
     directory.mkdir(parents=True, exist_ok=True)  # fails if something else is in the way
 
 
+def _is_deleted(identity: tuple[int, int] | None) -> bool:
+    descriptor = getattr(identity, "_descriptor", None)
+    try:
+        return descriptor is None or os.fstat(descriptor).st_nlink == 0
+    except OSError:
+        return False  # unknown, so the handle stays open and the caller checks the file itself
+
+
+def save_unrestored(root: Path, failures: list[Path], *entries: Sequence[tuple[Any, ...]]) -> str:
+    """Save what a rollback could not put back; return a sentence that names the copies."""
+    notes = []
+    for path, content, *_ in itertools.chain(*entries):
+        if path not in failures or not isinstance(content, bytes):
+            continue
+        if path.is_file() and is_same_content(path, content):
+            continue
+        note = f" The content of {path} could not be saved."
+        for folder in (path.parent, root):
+            copy = folder / f"{path.name}.tg-saved-{uuid4().hex[:8]}"
+            try:
+                atomic_write_bytes_confined(root, copy, content, replace=False)
+            except (OSError, ValueError):
+                continue  # try the project folder next; the note reports a total failure
+            note = f" The content of {path} was saved as {copy}."
+            break
+        notes.append(note)
+    return "".join(notes)
+
+
+def is_same_content(path: Path, content: bytes) -> bool:
+    try:
+        return path.read_bytes() == content
+    except OSError:
+        return False
+
+
 def remove_empty_directories(
-    root: Path, directories: list[Path], published: list[list[tuple[int, int] | None]]
+    root: Path, directories: list[Path], overwrites: Sequence[tuple[Any, ...]]
 ) -> None:
     """Remove the folders an undo made. Windows keeps a folder while a handle below it is open."""
-    for identities in published:
-        pinned = identities[0]
-        descriptor = getattr(pinned, "_descriptor", None)
-        if descriptor is not None and os.fstat(descriptor).st_nlink == 0:
-            close_published_identity(pinned)
+    for _, _, _, _, identities, _ in overwrites:
+        if _is_deleted(identities[0]):
+            close_published_identity(identities[0])
     for directory in directories:
         try:
             if directory.is_dir() and not any(directory.iterdir()):
@@ -771,7 +807,7 @@ def _rollback_overwrite(
                 allow_symlink=isinstance(prior_content, SymlinkPayload),
             )
         return
-    if prior_content is None and not os.path.lexists(path.parent):
+    if prior_content is None and not path.parent.is_dir() and _is_deleted(expected_file_identity):
         close_published_identity(expected_file_identity)
         return  # an earlier, interrupted rollback already removed the folder the undo made
     validate_confined_parent_prefix(root, path)

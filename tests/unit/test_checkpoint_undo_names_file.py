@@ -85,6 +85,7 @@ def folder_project(project) -> tuple[Path, str]:
     root, _ = project
     (root / "a" / "deep").mkdir(parents=True)
     (root / "a" / "deep" / "x.py").write_text("old = 1\n", encoding="utf-8")
+    (root / "a" / "y.py").write_text("old = 1\n", encoding="utf-8")
     checkpoint_id = checkpoint_store.create_checkpoint(str(root)).checkpoint_id
     shutil.rmtree(root / "a")
     (root / "b.py").write_text("newer = 3\n", encoding="utf-8")
@@ -130,6 +131,69 @@ def test_a_file_that_replaced_a_folder_survives_an_interrupted_undo(
         checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
     assert len(calls) == 2
     assert (root / "a").read_text(encoding="utf-8") == "important"
+
+
+def test_an_unreadable_handle_does_not_stop_the_rollback(project, monkeypatch) -> None:
+    """Some network and WSL drives cannot describe an open file that was deleted."""
+    root, checkpoint_id = project
+    (root / "added.txt").write_text("important", encoding="utf-8")
+    _refuse_b(monkeypatch)
+    remove_empty = checkpoint_store.remove_empty_directories
+
+    def without_fstat(*args) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(checkpoint_undo_io.os, "fstat", _raise_not_found)
+            remove_empty(*args)
+
+    monkeypatch.setattr(checkpoint_store, "remove_empty_directories", without_fstat)
+    _refused_undo(root, checkpoint_id)
+    assert (root / "added.txt").read_text(encoding="utf-8") == "important"
+
+
+def _raise_not_found(*_args) -> None:
+    raise FileNotFoundError(2, "No such file or directory")
+
+
+def test_an_interrupt_after_everything_was_put_back_is_no_false_alarm(
+    folder_project, monkeypatch
+) -> None:
+    root, checkpoint_id = folder_project
+    (root / "a").write_text("important", encoding="utf-8")
+    _refuse_b(monkeypatch)
+    remove = checkpoint_store.rollback_removes
+    calls: list[int] = []
+
+    def interrupt_after(*args, **kwargs):
+        calls.append(1)
+        failures = remove(*args, **kwargs)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return failures
+
+    monkeypatch.setattr(checkpoint_store, "rollback_removes", interrupt_after)
+    with pytest.raises(KeyboardInterrupt):
+        checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+    assert (root / "a").read_text(encoding="utf-8") == "important"
+
+
+def test_contents_that_cannot_be_put_back_are_saved(folder_project, monkeypatch) -> None:
+    root, checkpoint_id = folder_project
+    (root / "a").write_text("important", encoding="utf-8")
+    publish = checkpoint_store.publish_restored_file
+
+    def refuse_b(base: Path, path: Path, *args, **kwargs) -> None:
+        if path.name == "b.py":
+            (root / "a" / "theirs.txt").write_text("other", encoding="utf-8")
+            raise PermissionError(13, "Access is denied")
+        publish(base, path, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint_store, "publish_restored_file", refuse_b)
+    with pytest.raises(checkpoint_store.CheckpointUndoUnsafeError) as caught:
+        checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+    (saved,) = root.glob("a.tg-saved-*")
+    assert saved.read_text(encoding="utf-8") == "important"
+    assert str(saved) in str(caught.value)
+    assert (root / "a" / "theirs.txt").read_text(encoding="utf-8") == "other"
 
 
 def test_a_folder_made_by_someone_else_meanwhile_is_kept(folder_project, monkeypatch) -> None:
