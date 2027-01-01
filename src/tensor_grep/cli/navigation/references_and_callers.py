@@ -451,7 +451,7 @@ def build_symbol_refs_from_map(
         )
     if answer_empty(payload, "refs"):
         payload["resolution_gaps"] += skipped_folder_gaps(
-            repo_map, third_party=False, deadline_monotonic=deadline_monotonic
+            repo_map, symbol, third_party=False, deadline_monotonic=deadline_monotonic
         )
     _repo_map.apply_answer_gaps(payload, "refs")
     return payload
@@ -1039,7 +1039,7 @@ def build_symbol_callers_from_map(
         )
     if answer_empty(payload, "callers"):
         payload["resolution_gaps"] += skipped_folder_gaps(
-            repo_map, third_party=False, deadline_monotonic=deadline_monotonic
+            repo_map, symbol, third_party=False, deadline_monotonic=deadline_monotonic
         )
     _repo_map.apply_answer_gaps(payload, "callers")
     return _repo_map._attach_profiling(payload, _profiling_collector)

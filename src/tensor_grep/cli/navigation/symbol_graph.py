@@ -324,6 +324,7 @@ def build_symbol_defs_from_map(
     include_tests: bool = True,
 ) -> dict[str, Any]:
     payload = dict(repo_map)
+    payload.pop("skipped_folders", None)
     payload["routing_reason"] = "symbol-defs"
     _repo_map._copy_partial_signal(payload, repo_map)
     payload["files"] = list(repo_map.get("files", []))
@@ -500,7 +501,7 @@ def build_symbol_defs_from_map(
             deadline_hit=coverage_gap_deadline_hit,
         )
         resolution_gaps += skipped_folder_gaps(
-            repo_map, third_party=True, deadline_monotonic=deadline_monotonic
+            repo_map, symbol, third_party=True, deadline_monotonic=deadline_monotonic
         )
         payload["resolution_gaps"] = resolution_gaps
         _repo_map.apply_coverage_gap_incompleteness(payload, resolution_gaps, answer_empty=True)

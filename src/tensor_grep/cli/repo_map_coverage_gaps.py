@@ -403,12 +403,63 @@ def source_coverage_gaps(
     )
 
 
-def skipped_folder_gaps(
-    repo_map: dict[str, Any], *, third_party: bool, deadline_monotonic: float | None
-) -> list[dict[str, Any]]:
-    """Folders the walk skipped by name (`build`, `vendor`, ...) that hold source files.
+def _ignore_rules_above(folder: Path, root: Path) -> tuple[Any, ...]:
+    """The .gitignore files that apply to `folder`, from the top of its repository down."""
+    from tensor_grep.cli import repo_map as _rm
 
-    Only for an EMPTY answer: this looks inside the folders. Third-party code can define a symbol
+    chain: list[Path] = []
+    for parent in folder.parents:
+        chain.append(parent)
+        if (parent / ".git").exists():
+            break
+    else:  # not in a repository: the same rules as the walk
+        chain = [parent for parent in chain if parent.is_relative_to(root)]
+    return tuple(_rm._load_gitignore_matcher(str(parent)) for parent in reversed(chain))
+
+
+def _look_into_skipped_folder(
+    top: Path, root: Path, symbol: str, *, third_party: bool, deadline_monotonic: float | None
+) -> tuple[dict[str, int], bool]:
+    """Source files per language that contain `symbol`, and whether every file was looked at."""
+    from tensor_grep.cli import repo_map as _rm
+
+    found: dict[str, int] = {}
+    looked = 0
+    walk = _rm._UnreadablePathFlag()
+    walk.skipped.append(str(top))
+    while walk.skipped:
+        folder = Path(walk.skipped.pop())
+        if not third_party and folder.name.lower() in _THIRD_PARTY_DIR_NAMES:
+            continue
+        rules = _ignore_rules_above(folder, root)
+        if (folder / "CACHEDIR.TAG").is_file() or _rm._stack_ignored(
+            folder, is_dir=True, stack=rules
+        ):
+            continue
+        for current in _rm._iter_repo_bucket_files(folder, rules, unreadable_hit=walk):
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return found, False
+            spec = lang_registry.spec_for_path(current)
+            if spec is None:
+                continue
+            if looked >= _SKIPPED_FOLDER_MAX_FILES:
+                return found, False
+            looked += 1
+            if _rm._file_may_contain_literal_symbol(current, symbol):
+                found[spec.language_id] = found.get(spec.language_id, 0) + 1
+    return found, not walk.hit
+
+
+def skipped_folder_gaps(
+    repo_map: dict[str, Any],
+    symbol: str,
+    *,
+    third_party: bool,
+    deadline_monotonic: float | None,
+) -> list[dict[str, Any]]:
+    """Folders the walk skipped by name (`build`, `vendor`, ...) whose source contains `symbol`.
+
+    Only for an EMPTY answer: this reads files in the folders. Third-party code can define a symbol
     but does not use the project's own."""
     from tensor_grep.cli import repo_map as _rm
 
@@ -416,28 +467,23 @@ def skipped_folder_gaps(
     folders: list[str] = []
     languages: dict[str, int] = {}
     for name in repo_map.get("skipped_folders", []):
-        folder = Path(name)
-        if not third_party and folder.name.lower() in _THIRD_PARTY_DIR_NAMES:
-            continue
-        if (folder / "CACHEDIR.TAG").is_file():
-            continue
-        found = [
-            spec.language_id
-            for current in _rm._iter_repo_files(
-                folder, max_files=_SKIPPED_FOLDER_MAX_FILES, deadline_monotonic=deadline_monotonic
-            )
-            if (spec := lang_registry.spec_for_path(current)) is not None
-        ]
-        if found:
-            folders.append(_sample_name(folder, root))
-        for language in found:
-            languages[language] = languages.get(language, 0) + 1
+        found, complete = _look_into_skipped_folder(
+            Path(name),
+            root,
+            symbol,
+            third_party=third_party,
+            deadline_monotonic=deadline_monotonic,
+        )
+        if found or not complete:
+            folders.append(_sample_name(Path(name), root))
+        for language, count in found.items():
+            languages[language] = languages.get(language, 0) + count
     if not folders:
         return []
     names = ", ".join(folders[:_SAMPLE_LIMIT])
     return [
         {
-            "language": max(languages, key=lambda language: languages[language]),
+            "language": max(languages, key=lambda item: languages[item]) if languages else "source",
             "reason": f"not searched, because tg skips these folders by name: {names}",
             "files_affected": sum(languages.values()),
             "files_sample": folders[:_SAMPLE_LIMIT],
