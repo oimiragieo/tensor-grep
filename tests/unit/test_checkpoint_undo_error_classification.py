@@ -62,12 +62,13 @@ def test_existing_checkpoint_io_failure_is_undo_failed(project, monkeypatch, fai
 
     assert calls == [metadata if stage == "metadata" else target]
     assert result.exit_code == 1
+    where = f" (the undo stopped at {target}; the contents of files it had changed were put back)"
     assert payload == {
         "version": 1,
         "schema_version": 1,
         "ok": False,
         "error": "undo_failed",
-        "detail": str(failure),
+        "detail": str(failure) + (where if stage == "restore" else ""),
         "checkpoint_id": created.checkpoint_id,
         "path": str(project),
     }

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import itertools
 import os
 import stat
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from tensor_grep.cli._index_lock import (
@@ -21,6 +24,7 @@ from tensor_grep.cli._index_lock import (
 from tensor_grep.io.confined import (
     pin_confined_directory,
     read_confined,
+    rmdir_confined,
     unlink_confined,
     validate_confined_parent_prefix,
 )
@@ -367,6 +371,102 @@ def _cleanup_owned_temp_symlink(
         return
 
 
+def make_parents(directory: Path, created: dict[Path, tuple[int, int]]) -> None:
+    """Create ``directory`` and add the folders made here, deepest last, to ``created``."""
+    missing = [path for path in (directory, *directory.parents) if not os.path.lexists(path)]
+    for folder in reversed(missing):
+        try:
+            folder.mkdir()
+        except FileExistsError:
+            continue  # someone else made it meanwhile, so it is not ours to remove
+        created.pop(folder, None)  # made again after someone removed it: keep the order
+        created[folder] = dir_identity(folder)
+    directory.mkdir(parents=True, exist_ok=True)  # fails if something else is in the way
+
+
+def _is_deleted(identity: tuple[int, int] | None) -> bool:
+    descriptor = getattr(identity, "_descriptor", None)
+    try:
+        return descriptor is None or os.fstat(descriptor).st_nlink == 0
+    except OSError:
+        return False  # unknown, so the handle stays open and the caller checks the file itself
+
+
+def save_unrestored(root: Path, failures: list[Path], *entries: Sequence[tuple[Any, ...]]) -> str:
+    """Save what a rollback could not put back; return a sentence that names the copies."""
+    notes = []
+    for path, content, *_ in itertools.chain(*entries):
+        if path not in failures or content is None:
+            continue
+        if isinstance(content, SymlinkPayload):
+            if not is_same_content(path, content):
+                notes.append(f" {path} was a link to {content.target}.")
+            continue
+        if is_same_content(path, content):
+            continue
+        note = f" The content of {path} could not be saved."
+        for folder in (path.parent, root):
+            copy = folder / f"{path.name}.tg-saved-{uuid4().hex[:8]}"
+            try:
+                _write_for_this_user(root, copy, content)
+            except (OSError, ValueError):
+                continue  # try the project folder next; the note reports a total failure
+            note = f" The content of {path} was saved as {copy}."
+            break
+        notes.append(note)
+    return "".join(notes)
+
+
+def _write_for_this_user(root: Path, path: Path, content: bytes) -> None:
+    """The folder may grant others access that the original file did not."""
+    if sys.platform != "win32":
+        atomic_write_bytes_confined(root, path, content, replace=False)
+        return
+    from tensor_grep.io import windows_publication, winsec
+
+    sid = winsec.current_user_sid()
+    if sid is None:
+        raise OSError("cannot determine the current user")
+    with pin_confined_directory(root, path.parent):
+        windows_publication.write_private_bytes_atomic(path, content, restrict_to_sid=sid)
+
+
+def is_same_content(path: Path, content: PriorContent) -> bool:
+    try:
+        if isinstance(content, SymlinkPayload):
+            return os.readlink(path) == content.target
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        with path.open("rb") as current:  # bounded: the file there now can be huge
+            return current.read(len(content) + 1) == content
+    except OSError:
+        return False
+
+
+def remove_empty_directories(
+    root: Path,
+    directories: dict[Path, tuple[int, int]],
+    overwrites: Sequence[tuple[Any, ...]],
+) -> None:
+    """Remove the folders an undo made. Windows keeps a folder while a handle below it is open."""
+    for *_, identities, _state in overwrites:
+        if _is_deleted(identities[0]):
+            close_published_identity(identities[0])
+    for directory, made in reversed(directories.items()):
+        try:
+            # shortcut: Linux can give a new folder the number of a deleted one, so an empty
+            # folder of someone else can go; keep a directory handle open if that ever matters
+            if dir_identity(directory) != made or any(directory.iterdir()):
+                continue
+            rmdir_confined(root, directory)
+        except (OSError, ValueError):
+            continue  # an empty folder is harmless and must not hide how the undo ended
+        for path, *_, identities, state in overwrites:
+            if path.parent == directory and _is_deleted(identities[0]):  # nothing left to do
+                close_published_identity(identities[0])
+                identities[0], state[0] = None, False
+
+
 def check_restore_target(
     root: Path,
     path: Path,
@@ -383,7 +483,9 @@ def check_restore_target(
         if not allow_symlink:
             raise OSError("checkpoint restore target identity changed")
         return
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or _is_link_or_junction(path):
+    if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+        raise OSError("the file has another hard link, which the undo would change or break")
+    if not stat.S_ISREG(info.st_mode) or _is_link_or_junction(path):
         raise OSError("checkpoint restore target identity changed")
 
 
