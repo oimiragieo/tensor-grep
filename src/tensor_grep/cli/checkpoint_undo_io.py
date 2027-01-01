@@ -21,6 +21,7 @@ from tensor_grep.cli._index_lock import (
 from tensor_grep.io.confined import (
     pin_confined_directory,
     read_confined,
+    rmdir_confined,
     unlink_confined,
     validate_confined_parent_prefix,
 )
@@ -365,6 +366,21 @@ def _cleanup_owned_temp_symlink(
         )
     except FileNotFoundError:
         return
+
+
+def make_parents(directory: Path, created: list[Path]) -> None:
+    """Create ``directory`` and put the folders that were missing, deepest first, in ``created``."""
+    created[:0] = [path for path in (directory, *directory.parents) if not os.path.lexists(path)]
+    directory.mkdir(parents=True, exist_ok=True)
+
+
+def remove_empty_directories(root: Path, directories: list[Path]) -> None:
+    for directory in directories:
+        try:
+            if directory.is_dir() and not any(directory.iterdir()):
+                rmdir_confined(root, directory)
+        except OSError:
+            continue  # an empty folder is harmless and must not hide how the undo ended
 
 
 def check_restore_target(

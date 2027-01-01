@@ -56,9 +56,11 @@ from tensor_grep.cli.checkpoint_undo_io import (
     PriorContent,
     close_published_identity,
     drop_unchanged,
+    make_parents,
     publish_restored_file,
     publish_restored_symlink,
     read_for_rollback,
+    remove_empty_directories,
     rollback_overwrites,
     rollback_removes,
     stage_snapshot_entry,
@@ -1285,6 +1287,7 @@ def undo_checkpoint(
         # here we attempt a best-effort revert of already-committed changes.
 
         current, removed_paths = root, 0
+        created_folders: list[Path] = []
         # round-7 rank-6: store (path, prior_content) -- NOT just the path -- so a commit-phase
         # failure can recreate a file it already unlinked. Previously the revert had only the path
         # and permanently lost the content.
@@ -1335,15 +1338,14 @@ def undo_checkpoint(
             # Swap staged copies into the working tree.
             for staged, target, is_dir_symlink in staging_pairs:
                 current = target  # Record pre-existing content for revert.
-                target.parent.mkdir(parents=True, exist_ok=True)
+                make_parents(target.parent, created_folders)
                 parent_identity = dir_identity(target.parent)
                 prior_bytes: PriorContent | None = None
                 prior_info: os.stat_result | None = None
                 prior_leaf_identity: tuple[int, int] | None = None
                 if os.path.lexists(target):
-                    # Task #297: an unreadable target used to be OVERWRITTEN with
-                    # `prior_bytes = None`, so its original content never reached
-                    # `committed_overwrites` and the revert left it clobbered for good.
+                    # Task #297: an unreadable target used to be OVERWRITTEN with `prior_bytes = None`,
+                    # so the revert could not bring its content back.
                     prior_info = target.lstat()
                     prior_bytes, parent_identity, prior_leaf_identity = read_for_rollback(
                         root, target, checkpoint_id, _bytes_or_abort_undo
@@ -1458,6 +1460,7 @@ def undo_checkpoint(
                 close_published_identity(published_identity[1])
             for restored_identity in restored_removes.values():
                 close_published_identity(restored_identity[0])
+            remove_empty_directories(root, created_folders)
 
     finally:
         staging_dir_obj.cleanup()

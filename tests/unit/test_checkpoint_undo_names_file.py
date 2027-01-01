@@ -2,12 +2,13 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from tensor_grep.cli import checkpoint_store
+from tensor_grep.cli import checkpoint_store, checkpoint_undo_io
 from tensor_grep.cli.main import app
 
 NAMES = ("a.py", "b.py", "c.py")
@@ -48,6 +49,35 @@ def test_a_restore_that_fails_names_the_file(project, monkeypatch) -> None:
     assert str(root / "b.py") in detail
     assert "were put back" in detail
     assert {(root / name).read_text(encoding="utf-8") for name in NAMES} == {"new = 2\n"}
+
+
+@pytest.mark.parametrize("removable", [True, False])
+def test_a_refused_undo_removes_the_folders_it_made(project, monkeypatch, removable) -> None:
+    root, _ = project
+    deep = root / "a" / "deep" / "x.py"
+    deep.parent.mkdir(parents=True)
+    deep.write_text("old = 1\n", encoding="utf-8")
+    checkpoint_id = checkpoint_store.create_checkpoint(str(root)).checkpoint_id
+    shutil.rmtree(root / "a")
+    (root / "empty").mkdir()  # the user's own
+    before = sorted(root.rglob("*"))
+    publish = checkpoint_store.publish_restored_file
+
+    def refuse_b(base: Path, path: Path, *args, **kwargs) -> None:
+        if path.name == "b.py":
+            assert deep.exists()
+            raise PermissionError(13, "Access is denied")
+        publish(base, path, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint_store, "publish_restored_file", refuse_b)
+    if not removable:
+
+        def refuse(*_args) -> None:
+            raise PermissionError(13, "folder in use")
+
+        monkeypatch.setattr(checkpoint_undo_io, "rmdir_confined", refuse)
+    assert "Access is denied" in _refused_undo(root, checkpoint_id)
+    assert (sorted(root.rglob("*")) == before) is removable
 
 
 def test_a_read_only_file_leaves_no_temporary_file_behind(tmp_path: Path) -> None:
