@@ -752,6 +752,10 @@ def _stale_changeset(
     # `_load_session_payload` and `_session_health_payload`), the snapshot is capped only by
     # DEFAULT_AGENT_REPO_MAP_LIMIT (2000), and no handler is configured in this package -- so
     # Python's lastResort would put up to ~2000 lines on stderr per request.
+    if detect_added_files and not walk_unverified:
+        # An empty answer names these folders, so a change in them is a change of the map.
+        saved_skips = payload.get("repo_map", {}).get("skipped_folders", [])
+        modified.extend(set(saved_skips) ^ set(walk_unreadable.skipped))
     indeterminate: list[str] = walk_unverified
     indeterminate_kinds: set[str] = {"WalkIncomplete"} if walk_unverified else set()
     # Task #287. Entries whose stat failed with ERROR_PATH_NOT_FOUND: a path COMPONENT did not

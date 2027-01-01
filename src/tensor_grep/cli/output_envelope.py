@@ -655,8 +655,10 @@ def _scan_truncation_warning(payload: dict[str, Any]) -> str | None:
     #
     # Deliberately LAST, so every specific message above still wins and keeps naming its knob.
     # This is the floor, not the answer -- a new cause should still get its own branch.
+    if banner := coverage_gap_banner(payload):
+        return banner
     if _scan_incomplete(payload):
-        return coverage_gap_banner(payload) or _truncation_message("the scan did not finish")
+        return _truncation_message("the scan did not finish")
     return None
 
 

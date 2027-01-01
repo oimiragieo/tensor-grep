@@ -42,7 +42,7 @@ _CHANGED_TIERS = {
     ),
     "tests/unit/test_diff_impact_hardening.py::test_controls_ordinary_file_is_analyzed_and_deleted_file_keeps_its_handling#1": (
         "critical",
-        "critical",
+        "medium",
     ),
     "tests/unit/test_diff_impact_hardening.py::test_crlf_only_content_is_still_analysed#1": (
         "critical",
@@ -121,6 +121,39 @@ _CHANGED_SCORES = {
         0.0,
     ),
     "tests/unit/test_diff_impact_hardening.py::test_uppercase_suffix_symbol_free_valid_file_stays_analyzed#1": (
+        0.05,
+        0.0,
+    ),
+    # A removed function without uses is a changed symbol with score 0.0.
+    "tests/unit/test_diff_impact_hardening.py::test_staged_deletion_of_an_ordinary_file_is_unchanged#1": (
+        0.05,
+        0.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_staged_deleted_binary_and_submodule_paths_keep_their_handling#1": (
+        0.15,
+        0.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule0]#1": (
+        0.05,
+        0.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule1]#1": (
+        0.05,
+        0.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule2]#1": (
+        0.05,
+        0.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_unstable_content_is_content_not_verified_and_stable_is_filter_transformed#1": (
+        0.05,
+        0.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_file_edited_after_the_diff_was_taken_is_not_analysed#1": (
+        0.05,
+        0.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_snapshot_swapped_to_an_outside_symlink_with_identical_bytes_is_still_refused#1": (
         0.05,
         0.0,
     ),

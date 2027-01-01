@@ -35,6 +35,12 @@ def coverage_gap_banner(payload: dict[str, Any]) -> str | None:
     finish" text, whose remedy names --max-repo-files -- the wrong knob for a parse-cap or syntax
     error). ASCII-only: it prints to Windows consoles."""
     limit = payload.get("coverage_gap_limit")
+    if payload.get("incomplete_reason_class") == "coverage_gap" and not limit:
+        limit = {
+            "possibly_truncated": True,
+            "reason": payload.get("incomplete_reason"),
+            "remediation": payload.get("scan_remediation"),
+        }
     if not (isinstance(limit, dict) and limit.get("possibly_truncated")):
         limit = _omitted_files_gap(payload)
         if limit is None:

@@ -17,13 +17,18 @@ builders take their `repo_map` helpers through a function-local import.
 from __future__ import annotations
 
 import codecs
+import contextlib
+import re
 import time
+from collections.abc import Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.js_ts_scope_gap import js_ts_scope_gap
+from tensor_grep.cli.navigation.constants import _THIRD_PARTY_DIR_NAMES
 from tensor_grep.cli.repo_map_cache import _MTIME_CACHE_CLEAR_REGISTRY
 from tensor_grep.cli.repo_map_input_provenance import resolved_input_path
 from tensor_grep.cli.symbols_cache import (
@@ -33,6 +38,14 @@ from tensor_grep.cli.symbols_cache import (
 )
 
 _SAMPLE_LIMIT = 5
+_SKIPPED_FOLDER_MAX_FILES = 2000
+_SKIPPED_FOLDER_MAX_BYTES = 32_000_000
+_SKIPPED_FOLDER_MAX_SECONDS = 10
+_SkippedFolder = tuple[Path, list[tuple[str, frozenset[str] | None]], bool]
+_SKIPPED_FOLDER_NAMES: ContextVar[dict[Any, list[_SkippedFolder]] | None] = ContextVar(
+    "skipped_folder_names", default=None
+)
+_NAME_RE = re.compile(r"\w+")
 _REPLACEMENT_CHAR = chr(0xFFFD)
 
 PARSE_CAP_REASON = "file(s) over TENSOR_GREP_MAX_PARSE_BYTES were not parsed (skipped, not absent)"
@@ -406,6 +419,137 @@ def source_coverage_gaps(
         ),
         set(_REMEDIATION),
     )
+
+
+def _ignore_rules_above(folder: Path, root: Path) -> tuple[Any, ...]:
+    """The .gitignore files that apply to `folder`, from the top of its repository down."""
+    from tensor_grep.cli import repo_map as _rm
+
+    chain: list[Path] = []
+    for parent in folder.parents:
+        chain.append(parent)
+        if (parent / ".git").exists():
+            break
+    else:  # not in a repository: the same rules as the walk
+        chain = [parent for parent in chain if parent.is_relative_to(root)]
+    return tuple(_rm._load_gitignore_matcher(str(parent)) for parent in reversed(chain))
+
+
+def _names_in_file(path: Path) -> tuple[int, frozenset[str] | None]:
+    """Bytes read and every identifier, or None when the file is too large or unreadable."""
+    from tensor_grep.cli import repo_map as _rm
+
+    try:
+        if path.stat().st_size > _rm._SYMBOL_LITERAL_SEED_MAX_BYTES:
+            return 0, None
+        data = read_content_bytes(str(path))
+    except OSError:
+        return 0, None
+    text = "" if b"\0" in data[:8192] else data.decode("utf-8", "replace")
+    return len(data), frozenset(_NAME_RE.findall(text))
+
+
+@contextlib.contextmanager
+def reuse_skipped_folder_names() -> Iterator[None]:
+    """Within one request, read the skipped folders once however many symbols are looked up."""
+    token = _SKIPPED_FOLDER_NAMES.set({})
+    try:
+        yield
+    finally:
+        _SKIPPED_FOLDER_NAMES.reset(token)
+
+
+def _look_into_skipped_folders(
+    tops: list[str], root: Path, *, third_party: bool, deadline_monotonic: float | None
+) -> list[_SkippedFolder]:
+    """Per folder: language and identifiers of its source files, and whether all were read."""
+    from tensor_grep.cli import repo_map as _rm
+
+    memo = _SKIPPED_FOLDER_NAMES.get()
+    key = (root, tuple(tops), third_party)
+    if memo is not None and key in memo:
+        return memo[key]
+    looked = read = 0
+    deadline = time.monotonic() + _SKIPPED_FOLDER_MAX_SECONDS
+    if deadline_monotonic is not None:
+        deadline = min(deadline, deadline_monotonic)
+    result: list[_SkippedFolder] = []
+    for top in tops:
+        sources: list[tuple[str, frozenset[str] | None]] = []
+        complete = True
+        walk = _rm._UnreadablePathFlag()
+        walk.skipped.append(top)
+        while walk.skipped and complete:
+            folder = Path(walk.skipped.pop())
+            if not third_party and folder.name.lower() in _THIRD_PARTY_DIR_NAMES:
+                continue
+            rules = _ignore_rules_above(folder, root)
+            if (folder / "CACHEDIR.TAG").is_file() or _rm._stack_ignored(
+                folder, is_dir=True, stack=rules
+            ):
+                continue
+            for current in _rm._iter_repo_bucket_files(
+                folder, rules, unreadable_hit=walk, deadline_monotonic=deadline
+            ):
+                late = time.monotonic() >= deadline
+                spec = lang_registry.spec_for_path(current)
+                full = looked >= _SKIPPED_FOLDER_MAX_FILES or read >= _SKIPPED_FOLDER_MAX_BYTES
+                if late or (spec is not None and full):
+                    complete = False
+                    break
+                if spec is not None:
+                    looked += 1
+                    size, names = _names_in_file(current)
+                    read += size
+                    sources.append((spec.language_id, names))
+        result.append((Path(top), sources, complete and not walk.hit))
+    if memo is not None:
+        memo[key] = result
+    return result
+
+
+def skipped_folder_gaps(
+    repo_map: dict[str, Any],
+    symbol: str,
+    *,
+    third_party: bool,
+    deadline_monotonic: float | None,
+) -> list[dict[str, Any]]:
+    """Folders the walk skipped by name (`build`, `vendor`, ...) whose source contains `symbol`.
+
+    Only for an EMPTY answer: this reads files in the folders. Third-party code can define a symbol
+    but does not use the project's own."""
+    from tensor_grep.cli import repo_map as _rm
+
+    root = _rm._repo_map_root_dir(repo_map)
+    wanted = set(_NAME_RE.findall(symbol))
+    folders: list[str] = []
+    languages: dict[str, int] = {}
+    for top, sources, complete in _look_into_skipped_folders(
+        repo_map.get("skipped_folders", []),
+        root,
+        third_party=third_party,
+        deadline_monotonic=deadline_monotonic,
+    ):
+        found = [language for language, names in sources if names is None or wanted <= names]
+        if found or not complete:
+            folders.append(_sample_name(top, root))
+        for language in found:
+            languages[language] = languages.get(language, 0) + 1
+    if not folders:
+        return []
+    names = ", ".join(folders[:_SAMPLE_LIMIT])
+    unfinished = "" if languages else " and the check for the name hit a time, file or access limit"
+    return [
+        {
+            "language": max(languages, key=lambda item: languages[item]) if languages else "source",
+            "reason": f"not searched, because tg skips these folders by name{unfinished}: {names}",
+            "files_affected": sum(languages.values()),
+            "files_sample": folders[:_SAMPLE_LIMIT],
+            "remediation": f"pass the folder as PATH to search it: {names}",
+            "affects_completeness": "when_empty",
+        }
+    ]
 
 
 def python_syntax_error_gap(files: list[Path], root: Path | None = None) -> dict[str, Any] | None:

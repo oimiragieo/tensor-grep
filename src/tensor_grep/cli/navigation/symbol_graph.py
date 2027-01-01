@@ -8,6 +8,7 @@ from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_fast_cache as _fast_cache
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
 from tensor_grep.cli.navigation.lsp_hints import attach_missing_lsp_hint
+from tensor_grep.cli.repo_map_coverage_gaps import skipped_folder_gaps
 
 
 def build_repo_map(
@@ -167,6 +168,8 @@ def build_repo_map(
                 "count": repo_walk_unreadable_hit.count,
                 "sample": list(repo_walk_unreadable_hit.sample),
             }
+        if repo_walk_unreadable_hit.skipped:
+            payload["skipped_folders"] = list(repo_walk_unreadable_hit.skipped)
         generation.finish(
             payload,
             complete=not (
@@ -321,6 +324,7 @@ def build_symbol_defs_from_map(
     include_tests: bool = True,
 ) -> dict[str, Any]:
     payload = dict(repo_map)
+    payload.pop("skipped_folders", None)
     payload["routing_reason"] = "symbol-defs"
     _repo_map._copy_partial_signal(payload, repo_map)
     payload["files"] = list(repo_map.get("files", []))
@@ -495,6 +499,9 @@ def build_symbol_defs_from_map(
             _repo_map._repo_map_root_dir(repo_map),
             deadline_monotonic=deadline_monotonic,
             deadline_hit=coverage_gap_deadline_hit,
+        )
+        resolution_gaps += skipped_folder_gaps(
+            repo_map, symbol, third_party=True, deadline_monotonic=deadline_monotonic
         )
         payload["resolution_gaps"] = resolution_gaps
         _repo_map.apply_coverage_gap_incompleteness(payload, resolution_gaps, answer_empty=True)

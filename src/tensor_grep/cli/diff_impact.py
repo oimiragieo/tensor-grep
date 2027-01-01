@@ -39,13 +39,21 @@ from tensor_grep.cli.diff_impact_payload import (
     _normalize_impact_path,
 )
 from tensor_grep.cli.diff_impact_refs import _test_reference_evidence
+from tensor_grep.cli.diff_impact_removed import (
+    DiffHunks,
+    _hunk_new_range,
+    _merge_ranges,
+    removed_symbols,
+    used_elsewhere,
+    with_old_definitions,
+)
 from tensor_grep.cli.repo_map import (
     _deadline_monotonic_from_seconds,
     _scan_did_not_finish,
     build_repo_map,
     build_symbol_blast_radius_from_map,
 )
-from tensor_grep.cli.repo_map_coverage_gaps import target_file_gaps
+from tensor_grep.cli.repo_map_coverage_gaps import reuse_skipped_folder_names, target_file_gaps
 from tensor_grep.cli.repo_map_test_paths import _is_test_file
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
@@ -91,33 +99,6 @@ def _validate_ref(ref: str) -> str:
     if not ref or ref.startswith("-") or any(c in ref for c in "\x00\n\r"):
         raise DiffError("invalid_ref", f"invalid git ref: {ref!r}")
     return ref
-
-
-def _hunk_new_range(match: re.Match[str]) -> tuple[int, int]:
-    """The new-side changed line range of a parsed hunk header (shared by parser and validator)."""
-    start = int(match.group("new_start"))
-    count_str = match.group("new_count")
-    count = int(count_str) if count_str is not None else 1
-    if count == 0:
-        # Pure deletion at line `start`, changed point is line start
-        line_start = max(1, start)
-        return line_start, line_start
-    return start, start + count - 1
-
-
-def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Sort and merge adjacent or overlapping inclusive ranges."""
-    if not ranges:
-        return []
-    ordered = sorted(ranges)
-    merged: list[tuple[int, int]] = [ordered[0]]
-    for r_start, r_end in ordered[1:]:
-        last_start, last_end = merged[-1]
-        if r_start <= last_end + 1:
-            merged[-1] = (last_start, max(last_end, r_end))
-        else:
-            merged.append((r_start, r_end))
-    return merged
 
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -190,33 +171,6 @@ def _diff_git_line_path(rest: str) -> Path | None:
     if a_path is None or a_path != b_path:
         return None
     return a_path
-
-
-class DiffHunks(dict[Path, list[tuple[int, int]]]):
-    """Parsed diff ranges per file, plus explicit identity sets for rangeless entries.
-
-    A plain dict subclass so existing callers and equality checks keep working. Several kinds of
-    entry have an empty range list, so "no ranges" never means "deleted": identity is explicit.
-    `deleted_paths` comes only from `deleted file mode`; `binary_files` from `Binary files ...
-    differ` outside a deletion; `mode_changed_files` from `old mode`/`new mode`; `submodule_changed_files` from a 160000
-    (gitlink) mode, whose `Subproject commit` hunk is not source and carries no ranges.
-    """
-
-    binary_files: set[Path]
-    deleted_paths: set[Path]
-    mode_changed_files: set[Path]
-    submodule_changed_files: set[Path]
-    new_oids: dict[Path, str]
-    symlink_paths: set[Path]
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.binary_files = set()
-        self.deleted_paths = set()
-        self.mode_changed_files = set()
-        self.submodule_changed_files = set()
-        self.new_oids = {}
-        self.symlink_paths = set()
 
 
 _INDEX_LINE_RE = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)( [0-7]{6})?$")
@@ -475,11 +429,14 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
     mode_changed = False
     is_submodule = False
     new_oid: str | None = None
+    old_oid: str | None = None
     is_symlink = False
     current_file: Path | None = None
     old_path: Path | None = None
     in_header = False
     header_path: Path | None = None
+    body_path: Path | None = None
+    old_line = 0
 
     def flush_header_only_entry() -> None:
         # Header-only entries (no ---/+++/@@ lines) carry their change in the header flags.
@@ -488,6 +445,8 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
         if is_deleted and deleted_path is not None:
             result.setdefault(deleted_path, [])
             result.deleted_paths.add(deleted_path)
+            if is_symlink:
+                result.deleted_symlinks.add(deleted_path)
         elif dest is not None and (is_added or mode_changed):
             result.setdefault(dest, [])
         if is_submodule and dest is not None:
@@ -499,8 +458,11 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
         oid_dest = current_file or dest
         if new_oid and oid_dest is not None and not set(new_oid) <= {"0"}:
             result.new_oids[oid_dest] = new_oid
+        old_dest = oid_dest or deleted_path
+        if old_oid and old_dest is not None and not set(old_oid) <= {"0"}:
+            result.old_oids[old_dest] = old_oid
         # the NEW side is a symlink (mode 120000): the described content is its link TEXT
-        if is_symlink and oid_dest is not None:
+        if is_symlink and oid_dest is not None and not is_deleted:
             result.symlink_paths.add(oid_dest)
 
     # Split on literal LF only: str.splitlines() also breaks on U+2028/U+0085/U+000B/U+000C and
@@ -526,8 +488,9 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
             is_added = False
             mode_changed = False
             is_submodule = False
-            new_oid = None
+            new_oid = old_oid = None
             is_symlink = False
+            body_path = None
             continue
 
         if in_header and _GITLINK_INDEX_RE.match(line):
@@ -535,7 +498,7 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
             continue
 
         if in_header and (index_match := _INDEX_LINE_RE.match(line)):
-            new_oid = index_match.group(2)
+            old_oid, new_oid = index_match.group(1, 2)
             is_symlink = is_symlink or (index_match.group(3) or "").strip() == "120000"
             continue
 
@@ -576,6 +539,7 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
             # place the path appears. Recorded at flush time from this per-file state.
             is_deleted = True
             is_submodule = is_submodule or line.endswith(" 160000")
+            is_symlink = line.endswith(" 120000")
             continue
 
         if in_header and line.startswith("--- "):
@@ -596,11 +560,14 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
             # Council round 5: ANY hunk line ends header state; headers never follow a hunk, so
             # removed lines rendered as "--- x" / "+++ y" in a body are never parsed as paths.
             in_header = False
-            if current_file is None:
-                continue
+            body_path = current_file or old_path
             match = _DIFF_HUNK_RE.match(line)
             if match:
-                result.setdefault(current_file, []).append(_hunk_new_range(match))
+                old_line = int(match.group("old_start"))
+                if current_file is not None:
+                    result.setdefault(current_file, []).append(_hunk_new_range(match))
+        elif body_path is not None and not in_header:
+            old_line = result.note_body_line(body_path, line, old_line)
 
     flush_header_only_entry()
 
@@ -1123,6 +1090,7 @@ def _content_mode(ref: str | None, staged: bool, *, from_git: bool) -> str:
     return "worktree"  # no ref, or a single rev compared with the working tree
 
 
+@reuse_skipped_folder_names()
 def build_diff_blast_radius(
     ref: str | None = None,
     staged: bool = False,
@@ -1214,8 +1182,6 @@ def build_diff_blast_radius(
         downgrade_reasons.append("submodule_changes_not_analyzed")
     if binary_files:
         downgrade_reasons.append("binary_files_not_analyzed")
-    if deleted_files:
-        downgrade_reasons.append("deleted_files_symbols_not_analyzed")
 
     # If no files or symbols changed
     if not changed_files:
@@ -1233,14 +1199,40 @@ def build_diff_blast_radius(
         downgrade_reasons.append("repo_map_scan_incomplete")
         partial_reasons.append("repo_map_scan_incomplete")
 
+    removed, old_side_problem = removed_symbols(
+        changed_files_with_lines,
+        changed_symbols,
+        repo_m,
+        root,
+        _content_mode(ref, staged, from_git=diff_text is None),
+        deadline_monotonic,
+    )
+    scanned_map = repo_m
+    to_look_up = changed_symbols
+    if removed:
+        to_look_up = changed_symbols + used_elsewhere(removed, repo_m, deadline_monotonic)
+        changed_symbols = changed_symbols + removed
+        repo_m = with_old_definitions(repo_m, removed, root)
+    symlinks: set[Path] = getattr(changed_files_with_lines, "symlink_paths", set())
+    symlinks = symlinks | getattr(changed_files_with_lines, "deleted_symlinks", set())
+    if any(p in symlinks or lang_registry.spec_for_path(p) is None for p in deleted_paths):
+        downgrade_reasons.append("deleted_files_symbols_not_analyzed")
+    elif old_side_problem:
+        kind = "deleted_files" if deleted_files else "removed"
+        downgrade_reasons.append(f"{kind}_symbols_not_analyzed")
+    if old_side_problem == "deadline":
+        partial = True
+        downgrade_reasons.append("deadline_exceeded")
+        partial_reasons.append("deadline_exceeded")
+
     union_callers: list[dict[str, Any]] = []
     seen_callers: set[tuple[str, str, int]] = set()
 
     union_affected_files: set[str] = {_normalize_impact_path(f, root) for f in changed_files}
     union_tests: set[str] = set()
-    per_symbol_scores: list[float] = []
+    per_symbol_scores: list[float] = [0.0] * (len(changed_symbols) - len(to_look_up))
     cap_paths_analyzed = not (
-        not_analyzed_paths or deleted_files or binary_files or submodule_changed_files
+        old_side_problem or not_analyzed_paths or binary_files or submodule_changed_files
     )
     symbol_evidence_complete = bool(changed_symbols) and cap_paths_analyzed
     all_changed_symbols_uncalled = bool(changed_symbols)
@@ -1251,7 +1243,7 @@ def build_diff_blast_radius(
     constant_resolution_incomplete = False
     resolution_gaps_count = 0
 
-    for sym in changed_symbols:
+    for sym in to_look_up:
         symbol_name = str(sym.get("name", ""))
         if not symbol_name:
             symbol_evidence_complete = False
@@ -1389,7 +1381,7 @@ def build_diff_blast_radius(
     if partial:
         reference_lookup_complete = False
     reference_lookup_complete, has_test_reference = collect_test_reference_evidence(
-        changed_symbols,
+        to_look_up,
         repo_m,
         _test_reference_evidence,
         deadline_monotonic=deadline_monotonic,
@@ -1417,7 +1409,7 @@ def build_diff_blast_radius(
     )
     from tensor_grep.cli.tdad_kg_ast import enrich_diff_impact_payload
 
-    return enrich_diff_impact_payload(payload, root=root, repo_map_payload=repo_m)
+    return enrich_diff_impact_payload(payload, root=root, repo_map_payload=scanned_map)
 
 
 def diff_impact_command(

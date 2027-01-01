@@ -65,6 +65,9 @@ _SKIP_DIR_NAMES = {
     ".cargo",
     "bower_components",
 }
+# Skipped folders that can hold project source: an empty answer names them.
+_THIRD_PARTY_DIR_NAMES = frozenset({"vendor"})
+_DISCLOSED_SKIP_DIR_NAMES = _THIRD_PARTY_DIR_NAMES | {"build", "dist", "out", "site", "target"}
 _VENDOR_CACHE_DIR_COMPONENTS: frozenset[str] = frozenset(
     _SKIP_DIR_NAMES
     | {
