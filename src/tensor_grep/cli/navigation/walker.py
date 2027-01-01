@@ -8,6 +8,7 @@ from typing import Any, Literal, NamedTuple
 
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli.incompleteness import is_positive_finite_deadline
+from tensor_grep.cli.navigation.constants import _DISCLOSED_SKIP_DIR_NAMES
 
 
 def _repo_context_cache_max_roots() -> int:
@@ -498,12 +499,13 @@ class _UnreadablePathFlag:
     complete no-op, byte-identical to the walk's pre-fix behavior.
     """
 
-    __slots__ = ("count", "hit", "sample")
+    __slots__ = ("count", "hit", "sample", "skipped")
 
     def __init__(self) -> None:
         self.hit = False
         self.count = 0
         self.sample: list[str] = []
+        self.skipped: list[str] = []  # by name, not by .gitignore
 
     def record(self, exc: OSError) -> None:
         self.hit = True
@@ -575,6 +577,19 @@ def _should_skip_repo_dir(path: _repo_map.Path) -> bool:
         "tg-agent-gpu-probe",
         "tg-doctor-gpu-probe",
     ))
+
+
+def _note_skipped_dir(
+    path: _repo_map.Path,
+    stack: tuple[_repo_map._GitignoreMatcher, ...],
+    signal: _repo_map._UnreadablePathFlag | None,
+) -> None:
+    if (
+        signal is not None
+        and path.name.lower() in _DISCLOSED_SKIP_DIR_NAMES
+        and not _repo_map._stack_ignored(path, is_dir=True, stack=stack)
+    ):
+        signal.skipped.append(str(path))
 
 
 def _path_has_vendor_component(path: _repo_map.Path, root: _repo_map.Path) -> bool:
@@ -663,6 +678,7 @@ def _iter_repo_bucket_files(
             if not is_reparse_point and entry.is_dir(follow_symlinks=False):
                 directory = _repo_map.Path(entry.path)
                 if _repo_map._should_skip_repo_dir(directory):
+                    _note_skipped_dir(directory, stack, unreadable_hit)
                     continue
                 if _repo_map._stack_ignored(directory, is_dir=True, stack=stack):
                     continue
@@ -745,6 +761,7 @@ def _iter_repo_files(
                     if not is_reparse_point and entry.is_dir(follow_symlinks=False):
                         path = _repo_map.Path(entry.path)
                         if _repo_map._should_skip_repo_dir(path):
+                            _note_skipped_dir(path, (gitignore,), unreadable_hit)
                             continue
                         if gitignore.is_ignored(path, is_dir=True):
                             continue

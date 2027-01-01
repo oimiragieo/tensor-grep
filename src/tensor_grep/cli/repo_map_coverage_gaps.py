@@ -23,6 +23,7 @@ from typing import Any
 
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.js_ts_scope_gap import js_ts_scope_gap
+from tensor_grep.cli.navigation.constants import _THIRD_PARTY_DIR_NAMES
 from tensor_grep.cli.repo_map_cache import _MTIME_CACHE_CLEAR_REGISTRY
 from tensor_grep.cli.repo_map_input_provenance import resolved_input_path
 from tensor_grep.cli.symbols_cache import (
@@ -32,6 +33,7 @@ from tensor_grep.cli.symbols_cache import (
 )
 
 _SAMPLE_LIMIT = 5
+_SKIPPED_FOLDER_MAX_FILES = 2000
 _REPLACEMENT_CHAR = chr(0xFFFD)
 
 PARSE_CAP_REASON = "file(s) over TENSOR_GREP_MAX_PARSE_BYTES were not parsed (skipped, not absent)"
@@ -399,6 +401,50 @@ def source_coverage_gaps(
         ),
         set(_REMEDIATION),
     )
+
+
+def skipped_folder_gaps(
+    repo_map: dict[str, Any], *, third_party: bool, deadline_monotonic: float | None
+) -> list[dict[str, Any]]:
+    """Folders the walk skipped by name (`build`, `vendor`, ...) that hold source files.
+
+    Only for an EMPTY answer: this looks inside the folders. Third-party code can define a symbol
+    but does not use the project's own."""
+    from tensor_grep.cli import repo_map as _rm
+
+    root = _rm._repo_map_root_dir(repo_map)
+    folders: list[str] = []
+    languages: dict[str, int] = {}
+    for name in repo_map.get("skipped_folders", []):
+        folder = Path(name)
+        if not third_party and folder.name.lower() in _THIRD_PARTY_DIR_NAMES:
+            continue
+        if (folder / "CACHEDIR.TAG").is_file():
+            continue
+        found = [
+            spec.language_id
+            for current in _rm._iter_repo_files(
+                folder, max_files=_SKIPPED_FOLDER_MAX_FILES, deadline_monotonic=deadline_monotonic
+            )
+            if (spec := lang_registry.spec_for_path(current)) is not None
+        ]
+        if found:
+            folders.append(_sample_name(folder, root))
+        for language in found:
+            languages[language] = languages.get(language, 0) + 1
+    if not folders:
+        return []
+    names = ", ".join(folders[:_SAMPLE_LIMIT])
+    return [
+        {
+            "language": max(languages, key=lambda language: languages[language]),
+            "reason": f"not searched, because tg skips these folders by name: {names}",
+            "files_affected": sum(languages.values()),
+            "files_sample": folders[:_SAMPLE_LIMIT],
+            "remediation": f"pass the folder as PATH to search it: {names}",
+            "affects_completeness": "when_empty",
+        }
+    ]
 
 
 def python_syntax_error_gap(files: list[Path], root: Path | None = None) -> dict[str, Any] | None:
