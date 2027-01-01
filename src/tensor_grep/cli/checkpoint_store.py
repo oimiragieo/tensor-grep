@@ -11,6 +11,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime  # noqa: F401 -- checkpoint_create uses these too
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import uuid4  # noqa: F401 -- checkpoint_create uses this facade for test seams
@@ -1365,16 +1366,8 @@ def undo_checkpoint(
                     publication_state,
                 ))
 
-                def record_published_identity(
-                    identity: tuple[int, int],
-                    published: list[tuple[int, int] | None] = published_identity,
-                ) -> None:
-                    published[0] = identity
-
-                def mark_publication(
-                    published: list[bool] = publication_state,
-                ) -> None:
-                    published[0] = True
+                record_published_identity = partial(published_identity.__setitem__, 0)
+                mark_publication = partial(publication_state.__setitem__, 0, True)
 
                 staged_info = staged.lstat()
                 if stat.S_ISLNK(staged_info.st_mode):
@@ -1420,6 +1413,10 @@ def undo_checkpoint(
                     except BaseException as exc:
                         overwrite_error = exc
                     finally:
+                        # First, because a removed file can have the name of a folder made here.
+                        remove_empty_directories(
+                            root, created_folders, [entry[4] for entry in committed_overwrites]
+                        )
                         rollback_failures.extend(
                             rollback_removes(
                                 root,
@@ -1460,7 +1457,7 @@ def undo_checkpoint(
                 close_published_identity(published_identity[1])
             for restored_identity in restored_removes.values():
                 close_published_identity(restored_identity[0])
-            remove_empty_directories(root, created_folders)
+            remove_empty_directories(root, created_folders, [])
 
     finally:
         staging_dir_obj.cleanup()

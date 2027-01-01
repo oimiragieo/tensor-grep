@@ -80,6 +80,74 @@ def test_a_refused_undo_removes_the_folders_it_made(project, monkeypatch, remova
     assert (sorted(root.rglob("*")) == before) is removable
 
 
+@pytest.fixture
+def folder_project(project) -> tuple[Path, str]:
+    root, _ = project
+    (root / "a" / "deep").mkdir(parents=True)
+    (root / "a" / "deep" / "x.py").write_text("old = 1\n", encoding="utf-8")
+    checkpoint_id = checkpoint_store.create_checkpoint(str(root)).checkpoint_id
+    shutil.rmtree(root / "a")
+    (root / "b.py").write_text("newer = 3\n", encoding="utf-8")
+    return root, checkpoint_id
+
+
+def _refuse_b(monkeypatch) -> None:
+    publish = checkpoint_store.publish_restored_file
+
+    def refuse_b(base: Path, path: Path, *args, **kwargs) -> None:
+        if path.name == "b.py":
+            raise PermissionError(13, "Access is denied")
+        publish(base, path, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint_store, "publish_restored_file", refuse_b)
+
+
+def test_a_file_that_replaced_a_folder_survives_a_refused_undo(folder_project, monkeypatch) -> None:
+    root, checkpoint_id = folder_project
+    (root / "a").write_text("important", encoding="utf-8")
+    _refuse_b(monkeypatch)
+    _refused_undo(root, checkpoint_id)
+    assert (root / "a").read_text(encoding="utf-8") == "important"
+
+
+def test_a_file_that_replaced_a_folder_survives_an_interrupted_undo(
+    folder_project, monkeypatch
+) -> None:
+    root, checkpoint_id = folder_project
+    (root / "a").write_text("important", encoding="utf-8")
+    _refuse_b(monkeypatch)
+    remove = checkpoint_store.rollback_removes
+    calls: list[int] = []
+
+    def interrupt_once(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return remove(*args, **kwargs)
+
+    monkeypatch.setattr(checkpoint_store, "rollback_removes", interrupt_once)
+    with pytest.raises(KeyboardInterrupt):
+        checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+    assert len(calls) == 2
+    assert (root / "a").read_text(encoding="utf-8") == "important"
+
+
+def test_a_folder_made_by_someone_else_meanwhile_is_kept(folder_project, monkeypatch) -> None:
+    root, checkpoint_id = folder_project
+    _refuse_b(monkeypatch)
+    mkdir = Path.mkdir
+
+    def race(self: Path, *args, **kwargs) -> None:
+        if self in {root / "a", root / "a" / "deep"} and not (root / "a").exists():
+            mkdir(root / "a")
+        mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", race)
+    _refused_undo(root, checkpoint_id)
+    assert [path.name for path in (root / "a").parent.glob("a")] == ["a"]
+    assert list((root / "a").iterdir()) == []
+
+
 def test_a_read_only_file_leaves_no_temporary_file_behind(tmp_path: Path) -> None:
     root = tmp_path / "project"
     root.mkdir()

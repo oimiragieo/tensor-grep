@@ -369,12 +369,26 @@ def _cleanup_owned_temp_symlink(
 
 
 def make_parents(directory: Path, created: list[Path]) -> None:
-    """Create ``directory`` and put the folders that were missing, deepest first, in ``created``."""
-    created[:0] = [path for path in (directory, *directory.parents) if not os.path.lexists(path)]
-    directory.mkdir(parents=True, exist_ok=True)
+    """Create ``directory`` and put the folders made here, deepest first, in ``created``."""
+    missing = [path for path in (directory, *directory.parents) if not os.path.lexists(path)]
+    for folder in reversed(missing):
+        try:
+            folder.mkdir()
+        except FileExistsError:
+            continue  # someone else made it meanwhile, so it is not ours to remove
+        created.insert(0, folder)
+    directory.mkdir(parents=True, exist_ok=True)  # fails if something else is in the way
 
 
-def remove_empty_directories(root: Path, directories: list[Path]) -> None:
+def remove_empty_directories(
+    root: Path, directories: list[Path], published: list[list[tuple[int, int] | None]]
+) -> None:
+    """Remove the folders an undo made. Windows keeps a folder while a handle below it is open."""
+    for identities in published:
+        pinned = identities[0]
+        descriptor = getattr(pinned, "_descriptor", None)
+        if descriptor is not None and os.fstat(descriptor).st_nlink == 0:
+            close_published_identity(pinned)
     for directory in directories:
         try:
             if directory.is_dir() and not any(directory.iterdir()):
@@ -757,6 +771,9 @@ def _rollback_overwrite(
                 allow_symlink=isinstance(prior_content, SymlinkPayload),
             )
         return
+    if prior_content is None and not os.path.lexists(path.parent):
+        close_published_identity(expected_file_identity)
+        return  # an earlier, interrupted rollback already removed the folder the undo made
     validate_confined_parent_prefix(root, path)
     if dir_identity(path.parent) != parent_identity:
         raise OSError("checkpoint restore target parent changed")
