@@ -7,6 +7,7 @@ import hashlib
 import itertools
 import os
 import stat
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -383,6 +384,8 @@ def make_parents(directory: Path, created: list[Path]) -> None:
 
 
 def _is_deleted(identity: tuple[int, int] | None) -> bool:
+    if isinstance(identity, _PublishedSymlinkIdentity):
+        return False  # a link has no open handle that could tell
     descriptor = getattr(identity, "_descriptor", None)
     try:
         return descriptor is None or os.fstat(descriptor).st_nlink == 0
@@ -394,7 +397,11 @@ def save_unrestored(root: Path, failures: list[Path], *entries: Sequence[tuple[A
     """Save what a rollback could not put back; return a sentence that names the copies."""
     notes = []
     for path, content, *_ in itertools.chain(*entries):
-        if path not in failures or not isinstance(content, bytes):
+        if path not in failures or content is None:
+            continue
+        if isinstance(content, SymlinkPayload):
+            if not path.is_symlink() or os.readlink(path) != content.target:
+                notes.append(f" {path} was a link to {content.target}.")
             continue
         if path.is_file() and is_same_content(path, content):
             continue
@@ -402,13 +409,27 @@ def save_unrestored(root: Path, failures: list[Path], *entries: Sequence[tuple[A
         for folder in (path.parent, root):
             copy = folder / f"{path.name}.tg-saved-{uuid4().hex[:8]}"
             try:
-                atomic_write_bytes_confined(root, copy, content, replace=False)
+                _write_for_this_user(root, copy, content)
             except (OSError, ValueError):
                 continue  # try the project folder next; the note reports a total failure
             note = f" The content of {path} was saved as {copy}."
             break
         notes.append(note)
     return "".join(notes)
+
+
+def _write_for_this_user(root: Path, path: Path, content: bytes) -> None:
+    """The folder may grant others access that the original file did not."""
+    if sys.platform != "win32":
+        atomic_write_bytes_confined(root, path, content, replace=False)
+        return
+    from tensor_grep.io import windows_publication, winsec
+
+    sid = winsec.current_user_sid()
+    if sid is None:
+        raise OSError("cannot determine the current user")
+    with pin_confined_directory(root, path.parent):
+        windows_publication.write_private_bytes_atomic(path, content, restrict_to_sid=sid)
 
 
 def is_same_content(path: Path, content: bytes) -> bool:

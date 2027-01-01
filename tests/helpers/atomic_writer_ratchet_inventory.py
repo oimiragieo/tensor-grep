@@ -333,7 +333,7 @@ _EXPECTED_HELPER_BACKED = {
     ),
     (
         "checkpoint_undo_io.py",
-        "save_unrestored",
+        "_write_for_this_user",
         "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
     ),
     (

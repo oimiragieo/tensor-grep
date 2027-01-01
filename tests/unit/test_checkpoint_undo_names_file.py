@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -194,6 +195,34 @@ def test_contents_that_cannot_be_put_back_are_saved(folder_project, monkeypatch)
     assert saved.read_text(encoding="utf-8") == "important"
     assert str(saved) in str(caught.value)
     assert (root / "a" / "theirs.txt").read_text(encoding="utf-8") == "other"
+    _assert_only_for_this_user(saved)
+
+    monkeypatch.undo()
+    checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+    assert saved.read_text(encoding="utf-8") == "important"
+
+
+def _assert_only_for_this_user(path: Path) -> None:
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o077 == 0
+        return
+    import msvcrt
+
+    from tensor_grep.io import winsec
+
+    with path.open("rb") as handle:
+        queried = winsec.owner_and_dacl_sids(msvcrt.get_osfhandle(handle.fileno()))
+    assert queried is not None
+    assert queried[1] == [winsec.current_user_sid()]
+
+
+def test_a_link_that_cannot_be_put_back_is_described(tmp_path: Path) -> None:
+    link = tmp_path / "link"
+    entry = (link, checkpoint_undo_io.SymlinkPayload("target.txt"))
+    note = checkpoint_undo_io.save_unrestored(tmp_path, [link], [entry])
+    assert str(link) in note
+    assert "target.txt" in note
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_a_folder_made_by_someone_else_meanwhile_is_kept(folder_project, monkeypatch) -> None:

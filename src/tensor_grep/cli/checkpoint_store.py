@@ -1310,6 +1310,7 @@ def undo_checkpoint(
             removal_targets = [
                 root / Path(rel_path)
                 for rel_path in sorted(new_paths.difference(kept_paths), reverse=True)
+                if ".tg-saved-" not in rel_path  # see save_unrestored
             ] + [resolved_targets[rel_path] for rel_path, exists in entries.items() if not exists]
             for remove_path in [] if only_rewritten is not False else removal_targets:
                 current = remove_path
