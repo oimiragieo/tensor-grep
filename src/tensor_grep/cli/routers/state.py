@@ -1277,7 +1277,7 @@ def checkpoint_undo(
                 raise typer.Exit(1)
             payload = undo_checkpoint(checkpoint_id, path)
     except Exception as exc:
-        message = str(exc)
+        message = " ".join([str(exc), *getattr(exc, "__notes__", ())])
         # A downstream FileNotFoundError does not establish that the checkpoint was absent.
         error_code = "undo_failed"
         if isinstance(exc, CheckpointNotFoundError):

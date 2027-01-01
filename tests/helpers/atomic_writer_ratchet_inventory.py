@@ -332,6 +332,11 @@ _EXPECTED_HELPER_BACKED = {
         "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
     ),
     (
+        "checkpoint_undo_io.py",
+        "_write_for_this_user",
+        "tensor_grep.cli._index_lock.atomic_write_bytes_confined",
+    ),
+    (
         "lsp_provider_setup.py",
         "_copy_binary_to_managed",
         "tensor_grep.cli._index_lock.atomic_write_bytes_anchored",

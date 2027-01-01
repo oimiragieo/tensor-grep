@@ -11,6 +11,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime  # noqa: F401 -- checkpoint_create uses these too
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import uuid4  # noqa: F401 -- checkpoint_create uses this facade for test seams
@@ -56,11 +57,14 @@ from tensor_grep.cli.checkpoint_undo_io import (
     PriorContent,
     close_published_identity,
     drop_unchanged,
+    make_parents,
     publish_restored_file,
     publish_restored_symlink,
     read_for_rollback,
+    remove_empty_directories,
     rollback_overwrites,
     rollback_removes,
+    save_unrestored,
     stage_snapshot_entry,
     still_ours,
     unlink_with_pinned_parent,
@@ -1284,7 +1288,8 @@ def undo_checkpoint(
         # Now we perform the actual working-tree mutations.  If any step fails
         # here we attempt a best-effort revert of already-committed changes.
 
-        removed_paths = 0
+        current, removed_paths = root, 0
+        created_folders: dict[Path, tuple[int, int]] = {}
         # round-7 rank-6: store (path, prior_content) -- NOT just the path -- so a commit-phase
         # failure can recreate a file it already unlinked. Previously the revert had only the path
         # and permanently lost the content.
@@ -1305,8 +1310,10 @@ def undo_checkpoint(
             removal_targets = [
                 root / Path(rel_path)
                 for rel_path in sorted(new_paths.difference(kept_paths), reverse=True)
+                if ".tg-saved-" not in rel_path  # see save_unrestored
             ] + [resolved_targets[rel_path] for rel_path, exists in entries.items() if not exists]
             for remove_path in [] if only_rewritten is not False else removal_targets:
+                current = remove_path
                 if os.path.lexists(remove_path):
                     # Task #297: fail CLOSED if rollback capture fails, rolling back already
                     # applied mutations so no file is permanently lost.
@@ -1333,16 +1340,15 @@ def undo_checkpoint(
 
             # Swap staged copies into the working tree.
             for staged, target, is_dir_symlink in staging_pairs:
-                # Record pre-existing content for revert.
-                target.parent.mkdir(parents=True, exist_ok=True)
+                current = target  # Record pre-existing content for revert.
+                make_parents(target.parent, created_folders)
                 parent_identity = dir_identity(target.parent)
                 prior_bytes: PriorContent | None = None
                 prior_info: os.stat_result | None = None
                 prior_leaf_identity: tuple[int, int] | None = None
                 if os.path.lexists(target):
-                    # Task #297: an unreadable target used to be OVERWRITTEN with
-                    # `prior_bytes = None`, so its original content never reached
-                    # `committed_overwrites` and the revert left it clobbered for good.
+                    # Task #297: an unreadable target used to be OVERWRITTEN with `prior_bytes = None`,
+                    # so the revert could not bring its content back.
                     prior_info = target.lstat()
                     prior_bytes, parent_identity, prior_leaf_identity = read_for_rollback(
                         root, target, checkpoint_id, _bytes_or_abort_undo
@@ -1362,16 +1368,8 @@ def undo_checkpoint(
                     publication_state,
                 ))
 
-                def record_published_identity(
-                    identity: tuple[int, int],
-                    published: list[tuple[int, int] | None] = published_identity,
-                ) -> None:
-                    published[0] = identity
-
-                def mark_publication(
-                    published: list[bool] = publication_state,
-                ) -> None:
-                    published[0] = True
+                record_published_identity = partial(published_identity.__setitem__, 0)
+                mark_publication = partial(publication_state.__setitem__, 0, True)
 
                 staged_info = staged.lstat()
                 if stat.S_ISLNK(staged_info.st_mode):
@@ -1417,6 +1415,8 @@ def undo_checkpoint(
                     except BaseException as exc:
                         overwrite_error = exc
                     finally:
+                        # First, because a removed file can have the name of a folder made here.
+                        remove_empty_directories(root, created_folders, committed_overwrites)
                         rollback_failures.extend(
                             rollback_removes(
                                 root,
@@ -1439,13 +1439,20 @@ def undo_checkpoint(
                 cause = overwrite_error if overwrite_error is not None else original_error
                 raise CheckpointUndoUnsafeError(
                     "Checkpoint undo rollback is incomplete. Original files could not all be "
-                    f"restored safely; check {failed_path} before retrying.",
+                    f"restored safely; check {failed_path} before retrying."
+                    + save_unrestored(
+                        root, rollback_failures, committed_removes, committed_overwrites
+                    ),
                     path=str(failed_path),
                 ) from cause
             if overwrite_error is not None:
                 raise overwrite_error from original_error
             if rollback_interruptions:
                 raise rollback_interruptions[0] from original_error
+            if isinstance(original_error, OSError):
+                original_error.add_note(
+                    f"(the undo stopped at {current}; the contents of files it had changed were put back)"
+                )
             raise
         finally:
             for _, _, _, _, published_identity, _ in committed_overwrites:
@@ -1453,6 +1460,7 @@ def undo_checkpoint(
                 close_published_identity(published_identity[1])
             for restored_identity in restored_removes.values():
                 close_published_identity(restored_identity[0])
+            remove_empty_directories(root, created_folders, [])
 
     finally:
         staging_dir_obj.cleanup()

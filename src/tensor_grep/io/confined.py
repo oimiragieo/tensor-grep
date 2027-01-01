@@ -109,7 +109,15 @@ def _publish_windows(
                 callback_started = True
                 on_published()
             if not published:
-                discard_open(descriptor)
+                original = sys.exc_info()[1]
+                try:
+                    if not os.fstat(descriptor).st_mode & stat.S_IWRITE:
+                        os.chmod(temporary, stat.S_IWRITE)  # Windows keeps a read-only file
+                    discard_open(descriptor)
+                except OSError as exc:
+                    if original is None:
+                        raise
+                    original.add_note(f"(the temporary file {temporary} was left behind: {exc})")
         finally:
             os.close(descriptor)
 
