@@ -284,6 +284,32 @@ def test_a_removed_default_export_is_disclosed(project: Path, pay: str) -> None:
     assert "removed_symbols_not_analyzed" in payload["downgrade_reasons"]
 
 
+_ANONYMOUS = ["export default function (x) {\n  return x;\n}\n", "export default (x) => x;\n"]
+
+
+@pytest.mark.parametrize("anonymous", _ANONYMOUS)
+@pytest.mark.parametrize("keep", ["", "export function keep() {\n  return 0;\n}\n"])
+def test_a_removed_unnamed_default_export_is_disclosed(
+    project: Path, anonymous: str, keep: str
+) -> None:
+    _commit_files(project, {"a.ts": keep + anonymous})
+    if keep:
+        (project / "a.ts").write_text(keep, encoding="utf-8")
+    else:
+        (project / "a.ts").unlink()
+    payload = diff_impact.build_diff_blast_radius(root=project)
+    kind = "removed" if keep else "deleted_files"
+    assert f"{kind}_symbols_not_analyzed" in payload["downgrade_reasons"]
+    assert payload["risk_cap_evidence"] != "complete"
+
+
+def test_an_edited_unnamed_default_export_is_not_called_removed(project: Path) -> None:
+    _commit_files(project, {"a.ts": "export default (x) => x;\n"})
+    (project / "a.ts").write_text("export default (x) => x + 1;\n", encoding="utf-8")
+    payload = diff_impact.build_diff_blast_radius(root=project)
+    assert "removed_symbols_not_analyzed" not in payload["downgrade_reasons"]
+
+
 def test_a_deleted_symlink_is_disclosed(project: Path) -> None:
     oid = subprocess.run(
         ["git", "hash-object", "-w", "lib.py"], cwd=project, check=True, capture_output=True

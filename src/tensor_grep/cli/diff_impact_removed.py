@@ -60,6 +60,7 @@ class DiffHunks(dict[Path, list[tuple[int, int]]]):
     symlink_paths: set[Path]
     deleted_symlinks: set[Path]
     removed_lines: dict[Path, dict[int, str]]
+    added_default_exports: set[Path]
 
     def __init__(self) -> None:
         super().__init__()
@@ -72,11 +73,14 @@ class DiffHunks(dict[Path, list[tuple[int, int]]]):
         self.symlink_paths = set()
         self.deleted_symlinks = set()
         self.removed_lines = {}
+        self.added_default_exports = set()
 
     def note_body_line(self, path: Path, line: str, old_line: int) -> int:
         """Record one line of a hunk; returns the old-side number of the next line."""
         if line.startswith("-") and path.suffix.lower() in lang_registry.graph_suffixes():
             self.removed_lines.setdefault(path, {})[old_line] = line[1:]
+        elif line.startswith("+") and _DEFAULT_EXPORT_RE.search(line):
+            self.added_default_exports.add(path)
         return old_line + line.startswith(("-", " "))
 
 
@@ -158,9 +162,21 @@ def removed_symbols(
                 and _is_removed_here(symbol, lines)
             ]
             removed += gone
-            if gone and any(map(_DEFAULT_EXPORT_RE.search, lines.values())):
+            if (gone or path not in changed.added_default_exports) and any(
+                map(_DEFAULT_EXPORT_RE.search, lines.values())
+            ):
                 problem = "unread"  # shortcut: importers of a default export choose their own name
     return removed, problem
+
+
+def _names_in(file: str) -> set[str] | None:
+    """Every name in the file, or None when it is too large or unreadable."""
+    try:
+        if Path(file).stat().st_size > repo_map._SYMBOL_LITERAL_SEED_MAX_BYTES:
+            return None
+        return set(_NAME_RE.findall(repo_map._read_source_cached(file).decode("utf-8", "replace")))
+    except OSError:
+        return None
 
 
 def used_elsewhere(
@@ -184,13 +200,9 @@ def used_elsewhere(
             break
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             return removed
-        try:
-            if Path(file).stat().st_size > repo_map._SYMBOL_LITERAL_SEED_MAX_BYTES:
-                return removed
-            text = repo_map._read_source_cached(str(file)).decode("utf-8", "replace")
-        except OSError:
-            return removed
-        names = set(_NAME_RE.findall(text))
+        names = _names_in(str(file))
+        if names is None:
+            return removed  # it may use any of them, so look all of them up
         used.update(
             name
             for name, parts in wanted.items()
