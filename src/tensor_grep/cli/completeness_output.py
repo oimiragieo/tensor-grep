@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 
@@ -12,8 +13,14 @@ def _omitted_files_gap(payload: dict[str, Any]) -> dict[str, Any] | None:
     omitted = payload.get("symbol_cache_coverage")
     if not (isinstance(omitted, dict) and omitted.get("omitted_files")):
         return None
+    entries = [(str(e.get("path")), str(e.get("reason"))) for e in omitted.get("sample", [])]
+    if any("deadline" in reason for _, reason in entries):
+        return None
     kind = "parse-cap" if omitted.get("parse_cap_only") else "unreadable"
-    names = [str(entry.get("path")) for entry in omitted.get("sample", [])]
+    if kind == "unreadable":
+        entries = [e for e in entries if not e[1].startswith("symbol cache file exceeds")]
+    base = Path(str(payload["path"])) if payload.get("path") else None
+    names = [gaps._sample_name(Path(path), base) for path, _ in entries[: gaps._SAMPLE_LIMIT]]
     return {
         "reason": gaps._REASON[kind],
         "remediation": gaps._REMEDIATION[kind],

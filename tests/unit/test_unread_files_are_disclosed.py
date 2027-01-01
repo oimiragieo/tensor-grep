@@ -77,11 +77,20 @@ def test_an_uppercase_imports_table_is_filled(project: Path) -> None:
     assert _sql(project, "SELECT count(*) AS n FROM IMPORTS")[1]["rows"] == [{"n": 1}]
 
 
-def test_a_utf16_file_makes_the_symbols_table_incomplete(project: Path) -> None:
-    (project / "wide.ts").write_bytes("export function wide() {}\n".encode("utf-16"))
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le"])
+def test_a_utf16_file_is_named_apart_from_other_encodings(project: Path, encoding: str) -> None:
+    for name in "abcdef":
+        (project / f"{name}.ts").write_bytes("// caf\u00e9\n".encode("latin-1"))
+    (project / "wide.ts").write_bytes("export function wide() {}\n".encode(encoding))
     code, payload = _sql(project, "SELECT symbol FROM symbols")
     assert code == 2
-    assert payload["resolution_gaps"][0]["files_sample"] == ["wide.ts"]
+    assert ["wide.ts"] in [gap["files_sample"] for gap in payload["resolution_gaps"]]
+
+
+def test_a_stray_nul_is_not_called_utf16(project: Path) -> None:
+    source = "// caf\u00e9 \0\nfunction note() {}\n"
+    (project / "n.js").write_bytes(source.encode("latin-1"))
+    assert _sql(project, "SELECT symbol FROM symbols")[0] == 0
 
 
 def test_a_language_without_its_parser_makes_the_symbols_table_incomplete(
@@ -182,3 +191,21 @@ def test_a_deadline_is_still_named() -> None:
         warning = output_envelope._scan_truncation_warning(payload)
         assert warning is not None
         assert "--deadline" in warning
+
+
+def test_a_file_dropped_at_the_deadline_is_not_a_permission_problem() -> None:
+    payload = _unreadable_payload()
+    payload["symbol_cache_coverage"]["sample"][0]["reason"] = "reconciliation deadline exceeded"
+    assert "--deadline" in str(output_envelope._scan_truncation_warning(payload))
+
+
+def test_the_warning_lists_few_files_and_only_those_of_its_cause() -> None:
+    payload = _unreadable_payload(path="/p")
+    payload["symbol_cache_coverage"]["sample"] = [
+        {"path": "/p/big.py", "reason": "symbol cache file exceeds 9 bytes: /p/big.py"},
+        *({"path": f"/p/f{n}.py", "reason": "refused"} for n in range(9)),
+    ]
+    warning = str(output_envelope._scan_truncation_warning(payload))
+    assert "big.py" not in warning
+    assert "f4.py" in warning
+    assert "f5.py" not in warning

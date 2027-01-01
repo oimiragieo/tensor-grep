@@ -1242,6 +1242,8 @@ def sql_command(
                 + (f" (e.g. {', '.join(gap['files_sample'])})" if "files_sample" in gap else "")
                 for gap in blocking_gaps
             )
+            if symbols_deadline.hit:
+                where = where or "the scan stopped at its --scan-deadline"
             typer.echo(
                 f"INCOMPLETE RESULT: {where or 'repository scan was incomplete'}; the {table_desc} "
                 "partial repository data."
