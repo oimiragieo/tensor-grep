@@ -202,6 +202,48 @@ def test_contents_that_cannot_be_put_back_are_saved(folder_project, monkeypatch)
     assert saved.read_text(encoding="utf-8") == "important"
 
 
+@pytest.mark.parametrize("content", [b"important", checkpoint_undo_io.SymlinkPayload("target.txt")])
+def test_a_locked_folder_does_not_lose_the_contents(tmp_path: Path, monkeypatch, content) -> None:
+    """Path.is_file and is_symlink raise PermissionError there on some Python versions."""
+    locked = tmp_path / "locked" / "u.txt"
+
+    def refuse(self: Path, *_args, **_kwargs) -> bool:
+        if self == locked:
+            raise PermissionError(13, "Access is denied")
+        return False
+
+    with monkeypatch.context() as patch:
+        for name in ("is_file", "is_symlink"):
+            patch.setattr(Path, name, refuse)
+        note = checkpoint_undo_io.save_unrestored(tmp_path, [locked], [(locked, content)])
+    assert str(locked) in note
+    if isinstance(content, bytes):
+        (saved,) = tmp_path.glob("u.txt.tg-saved-*")
+        assert saved.read_bytes() == content
+
+
+def test_a_removed_folder_with_a_link_is_no_false_alarm(tmp_path: Path) -> None:
+    folder = tmp_path / "made"
+    folder.mkdir()
+    parent = checkpoint_undo_io.dir_identity(folder)
+    link = checkpoint_undo_io._PublishedSymlinkIdentity((1, 2))
+    entries = [(folder / "link", None, None, parent, [link, None], [True])]
+    checkpoint_undo_io.remove_empty_directories(tmp_path, [folder], entries)
+    assert not folder.exists()
+    assert checkpoint_undo_io.rollback_overwrites(tmp_path, entries) == []
+
+
+def test_a_moved_folder_with_a_link_is_reported(tmp_path: Path) -> None:
+    folder = tmp_path / "made"
+    folder.mkdir()
+    parent = checkpoint_undo_io.dir_identity(folder)
+    link = checkpoint_undo_io._PublishedSymlinkIdentity((1, 2))
+    entries = [(folder / "link", None, None, parent, [link, None], [True])]
+    folder.rename(tmp_path / "moved")
+    checkpoint_undo_io.remove_empty_directories(tmp_path, [folder], entries)
+    assert checkpoint_undo_io.rollback_overwrites(tmp_path, entries) == [folder / "link"]
+
+
 def _assert_only_for_this_user(path: Path) -> None:
     if sys.platform != "win32":
         assert path.stat().st_mode & 0o077 == 0

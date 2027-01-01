@@ -384,8 +384,6 @@ def make_parents(directory: Path, created: list[Path]) -> None:
 
 
 def _is_deleted(identity: tuple[int, int] | None) -> bool:
-    if isinstance(identity, _PublishedSymlinkIdentity):
-        return False  # a link has no open handle that could tell
     descriptor = getattr(identity, "_descriptor", None)
     try:
         return descriptor is None or os.fstat(descriptor).st_nlink == 0
@@ -400,10 +398,10 @@ def save_unrestored(root: Path, failures: list[Path], *entries: Sequence[tuple[A
         if path not in failures or content is None:
             continue
         if isinstance(content, SymlinkPayload):
-            if not path.is_symlink() or os.readlink(path) != content.target:
+            if not is_same_content(path, content):
                 notes.append(f" {path} was a link to {content.target}.")
             continue
-        if path.is_file() and is_same_content(path, content):
+        if is_same_content(path, content):
             continue
         note = f" The content of {path} could not be saved."
         for folder in (path.parent, root):
@@ -432,9 +430,11 @@ def _write_for_this_user(root: Path, path: Path, content: bytes) -> None:
         windows_publication.write_private_bytes_atomic(path, content, restrict_to_sid=sid)
 
 
-def is_same_content(path: Path, content: bytes) -> bool:
+def is_same_content(path: Path, content: PriorContent) -> bool:
     try:
-        return path.read_bytes() == content
+        if isinstance(content, SymlinkPayload):
+            return os.readlink(path) == content.target
+        return path.is_file() and path.read_bytes() == content
     except OSError:
         return False
 
@@ -443,15 +443,20 @@ def remove_empty_directories(
     root: Path, directories: list[Path], overwrites: Sequence[tuple[Any, ...]]
 ) -> None:
     """Remove the folders an undo made. Windows keeps a folder while a handle below it is open."""
-    for _, _, _, _, identities, _ in overwrites:
+    for *_, identities, _state in overwrites:
         if _is_deleted(identities[0]):
             close_published_identity(identities[0])
     for directory in directories:
         try:
-            if directory.is_dir() and not any(directory.iterdir()):
-                rmdir_confined(root, directory)
+            if not directory.is_dir() or any(directory.iterdir()):
+                continue
+            rmdir_confined(root, directory)
         except OSError:
             continue  # an empty folder is harmless and must not hide how the undo ended
+        for path, *_, identities, state in overwrites:
+            if path.parent == directory and _is_deleted(identities[0]):  # nothing left to do
+                close_published_identity(identities[0])
+                identities[0], state[0] = None, False
 
 
 def check_restore_target(
@@ -828,9 +833,6 @@ def _rollback_overwrite(
                 allow_symlink=isinstance(prior_content, SymlinkPayload),
             )
         return
-    if prior_content is None and not path.parent.is_dir() and _is_deleted(expected_file_identity):
-        close_published_identity(expected_file_identity)
-        return  # an earlier, interrupted rollback already removed the folder the undo made
     validate_confined_parent_prefix(root, path)
     if dir_identity(path.parent) != parent_identity:
         raise OSError("checkpoint restore target parent changed")
