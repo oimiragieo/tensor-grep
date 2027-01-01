@@ -58,6 +58,7 @@ class DiffHunks(dict[Path, list[tuple[int, int]]]):
     new_oids: dict[Path, str]
     old_oids: dict[Path, str]
     symlink_paths: set[Path]
+    deleted_symlinks: set[Path]
     removed_lines: dict[Path, dict[int, str]]
 
     def __init__(self) -> None:
@@ -69,6 +70,7 @@ class DiffHunks(dict[Path, list[tuple[int, int]]]):
         self.new_oids = {}
         self.old_oids = {}
         self.symlink_paths = set()
+        self.deleted_symlinks = set()
         self.removed_lines = {}
 
     def note_body_line(self, path: Path, line: str, old_line: int) -> int:

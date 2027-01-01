@@ -295,6 +295,19 @@ def test_a_deleted_symlink_is_disclosed(project: Path) -> None:
     assert payload["downgrade_reasons"] == ["deleted_files_symbols_not_analyzed"]
 
 
+def test_a_link_replaced_by_a_real_file_is_still_analysed(project: Path) -> None:
+    oid = subprocess.run(
+        ["git", "hash-object", "-w", "lib.py"], cwd=project, check=True, capture_output=True
+    ).stdout.decode()
+    _git(project, "update-index", "--add", "--cacheinfo", f"120000,{oid.strip()},link.py")
+    _git(project, "commit", "-qm", "l")
+    (project / "link.py").write_text("def real(x):\n    return x\n", encoding="utf-8")
+    _git(project, "rm", "-q", "--cached", "link.py")
+    _git(project, "add", "link.py")
+    payload = diff_impact.build_diff_blast_radius(root=project, staged=True)
+    assert "real" in [s["name"] for s in payload["changed_symbols"]]
+
+
 def test_a_deleted_file_in_an_unknown_language_is_disclosed(project: Path) -> None:
     _commit_files(project, {"lib.rb": "def pay(x)\n  x\nend\n"})
     (project / "lib.rb").unlink()

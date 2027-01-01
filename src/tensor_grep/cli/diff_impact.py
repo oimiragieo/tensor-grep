@@ -445,6 +445,8 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
         if is_deleted and deleted_path is not None:
             result.setdefault(deleted_path, [])
             result.deleted_paths.add(deleted_path)
+            if is_symlink:
+                result.deleted_symlinks.add(deleted_path)
         elif dest is not None and (is_added or mode_changed):
             result.setdefault(dest, [])
         if is_submodule and dest is not None:
@@ -460,7 +462,7 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
         if old_oid and old_dest is not None and not set(old_oid) <= {"0"}:
             result.old_oids[old_dest] = old_oid
         # the NEW side is a symlink (mode 120000): the described content is its link TEXT
-        if is_symlink and oid_dest is not None:
+        if is_symlink and oid_dest is not None and not is_deleted:
             result.symlink_paths.add(oid_dest)
 
     # Split on literal LF only: str.splitlines() also breaks on U+2028/U+0085/U+000B/U+000C and
@@ -537,6 +539,7 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
             # place the path appears. Recorded at flush time from this per-file state.
             is_deleted = True
             is_submodule = is_submodule or line.endswith(" 160000")
+            is_symlink = line.endswith(" 120000")
             continue
 
         if in_header and line.startswith("--- "):
@@ -1210,6 +1213,7 @@ def build_diff_blast_radius(
         changed_symbols = changed_symbols + removed
         repo_m = with_old_definitions(repo_m, removed, root)
     symlinks: set[Path] = getattr(changed_files_with_lines, "symlink_paths", set())
+    symlinks = symlinks | getattr(changed_files_with_lines, "deleted_symlinks", set())
     if any(p in symlinks or lang_registry.spec_for_path(p) is None for p in deleted_paths):
         downgrade_reasons.append("deleted_files_symbols_not_analyzed")
     elif old_side_problem:
