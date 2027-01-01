@@ -318,8 +318,12 @@ def _detect_columns_read(conn: Any, query: str) -> set[tuple[str, str]]:
     return read
 
 
-def _signatures(records: list[tuple[Any, ...]]) -> list[str | None]:
-    """The first line of each symbol row's definition."""
+def _signatures(
+    records: list[tuple[Any, ...]], deadline_monotonic: float, deadline_hit: Any
+) -> list[str | None]:
+    """The first line of each symbol row's definition; None for files not read by the deadline."""
+    import time
+
     from tensor_grep.cli import lang_registry
     from tensor_grep.cli.repo_map import _read_source_text_cached
 
@@ -327,6 +331,10 @@ def _signatures(records: list[tuple[Any, ...]]) -> list[str | None]:
     found: list[str | None] = []
     for file, _, _, line, *_ in records:
         if file not in lines_of:
+            if time.monotonic() >= deadline_monotonic:
+                deadline_hit.hit = True
+                found.append(None)
+                continue
             try:
                 source = _read_source_text_cached(file)
             except OSError:
@@ -946,14 +954,19 @@ def sql_command(
         # imports incompleteness is reported ONLY when the pass actually ran.
         columns_read = _detect_columns_read(conn, query)
         imports_referenced = any(table == "imports" for table, _ in columns_read)
+        symbols_deadline = SimpleNamespace(hit=False)
         if ("symbols", "signature") in columns_read:
             conn.executemany(
                 "UPDATE symbols SET signature = ? WHERE rowid = ?",
-                ((text, row) for row, text in enumerate(_signatures(symbol_records), 1)),
+                (
+                    (text, row)
+                    for row, text in enumerate(
+                        _signatures(symbol_records, deadline_monotonic, symbols_deadline), 1
+                    )
+                ),
             )
             conn.commit()
         symbol_gaps: list[dict[str, Any]] = []
-        symbols_deadline = SimpleNamespace(hit=False)
         if any(table == "symbols" for table, _ in columns_read):
             files = [
                 Path(file) for file in [*repo_map.get("files", []), *repo_map.get("tests", [])]

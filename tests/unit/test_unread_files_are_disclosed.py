@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -87,6 +89,23 @@ def test_a_utf16_file_is_named_apart_from_other_encodings(project: Path, encodin
     assert ["wide.ts"] in [gap["files_sample"] for gap in payload["resolution_gaps"]]
 
 
+def test_a_utf16_file_with_few_ascii_characters_is_recognised(project: Path) -> None:
+    source = "// " + "\u6f22" * 100 + "\nfunction wide() {}\n"
+    (project / "wide.ts").write_bytes(source.encode("utf-16"))
+    assert _sql(project, "SELECT symbol FROM symbols")[0] == 2
+
+
+def test_building_signatures_stops_at_the_scan_deadline(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = sql_query._signatures
+    monkeypatch.setattr(sql_query, "_signatures", lambda records, _, hit: real(records, 0.0, hit))
+    code, payload = _sql(project, "SELECT symbol, signature FROM symbols ORDER BY line")
+    assert code == 2
+    assert payload["incomplete_reason"] == ["symbols_deadline"]
+    assert [row["signature"] for row in payload["rows"]] == [None, None]
+
+
 def test_a_stray_nul_is_not_called_utf16(project: Path) -> None:
     source = "// caf\u00e9 \0\nfunction note() {}\n"
     (project / "n.js").write_bytes(source.encode("latin-1"))
@@ -127,7 +146,9 @@ def test_signatures_of_a_long_line_are_cut_once(tmp_path: Path) -> None:
     (tmp_path / "min.js").write_text(line, encoding="utf-8")
     records = [(str(tmp_path / "min.js"), "f", "function", 1, 1, "javascript", None)] * 50_000
     start = time.perf_counter()
-    assert set(sql_query._signatures(records)) == {line.strip()[:200]}
+    assert set(sql_query._signatures(records, math.inf, SimpleNamespace(hit=False))) == {
+        line.strip()[:200]
+    }
     assert time.perf_counter() - start < 3  # copying the line for every symbol takes over 10 s
 
 
@@ -143,7 +164,7 @@ def test_the_signature_column_holds_the_defining_line(project: Path) -> None:
 def test_a_query_without_signatures_reads_no_source(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(records: Any) -> Any:
+    def refuse(*_: Any) -> Any:
         raise AssertionError("signatures were built although the query does not read them")
 
     monkeypatch.setattr(sql_query, "_signatures", refuse)

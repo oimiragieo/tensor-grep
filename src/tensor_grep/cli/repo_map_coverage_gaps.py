@@ -16,6 +16,7 @@ builders take their `repo_map` helpers through a function-local import.
 
 from __future__ import annotations
 
+import codecs
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -356,9 +357,11 @@ def _classify_uncached(
             # A VALID UTF-8 file may legitimately contain a literal U+FFFD, so confirm with a
             # strict decode (only for files that already contain one -- rare).
             try:
-                read_content_bytes(current).decode("utf-8-sig")
+                data = read_content_bytes(current)
+                data.decode("utf-8-sig")
             except UnicodeDecodeError:
-                record("lossy-decode", language, current)
+                utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+                record("utf-16" if utf16 else "lossy-decode", language, current)
             except OSError:
                 record("unreadable", language, current)
     return buckets
