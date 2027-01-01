@@ -114,10 +114,114 @@ def test_a_removed_function_whose_name_stays_in_a_comment(project: Path) -> None
     assert _removed(diff_impact.build_diff_blast_radius(root=project)) == ["pay"]
 
 
-def test_a_removed_constant_is_disclosed(project: Path) -> None:
+@pytest.mark.parametrize("note", ["    # was: pay\n", '    """Replaces pay."""\n'])
+def test_a_rename_that_mentions_the_old_name(project: Path, note: str) -> None:
+    (project / "lib.py").write_text(
+        f"{_KEEP}\n\ndef pay2(x):\n{note}    return x\n", encoding="utf-8"
+    )
+    payload = diff_impact.build_diff_blast_radius(root=project)
+    assert _removed(payload) == ["pay"]
+    assert payload["caller_count"] == 6
+
+
+@pytest.mark.parametrize("side", ["staged", "range"])
+def test_the_working_tree_does_not_hide_a_removal(project: Path, side: str) -> None:
+    lib = project / "lib.py"
+    before = lib.read_text(encoding="utf-8")
+    lib.write_text(_KEEP + "# pay was here\n", encoding="utf-8")
+    _git(project, "add", "-u")
+    if side == "range":
+        _git(project, "commit", "-qm", "r")
+    lib.write_text(before, encoding="utf-8")
+    payload = diff_impact.build_diff_blast_radius(
+        root=project, staged=side == "staged", ref="HEAD~1..HEAD" if side == "range" else None
+    )
+    assert _removed(payload) == ["pay"]
+    assert payload["caller_count"] == 6
+
+
+@pytest.mark.parametrize("used", [True, False])
+def test_a_removed_constant(project: Path, used: bool) -> None:
     lib = project / "lib.py"
     lib.write_text("RATE = 3\n" + lib.read_text(encoding="utf-8"), encoding="utf-8")
+    if used:
+        (project / "use0.py").write_text(
+            "from lib import RATE\n\n\ndef cost():\n    return RATE * 2\n", encoding="utf-8"
+        )
     _git(project, "commit", "-qam", "c")
     lib.write_text(_KEEP + _PAY, encoding="utf-8")
     payload = diff_impact.build_diff_blast_radius(root=project)
-    assert "removed_symbols_not_analyzed" in payload["downgrade_reasons"]
+    assert _removed(payload) == ["RATE"]
+    assert bool(payload["caller_count"]) is used
+    assert payload["downgrade_reasons"] == []
+    if not used:
+        assert payload["risk_tier"] in {"low", "medium"}
+
+
+def test_deleting_unused_code_and_a_text_file_is_not_critical(project: Path) -> None:
+    (project / "old.py").write_text("LIMIT = 3\n\n\ndef zz():\n    return LIMIT\n", "utf-8")
+    (project / "README.md").write_text("old\n", encoding="utf-8")
+    _git(project, "add", "--", "old.py", "README.md")
+    _git(project, "commit", "-qm", "o")
+    (project / "old.py").unlink()
+    (project / "README.md").unlink()
+    payload = diff_impact.build_diff_blast_radius(root=project)
+    assert sorted(_removed(payload)) == ["LIMIT", "zz"]
+    assert payload["risk_tier"] == "low"
+    assert payload["downgrade_reasons"] == []
+
+
+def test_a_script_with_its_own_main_does_not_use_the_deleted_one(project: Path) -> None:
+    for name in ("one.py", "two.py", "three.py"):
+        (project / name).write_text("def main():\n    return 1\n\n\nmain()\n", encoding="utf-8")
+    _git(project, "add", "--", "one.py", "two.py", "three.py")
+    _git(project, "commit", "-qm", "s")
+    (project / "one.py").unlink()
+    payload = diff_impact.build_diff_blast_radius(root=project)
+    assert payload["caller_count"] == 0
+    assert payload["risk_tier"] == "low"
+
+
+def test_a_caller_with_a_method_of_the_same_name_counts(project: Path) -> None:
+    for i in range(6):
+        (project / f"use{i}.py").write_text(
+            "from lib import pay\n\n\nclass Order:\n    def pay(self):\n        return pay(1)\n",
+            encoding="utf-8",
+        )
+    _git(project, "commit", "-qam", "m")
+    (project / "lib.py").write_text(_KEEP, encoding="utf-8")
+    assert diff_impact.build_diff_blast_radius(root=project)["caller_count"] >= 6
+
+
+def test_unused_removed_functions_are_not_searched_one_by_one(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = "".join(f"def gone_{i}():\n    return 1\n\n\n" for i in range(50))
+    (project / "big.py").write_text(body, encoding="utf-8")
+    _git(project, "add", "--", "big.py")
+    _git(project, "commit", "-qm", "b")
+    (project / "big.py").unlink()
+    (project / "lib.py").write_text(_KEEP, encoding="utf-8")
+    searched: list[str] = []
+    real = diff_impact.build_symbol_blast_radius_from_map
+    monkeypatch.setattr(
+        diff_impact,
+        "build_symbol_blast_radius_from_map",
+        lambda m, name, **k: searched.append(name) or real(m, name, **k),
+    )
+    payload = diff_impact.build_diff_blast_radius(root=project)
+    assert len(_removed(payload)) == 51
+    assert set(searched) == {"keep", "pay"}  # `keep` is next to the removed lines
+
+
+def test_a_deadline_while_reading_the_old_version_is_partial(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def late(*_: Any) -> bytes:
+        raise diff_impact._BlobDeadline
+
+    (project / "lib.py").unlink()
+    monkeypatch.setattr(diff_impact, "_read_blob", late)
+    payload = diff_impact.build_diff_blast_radius(root=project)
+    assert payload["partial"] is True
+    assert "deadline_exceeded" in payload["downgrade_reasons"]

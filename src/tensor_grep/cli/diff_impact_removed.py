@@ -3,12 +3,41 @@
 from __future__ import annotations
 
 import re
+import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli import lang_registry, repo_map
 
 _NAME_RE = re.compile(r"[^\W\d]\w*")
+
+
+def _hunk_new_range(match: re.Match[str]) -> tuple[int, int]:
+    """The new-side changed line range of a parsed hunk header (shared by parser and validator)."""
+    start = int(match.group("new_start"))
+    count_str = match.group("new_count")
+    count = int(count_str) if count_str is not None else 1
+    if count == 0:
+        # Pure deletion at line `start`, changed point is line start
+        line_start = max(1, start)
+        return line_start, line_start
+    return start, start + count - 1
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sort and merge adjacent or overlapping inclusive ranges."""
+    if not ranges:
+        return []
+    ordered = sorted(ranges)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for r_start, r_end in ordered[1:]:
+        last_start, last_end = merged[-1]
+        if r_start <= last_end + 1:
+            merged[-1] = (last_start, max(last_end, r_end))
+        else:
+            merged.append((r_start, r_end))
+    return merged
 
 
 class DiffHunks(dict[Path, list[tuple[int, int]]]):
@@ -29,7 +58,6 @@ class DiffHunks(dict[Path, list[tuple[int, int]]]):
     old_oids: dict[Path, str]
     symlink_paths: set[Path]
     removed_lines: dict[Path, dict[int, str]]
-    added_names: dict[Path, set[str]]
 
     def __init__(self) -> None:
         super().__init__()
@@ -41,27 +69,27 @@ class DiffHunks(dict[Path, list[tuple[int, int]]]):
         self.old_oids = {}
         self.symlink_paths = set()
         self.removed_lines = {}
-        self.added_names = {}
 
     def note_body_line(self, path: Path, line: str, old_line: int) -> int:
         """Record one line of a hunk; returns the old-side number of the next line."""
-        if line.startswith("-"):
+        if line.startswith("-") and path.suffix.lower() in lang_registry.graph_suffixes():
             self.removed_lines.setdefault(path, {})[old_line] = line[1:]
-        elif line.startswith("+"):
-            self.added_names.setdefault(path, set()).update(_NAME_RE.findall(line))
         return old_line + line.startswith(("-", " "))
 
 
-def _is_gone(
-    symbol: dict[str, Any], removed_lines: dict[int, str], added: set[str], still_there: set[str]
-) -> bool:
-    """Whether the diff removes this old definition, not just a line inside it."""
+def _may_remove_a_definition(text: str) -> bool:
+    """False for a line such as `return 1`, so that the most common edit costs no git process."""
+    return not set(_NAME_RE.findall(text)) <= {"return"}
+
+
+def _is_removed_here(symbol: dict[str, Any], removed_lines: dict[int, str]) -> bool:
+    """Whether a removed line inside the old definition holds its name."""
     names = set(_NAME_RE.findall(symbol["name"]))
     start = int(symbol.get("start_line", symbol.get("line", 1)))
     end = int(symbol.get("end_line", start))
-    return (symbol["name"] not in still_there or not names <= added) and any(
-        start <= number <= end and names <= set(_NAME_RE.findall(text))
-        for number, text in removed_lines.items()
+    return any(
+        names <= set(_NAME_RE.findall(removed_lines.get(number, "")))
+        for number in range(start, end + 1)
     )
 
 
@@ -72,60 +100,98 @@ def removed_symbols(
     root: Path,
     content_mode: str,
     deadline_monotonic: float | None,
-) -> tuple[list[dict[str, Any]], bool]:
-    """Functions and classes the diff removes, and whether every removed definition is known.
-
-    The old version of a file is read only when its removed lines hold a name that its added lines
-    do not, so an ordinary edit costs no git process."""
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Definitions the diff removes, and why some may be missing (`unread`, `deadline` or None)."""
     from tensor_grep.cli import diff_impact as _di
 
     if not isinstance(changed, DiffHunks) or content_mode == "unverified":
-        return [], not getattr(changed, "deleted_paths", None)
-    complete = changed.deleted_paths <= changed.old_oids.keys()
+        return [], "unread" if getattr(changed, "deleted_paths", None) else None
     skip = changed.submodule_changed_files | changed.binary_files | changed.symlink_paths
-    to_read: list[Path] = []
-    for path in changed.old_oids:
-        if path in skip or lang_registry.spec_for_path(path) is None:
-            complete = complete and path not in changed.deleted_paths
-        elif any(
-            not changed.added_names.get(path, set()).issuperset(_NAME_RE.findall(text))
-            for text in changed.removed_lines.get(path, {}).values()
-        ):
-            to_read.append(path)
+    to_read = {
+        path: lines
+        for path, lines in changed.removed_lines.items()
+        if path not in skip and any(map(_may_remove_a_definition, lines.values()))
+    }
     if not to_read:
-        return [], complete
-    there: dict[str, set[str]] = {}
+        return [], None
+    there: dict[str, Counter[str]] = {}
     for symbol in repo_map_payload["symbols"]:
-        there.setdefault(str(symbol["file"]), set()).add(symbol["name"])
+        there.setdefault(str(symbol["file"]), Counter())[symbol["name"]] += 1
     known = {(symbol["file"], symbol["name"]) for symbol in changed_symbols}
     removed: list[dict[str, Any]] = []
+    problem: str | None = None
     unreadable: tuple[type[BaseException], ...] = (
         _di._BlobOverCap,
-        _di._BlobDeadline,
         _di._BlobUnavailable,
+        KeyError,
         *_di._extraction_errors(),
     )
+
+    def definitions(path: Path, oid: str) -> list[dict[str, Any]]:
+        data = _di._read_blob(root, oid, repo_map._max_parse_bytes())
+        return _di._symbols_from_bytes(data, path.suffix)
+
     with _di._content_sessions(root, deadline_monotonic):
-        for path in to_read:
+        for path, lines in to_read.items():
             try:
-                data = _di._read_blob(root, changed.old_oids[path], repo_map._max_parse_bytes())
-                old = _di._symbols_from_bytes(data, path.suffix)
-            except unreadable:
-                complete = False
-                continue
-            for symbol in old:
-                if (path.as_posix(), symbol["name"]) in known or not _is_gone(
-                    symbol,
-                    changed.removed_lines[path],
-                    changed.added_names.get(path, set()),
-                    there.get(str(root / path), set()),
-                ):
-                    continue
-                if symbol.get("kind") == "constant":
-                    complete = False  # shortcut: uses of a removed constant are not looked up
+                old = definitions(path, changed.old_oids[path])
+                if path in changed.deleted_paths:
+                    new: Counter[str] = Counter()
+                elif content_mode == "blob":  # the working tree can differ from the new version
+                    new = Counter(s["name"] for s in definitions(path, changed.new_oids[path]))
                 else:
-                    removed.append({**symbol, "file": path.as_posix(), "removed": True})
-    return removed, complete
+                    new = there.get(str(root / path), Counter())
+            except _di._BlobDeadline:
+                return removed, "deadline"
+            except unreadable:
+                problem = "unread"
+                continue
+            count = Counter(symbol["name"] for symbol in old)
+            removed.extend(
+                {**symbol, "file": path.as_posix(), "removed": True}
+                for symbol in old
+                if count[symbol["name"]] > new[symbol["name"]]
+                and (path.as_posix(), symbol["name"]) not in known
+                and _is_removed_here(symbol, lines)
+            )
+    return removed, problem
+
+
+def used_elsewhere(
+    removed: list[dict[str, Any]],
+    repo_map_payload: dict[str, Any],
+    deadline_monotonic: float | None,
+) -> list[dict[str, Any]]:
+    """The removed symbols whose name occurs in a file that may mean them.
+
+    One pass over the files, so that deleting hundreds of unused functions needs no search for each.
+    A file with its own definition of the name (every script has a `main`) counts only if it also
+    names the module that lost it."""
+    wanted = {symbol["name"]: set(_NAME_RE.findall(symbol["name"])) for symbol in removed}
+    modules: dict[str, set[str]] = {}
+    for symbol in removed:
+        path = Path(symbol["file"])
+        modules.setdefault(symbol["name"], set()).update({path.stem, path.parent.name} - {""})
+    own = {(str(symbol["file"]), symbol["name"]) for symbol in repo_map_payload["symbols"]}
+    used: set[str] = set()
+    for file in [*repo_map_payload["files"], *repo_map_payload["tests"]]:
+        if len(used) == len(wanted):
+            break
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return removed
+        try:
+            if Path(file).stat().st_size > repo_map._SYMBOL_LITERAL_SEED_MAX_BYTES:
+                return removed
+            text = repo_map._read_source_cached(str(file)).decode("utf-8", "replace")
+        except OSError:
+            return removed
+        names = set(_NAME_RE.findall(text))
+        used.update(
+            name
+            for name, parts in wanted.items()
+            if parts <= names and ((str(file), name) not in own or modules[name] & names)
+        )
+    return [symbol for symbol in removed if symbol["name"] in used]
 
 
 def with_old_definitions(

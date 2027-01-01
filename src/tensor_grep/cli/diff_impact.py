@@ -41,7 +41,10 @@ from tensor_grep.cli.diff_impact_payload import (
 from tensor_grep.cli.diff_impact_refs import _test_reference_evidence
 from tensor_grep.cli.diff_impact_removed import (
     DiffHunks,
+    _hunk_new_range,
+    _merge_ranges,
     removed_symbols,
+    used_elsewhere,
     with_old_definitions,
 )
 from tensor_grep.cli.repo_map import (
@@ -96,33 +99,6 @@ def _validate_ref(ref: str) -> str:
     if not ref or ref.startswith("-") or any(c in ref for c in "\x00\n\r"):
         raise DiffError("invalid_ref", f"invalid git ref: {ref!r}")
     return ref
-
-
-def _hunk_new_range(match: re.Match[str]) -> tuple[int, int]:
-    """The new-side changed line range of a parsed hunk header (shared by parser and validator)."""
-    start = int(match.group("new_start"))
-    count_str = match.group("new_count")
-    count = int(count_str) if count_str is not None else 1
-    if count == 0:
-        # Pure deletion at line `start`, changed point is line start
-        line_start = max(1, start)
-        return line_start, line_start
-    return start, start + count - 1
-
-
-def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Sort and merge adjacent or overlapping inclusive ranges."""
-    if not ranges:
-        return []
-    ordered = sorted(ranges)
-    merged: list[tuple[int, int]] = [ordered[0]]
-    for r_start, r_end in ordered[1:]:
-        last_start, last_end = merged[-1]
-        if r_start <= last_end + 1:
-            merged[-1] = (last_start, max(last_end, r_end))
-        else:
-            merged.append((r_start, r_end))
-    return merged
 
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -1219,7 +1195,7 @@ def build_diff_blast_radius(
         downgrade_reasons.append("repo_map_scan_incomplete")
         partial_reasons.append("repo_map_scan_incomplete")
 
-    removed, old_side_read = removed_symbols(
+    removed, old_side_problem = removed_symbols(
         changed_files_with_lines,
         changed_symbols,
         repo_m,
@@ -1227,24 +1203,28 @@ def build_diff_blast_radius(
         _content_mode(ref, staged, from_git=diff_text is None),
         deadline_monotonic,
     )
+    scanned_map = repo_m
+    to_look_up = changed_symbols
     if removed:
-        changed_symbols += removed
+        to_look_up = changed_symbols + used_elsewhere(removed, repo_m, deadline_monotonic)
+        changed_symbols = changed_symbols + removed
         repo_m = with_old_definitions(repo_m, removed, root)
-    if not old_side_read:
-        downgrade_reasons.append(
-            "deleted_files_symbols_not_analyzed"
-            if deleted_files
-            else "removed_symbols_not_analyzed"
-        )
+    if old_side_problem:
+        kind = "deleted_files" if deleted_files else "removed"
+        downgrade_reasons.append(f"{kind}_symbols_not_analyzed")
+    if old_side_problem == "deadline":
+        partial = True
+        downgrade_reasons.append("deadline_exceeded")
+        partial_reasons.append("deadline_exceeded")
 
     union_callers: list[dict[str, Any]] = []
     seen_callers: set[tuple[str, str, int]] = set()
 
     union_affected_files: set[str] = {_normalize_impact_path(f, root) for f in changed_files}
     union_tests: set[str] = set()
-    per_symbol_scores: list[float] = []
-    cap_paths_analyzed = old_side_read and not (
-        not_analyzed_paths or binary_files or submodule_changed_files
+    per_symbol_scores: list[float] = [0.0] * (len(changed_symbols) - len(to_look_up))
+    cap_paths_analyzed = not (
+        old_side_problem or not_analyzed_paths or binary_files or submodule_changed_files
     )
     symbol_evidence_complete = bool(changed_symbols) and cap_paths_analyzed
     all_changed_symbols_uncalled = bool(changed_symbols)
@@ -1255,7 +1235,7 @@ def build_diff_blast_radius(
     constant_resolution_incomplete = False
     resolution_gaps_count = 0
 
-    for sym in changed_symbols:
+    for sym in to_look_up:
         symbol_name = str(sym.get("name", ""))
         if not symbol_name:
             symbol_evidence_complete = False
@@ -1393,7 +1373,7 @@ def build_diff_blast_radius(
     if partial:
         reference_lookup_complete = False
     reference_lookup_complete, has_test_reference = collect_test_reference_evidence(
-        changed_symbols,
+        to_look_up,
         repo_m,
         _test_reference_evidence,
         deadline_monotonic=deadline_monotonic,
@@ -1421,7 +1401,7 @@ def build_diff_blast_radius(
     )
     from tensor_grep.cli.tdad_kg_ast import enrich_diff_impact_payload
 
-    return enrich_diff_impact_payload(payload, root=root, repo_map_payload=repo_m)
+    return enrich_diff_impact_payload(payload, root=root, repo_map_payload=scanned_map)
 
 
 def diff_impact_command(

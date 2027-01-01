@@ -863,7 +863,7 @@ def test_cli_diff_impact_exit_reason_incomplete(monkeypatch: Any) -> None:
 def _assert_deletion_reported(payload: dict[str, Any], name: str) -> None:
     assert name in payload["deleted_files"]
     assert name in payload["changed_files"]
-    assert "deleted_files_symbols_not_analyzed" in payload["downgrade_reasons"]
+    assert payload["downgrade_reasons"] == []  # not source: it held no symbols
 
 
 def test_real_repo_empty_file_deletion_is_a_change(tmp_path: Path) -> None:
