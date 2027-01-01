@@ -121,7 +121,7 @@ def _patch_managed_upgrade(monkeypatch, tmp_path, previous_version, latest_versi
                 activation_log=Path("activation.log"),
             ),
             0,
-            "If the version is unchanged, `tg doctor` shows why.",
+            "If the version stays unchanged, `tg doctor` lists a logged activation failure.",
         ),
     ],
     ids=["activated", "activation-pending"],

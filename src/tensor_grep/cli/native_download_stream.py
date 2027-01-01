@@ -15,6 +15,7 @@ from typing import Any, Protocol
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 _WORKER_CLEANUP_SECONDS = 0.5
 _STALL_SECONDS = 15.0  # no new bytes for this long: the connection hangs, start again
+_PROGRESS_CHECK_SECONDS = 1.0
 
 
 def _trusted_windows_directory() -> Path:
@@ -144,16 +145,19 @@ def download_to_open_file(
 def _wait_while_data_arrives(
     process: subprocess.Popen[bytes], descriptor: int, stop_at: float, label: str
 ) -> bytes:
-    size = os.fstat(descriptor).st_size
+    size, grew_at = os.fstat(descriptor).st_size, time.monotonic()
     while True:
         left = max(stop_at - time.monotonic(), 0.001)
         try:
-            return process.communicate(timeout=min(left, _STALL_SECONDS))[1]
+            return process.communicate(timeout=min(left, _PROGRESS_CHECK_SECONDS))[1]
         except subprocess.TimeoutExpired:
-            if time.monotonic() >= stop_at:
+            now = time.monotonic()
+            if now >= stop_at:
                 raise
             previous, size = size, os.fstat(descriptor).st_size
-            if size == previous:
+            if size != previous:
+                grew_at = now
+            elif now - grew_at >= _STALL_SECONDS:
                 raise _StalledDownload(f"{label} download stopped receiving data") from None
 
 

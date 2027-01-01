@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -553,3 +554,68 @@ def test_the_worker_writes_each_piece_as_it_arrives(
         server.server_close()
     assert output.read_bytes() == b"first halfother half"
     assert seen == [10]
+
+
+class _ScriptedWorkers:
+    """Workers on a controlled clock: each writes one byte at once, then hangs or finishes."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, finishing_run: int | None) -> None:
+        self.clock = 0.0
+        self.started_at: list[float] = []
+        self.reaped = 0
+        workers = self
+
+        class Worker:
+            def __init__(self, _command: list[str], *, stdout: int, **_kw: object) -> None:
+                workers.started_at.append(workers.clock)
+                self.stdout = stdout
+                self.finishes = len(workers.started_at) == finishing_run
+                self.wrote = self.killed = False
+                self.returncode = 0
+
+            def communicate(self, timeout: float) -> tuple[None, bytes]:
+                if self.killed:
+                    workers.reaped += 1
+                    return None, b""
+                if not self.wrote:
+                    os.write(self.stdout, b"x")
+                    self.wrote = True
+                if self.finishes:
+                    return None, b""
+                workers.clock += timeout
+                raise subprocess.TimeoutExpired("worker", timeout)
+
+            def kill(self) -> None:
+                self.killed = True
+
+        monkeypatch.setattr(
+            native_download_stream, "time", SimpleNamespace(monotonic=lambda: self.clock)
+        )
+        monkeypatch.setattr(native_download_stream.subprocess, "Popen", Worker)
+
+    def download(self) -> bytes:
+        return native_download_stream.download_bytes(
+            "https://example.invalid",
+            max_bytes=1024,
+            deadline=30.0,
+            label="fixture",
+            request_timeout=30.0,
+        )
+
+
+def test_a_download_that_hangs_after_its_first_bytes_is_retried_in_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workers = _ScriptedWorkers(monkeypatch, finishing_run=2)
+    assert workers.download() == b"x"
+    assert len(workers.started_at) == 2
+    assert 15.0 <= workers.started_at[1] <= 17.0
+
+
+def test_retries_do_not_extend_the_total_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    workers = _ScriptedWorkers(monkeypatch, finishing_run=None)
+    with pytest.raises(TimeoutError, match="fixture download exceeded its deadline"):
+        workers.download()
+    assert len(workers.started_at) == 2
+    assert workers.reaped == 2
+    assert workers.clock <= 30.0

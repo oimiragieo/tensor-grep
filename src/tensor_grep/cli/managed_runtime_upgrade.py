@@ -157,7 +157,8 @@ def try_managed_windows_upgrade(
     if staged.activation_pending:
         messages = [
             f"Verified tensor-grep {latest_version} staged; activation will follow after this command exits.",
-            "Run `tg --version` in about a minute. If the version is unchanged, `tg doctor` shows why.",
+            "Run `tg --version` in about a minute; a busy computer can need longer.",
+            "If the version stays unchanged, `tg doctor` lists a logged activation failure.",
         ]
         root = str((daemon_snapshot or {}).get("root") or "").strip()
         if root:
