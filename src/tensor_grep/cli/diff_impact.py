@@ -39,6 +39,11 @@ from tensor_grep.cli.diff_impact_payload import (
     _normalize_impact_path,
 )
 from tensor_grep.cli.diff_impact_refs import _test_reference_evidence
+from tensor_grep.cli.diff_impact_removed import (
+    DiffHunks,
+    removed_symbols,
+    with_old_definitions,
+)
 from tensor_grep.cli.repo_map import (
     _deadline_monotonic_from_seconds,
     _scan_did_not_finish,
@@ -190,33 +195,6 @@ def _diff_git_line_path(rest: str) -> Path | None:
     if a_path is None or a_path != b_path:
         return None
     return a_path
-
-
-class DiffHunks(dict[Path, list[tuple[int, int]]]):
-    """Parsed diff ranges per file, plus explicit identity sets for rangeless entries.
-
-    A plain dict subclass so existing callers and equality checks keep working. Several kinds of
-    entry have an empty range list, so "no ranges" never means "deleted": identity is explicit.
-    `deleted_paths` comes only from `deleted file mode`; `binary_files` from `Binary files ...
-    differ` outside a deletion; `mode_changed_files` from `old mode`/`new mode`; `submodule_changed_files` from a 160000
-    (gitlink) mode, whose `Subproject commit` hunk is not source and carries no ranges.
-    """
-
-    binary_files: set[Path]
-    deleted_paths: set[Path]
-    mode_changed_files: set[Path]
-    submodule_changed_files: set[Path]
-    new_oids: dict[Path, str]
-    symlink_paths: set[Path]
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.binary_files = set()
-        self.deleted_paths = set()
-        self.mode_changed_files = set()
-        self.submodule_changed_files = set()
-        self.new_oids = {}
-        self.symlink_paths = set()
 
 
 _INDEX_LINE_RE = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)( [0-7]{6})?$")
@@ -475,11 +453,14 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
     mode_changed = False
     is_submodule = False
     new_oid: str | None = None
+    old_oid: str | None = None
     is_symlink = False
     current_file: Path | None = None
     old_path: Path | None = None
     in_header = False
     header_path: Path | None = None
+    body_path: Path | None = None
+    old_line = 0
 
     def flush_header_only_entry() -> None:
         # Header-only entries (no ---/+++/@@ lines) carry their change in the header flags.
@@ -499,6 +480,9 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
         oid_dest = current_file or dest
         if new_oid and oid_dest is not None and not set(new_oid) <= {"0"}:
             result.new_oids[oid_dest] = new_oid
+        old_dest = oid_dest or deleted_path
+        if old_oid and old_dest is not None and not set(old_oid) <= {"0"}:
+            result.old_oids[old_dest] = old_oid
         # the NEW side is a symlink (mode 120000): the described content is its link TEXT
         if is_symlink and oid_dest is not None:
             result.symlink_paths.add(oid_dest)
@@ -526,8 +510,9 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
             is_added = False
             mode_changed = False
             is_submodule = False
-            new_oid = None
+            new_oid = old_oid = None
             is_symlink = False
+            body_path = None
             continue
 
         if in_header and _GITLINK_INDEX_RE.match(line):
@@ -535,7 +520,7 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
             continue
 
         if in_header and (index_match := _INDEX_LINE_RE.match(line)):
-            new_oid = index_match.group(2)
+            old_oid, new_oid = index_match.group(1, 2)
             is_symlink = is_symlink or (index_match.group(3) or "").strip() == "120000"
             continue
 
@@ -596,11 +581,14 @@ def parse_git_diff_hunks(diff_text: str) -> DiffHunks:
             # Council round 5: ANY hunk line ends header state; headers never follow a hunk, so
             # removed lines rendered as "--- x" / "+++ y" in a body are never parsed as paths.
             in_header = False
-            if current_file is None:
-                continue
+            body_path = current_file or old_path
             match = _DIFF_HUNK_RE.match(line)
             if match:
-                result.setdefault(current_file, []).append(_hunk_new_range(match))
+                old_line = int(match.group("old_start"))
+                if current_file is not None:
+                    result.setdefault(current_file, []).append(_hunk_new_range(match))
+        elif body_path is not None and not in_header:
+            old_line = result.note_body_line(body_path, line, old_line)
 
     flush_header_only_entry()
 
@@ -1214,8 +1202,6 @@ def build_diff_blast_radius(
         downgrade_reasons.append("submodule_changes_not_analyzed")
     if binary_files:
         downgrade_reasons.append("binary_files_not_analyzed")
-    if deleted_files:
-        downgrade_reasons.append("deleted_files_symbols_not_analyzed")
 
     # If no files or symbols changed
     if not changed_files:
@@ -1233,14 +1219,32 @@ def build_diff_blast_radius(
         downgrade_reasons.append("repo_map_scan_incomplete")
         partial_reasons.append("repo_map_scan_incomplete")
 
+    removed, old_side_read = removed_symbols(
+        changed_files_with_lines,
+        changed_symbols,
+        repo_m,
+        root,
+        _content_mode(ref, staged, from_git=diff_text is None),
+        deadline_monotonic,
+    )
+    if removed:
+        changed_symbols += removed
+        repo_m = with_old_definitions(repo_m, removed, root)
+    if not old_side_read:
+        downgrade_reasons.append(
+            "deleted_files_symbols_not_analyzed"
+            if deleted_files
+            else "removed_symbols_not_analyzed"
+        )
+
     union_callers: list[dict[str, Any]] = []
     seen_callers: set[tuple[str, str, int]] = set()
 
     union_affected_files: set[str] = {_normalize_impact_path(f, root) for f in changed_files}
     union_tests: set[str] = set()
     per_symbol_scores: list[float] = []
-    cap_paths_analyzed = not (
-        not_analyzed_paths or deleted_files or binary_files or submodule_changed_files
+    cap_paths_analyzed = old_side_read and not (
+        not_analyzed_paths or binary_files or submodule_changed_files
     )
     symbol_evidence_complete = bool(changed_symbols) and cap_paths_analyzed
     all_changed_symbols_uncalled = bool(changed_symbols)

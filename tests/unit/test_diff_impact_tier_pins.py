@@ -42,7 +42,7 @@ _CHANGED_TIERS = {
     ),
     "tests/unit/test_diff_impact_hardening.py::test_controls_ordinary_file_is_analyzed_and_deleted_file_keeps_its_handling#1": (
         "critical",
-        "critical",
+        "medium",
     ),
     "tests/unit/test_diff_impact_hardening.py::test_crlf_only_content_is_still_analysed#1": (
         "critical",
@@ -108,6 +108,43 @@ _CHANGED_TIERS = {
         "critical",
         "medium",
     ),
+    # The old function is replaced or deleted, and another part of the change is not analysed.
+    "tests/unit/test_diff_impact_hardening.py::test_staged_deleted_binary_and_submodule_paths_keep_their_handling#1": (
+        "medium",
+        "critical",
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_overwrite_during_extraction_analyses_the_diffs_true_content#1": (
+        "low",
+        "critical",
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule0]#1": (
+        "low",
+        "critical",
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule1]#1": (
+        "low",
+        "critical",
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule2]#1": (
+        "low",
+        "critical",
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_unstable_content_is_content_not_verified_and_stable_is_filter_transformed#1": (
+        "low",
+        "critical",
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_overwrite_after_the_snapshot_cannot_change_what_is_analysed#1": (
+        "low",
+        "critical",
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_file_edited_after_the_diff_was_taken_is_not_analysed#1": (
+        "low",
+        "critical",
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_snapshot_swapped_to_an_outside_symlink_with_identical_bytes_is_still_refused#1": (
+        "low",
+        "critical",
+    ),
 }
 # Top-level assignments previously produced no symbols (falling back to 0.05 * changed_files);
 # constant-aware extraction now emits a constant symbol with blast_radius_score 0.0.
@@ -123,6 +160,43 @@ _CHANGED_SCORES = {
     "tests/unit/test_diff_impact_hardening.py::test_uppercase_suffix_symbol_free_valid_file_stays_analyzed#1": (
         0.05,
         0.0,
+    ),
+    # A removed function now counts as a changed symbol.
+    "tests/unit/test_diff_impact_hardening.py::test_staged_deleted_binary_and_submodule_paths_keep_their_handling#1": (
+        0.15,
+        1.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_overwrite_during_extraction_analyses_the_diffs_true_content#1": (
+        0.0,
+        1.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule0]#1": (
+        0.05,
+        1.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule1]#1": (
+        0.05,
+        1.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule2]#1": (
+        0.05,
+        1.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_unstable_content_is_content_not_verified_and_stable_is_filter_transformed#1": (
+        0.05,
+        1.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_overwrite_after_the_snapshot_cannot_change_what_is_analysed#1": (
+        0.0,
+        1.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_file_edited_after_the_diff_was_taken_is_not_analysed#1": (
+        0.05,
+        1.0,
+    ),
+    "tests/unit/test_diff_impact_hardening.py::test_snapshot_swapped_to_an_outside_symlink_with_identical_bytes_is_still_refused#1": (
+        0.05,
+        1.0,
     ),
 }
 _CAPTURED: list[dict[str, Any]] = []
