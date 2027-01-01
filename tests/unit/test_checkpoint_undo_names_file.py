@@ -248,6 +248,17 @@ def test_only_the_folders_the_undo_made_are_removed(tmp_path: Path) -> None:
     assert sorted(path.name for path in tmp_path.iterdir()) == ["moved", "new"]
 
 
+def test_folders_made_twice_are_still_removed_deepest_first(tmp_path: Path) -> None:
+    made: dict[Path, tuple[int, int]] = {}
+    (tmp_path / "a").mkdir()
+    checkpoint_undo_io.make_parents(tmp_path / "a" / "deep", made)
+    (tmp_path / "a" / "deep").rmdir()
+    (tmp_path / "a").rmdir()
+    checkpoint_undo_io.make_parents(tmp_path / "a" / "deep", made)
+    checkpoint_undo_io.remove_empty_directories(tmp_path, made, [])
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_a_removed_folder_with_a_link_is_no_false_alarm(tmp_path: Path) -> None:
     folder = tmp_path / "made"
     folder.mkdir()

@@ -379,6 +379,7 @@ def make_parents(directory: Path, created: dict[Path, tuple[int, int]]) -> None:
             folder.mkdir()
         except FileExistsError:
             continue  # someone else made it meanwhile, so it is not ours to remove
+        created.pop(folder, None)  # made again after someone removed it: keep the order
         created[folder] = dir_identity(folder)
     directory.mkdir(parents=True, exist_ok=True)  # fails if something else is in the way
 
@@ -453,6 +454,8 @@ def remove_empty_directories(
             close_published_identity(identities[0])
     for directory, made in reversed(directories.items()):
         try:
+            # shortcut: Linux can give a new folder the number of a deleted one, so an empty
+            # folder of someone else can go; keep a directory handle open if that ever matters
             if dir_identity(directory) != made or any(directory.iterdir()):
                 continue
             rmdir_confined(root, directory)
