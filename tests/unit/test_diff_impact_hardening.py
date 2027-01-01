@@ -508,7 +508,7 @@ def test_controls_ordinary_file_is_analyzed_and_deleted_file_keeps_its_handling(
     _git(repo, "commit", "-qm", "g")
     (repo / "gone.py").unlink()
     payload = build_diff_blast_radius(root=repo)
-    assert {s["name"] for s in payload["changed_symbols"]} == {"run"}
+    assert {s["name"] for s in payload["changed_symbols"]} == {"run", "g"}
     assert payload["deleted_files"] == ["gone.py"]
     assert payload["not_analyzed_paths"] == []
     assert payload["partial"] is False
@@ -1024,6 +1024,11 @@ def test_cat_file_batch_reply_shapes_map_to_blob_unavailable(monkeypatch: Any) -
     assert di._parse_cat_file_reply(io.BytesIO(b"abc1234 blob 3\nabc\n"), 1000) == b"abc"
 
 
+def _new_side(payload: dict[str, Any]) -> list[str]:
+    """Changed symbols read from the new content (a removed one comes from the old git blob)."""
+    return [s["name"] for s in payload["changed_symbols"] if not s.get("removed")]
+
+
 def _expected_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     _init_repo(repo)
@@ -1045,7 +1050,7 @@ def test_worktree_extraction_reads_a_snapshot_never_a_second_open_of_the_repo_fi
 
     monkeypatch.setattr(di.lang_registry, "spec_for_path", spy)
     payload = build_diff_blast_radius(root=repo)
-    assert [s["name"] for s in payload["changed_symbols"]] == ["expected"]
+    assert _new_side(payload) == ["expected"]
     assert (repo / "app.py").resolve() not in seen[:1]  # the mapper's extraction used a temp copy
 
 
@@ -1066,7 +1071,7 @@ def test_overwrite_during_extraction_analyses_the_diffs_true_content(
     payload = build_diff_blast_radius(root=repo)
     assert fired == ["x"]
     # extraction ran on the bytes that were hashed (the snapshot), never on the new file content
-    assert [s["name"] for s in payload["changed_symbols"]] == ["expected"]
+    assert _new_side(payload) == ["expected"]
 
 
 def test_diff_argv_asks_for_full_object_ids(monkeypatch: Any) -> None:
@@ -1393,7 +1398,7 @@ def test_overwrite_after_the_snapshot_cannot_change_what_is_analysed(
 
     monkeypatch.setattr(di, "_symbols_from_bytes", overwrite_then_extract)
     payload = build_diff_blast_radius(root=repo)
-    assert [s["name"] for s in payload["changed_symbols"]] == ["expected"]  # S, never the new bytes
+    assert _new_side(payload) == ["expected"]  # S, never the new bytes
 
 
 def test_file_edited_after_the_diff_was_taken_is_not_analysed(
@@ -1674,7 +1679,7 @@ def test_snapshot_swapped_to_an_outside_symlink_with_identical_bytes_is_still_re
     assert payload["not_analyzed_paths"] == [
         {"path": "app.py", "reason": "path_changed_during_analysis"}
     ]
-    assert payload["changed_symbols"] == []
+    assert _new_side(payload) == []
 
 
 def test_normalize_impact_path_handles_dot_segments_case_and_escaping_symlink(

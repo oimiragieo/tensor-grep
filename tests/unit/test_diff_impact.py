@@ -801,9 +801,9 @@ def test_real_repo_spaces_nonascii_and_deleted(tmp_path: Path) -> None:
     (tmp_path / "lib.py").unlink()
     payload = build_diff_blast_radius(root=tmp_path)
     assert payload["changed_files"] == ["café.py", "lib.py", "sp ace.py"]
-    assert {s["name"] for s in payload["changed_symbols"]} == {"a", "b"}
+    assert {s["name"] for s in payload["changed_symbols"]} == {"a", "b", "helper"}
     assert payload["deleted_files"] == ["lib.py"]
-    assert "deleted_files_symbols_not_analyzed" in payload["downgrade_reasons"]
+    assert "deleted_files_symbols_not_analyzed" not in payload["downgrade_reasons"]
     assert payload["partial"] is False  # orchestrator decision: deletions do not force exit 2
 
 
@@ -874,7 +874,8 @@ def test_real_repo_empty_file_deletion_is_a_change(tmp_path: Path) -> None:
     _git(tmp_path, "commit", "-qm", "i")
     (tmp_path / "empty.py").unlink()
     payload = build_diff_blast_radius(root=tmp_path)
-    _assert_deletion_reported(payload, "empty.py")
+    assert payload["deleted_files"] == payload["changed_files"] == ["empty.py"]
+    assert payload["downgrade_reasons"] == []  # read from git: it held no symbols
 
 
 def test_real_repo_binary_file_deletion_is_a_change(tmp_path: Path) -> None:
