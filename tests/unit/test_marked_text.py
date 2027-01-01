@@ -9,7 +9,11 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from tensor_grep.backends.base import BackendExecutionError, PassthroughExecutionError
 from tensor_grep.cli.main import app
+from tensor_grep.cli.marked_text import search_decoded
+from tensor_grep.core.config import SearchConfig
+from tensor_grep.core.result import SearchResult
 
 TEXT = "héllo one\nother\nhéllo two\n"
 ENCODED = {
@@ -68,6 +72,71 @@ def test_utf16_without_a_mark_stays_binary(tmp_path: Path) -> None:
     path = tmp_path / "plain.txt"
     path.write_bytes(TEXT.encode("utf-16-le"))
     assert _search(path, "other").exit_code == 1
+
+
+def test_an_ast_search_keeps_a_file_with_a_utf8_mark(tmp_path: Path) -> None:
+    (tmp_path / "m.py").write_bytes(codecs.BOM_UTF8 + b"def marked():\n    return 1\n")
+    options = ["search", "--ast", "--lang", "python", "-l", "def $F(): $$$B", str(tmp_path)]
+    result = CliRunner().invoke(app, options)
+    assert "m.py" in result.stdout, result.output
+
+
+@pytest.mark.parametrize("limit, code", [(-1, 1), (0, 0)])
+def test_the_size_limit_applies_to_the_original_file(tmp_path: Path, limit: int, code: int) -> None:
+    for name, text in (("latin.txt", "alpha\n" * 9), ("chinese.txt", "alpha" + "\u4e2d" * 90)):
+        path = tmp_path / name
+        path.write_bytes(codecs.BOM_UTF16_LE + text.encode("utf-16-le"))
+        size = str(path.stat().st_size + limit)
+        assert _search(path, "--max-filesize", size, "alpha").exit_code == code
+
+
+def test_the_copy_leaves_no_cache_behind(tmp_path: Path, monkeypatch) -> None:
+    from tensor_grep.backends import cache_identity
+
+    cache = tmp_path / "cache" / "entry"
+    with cache_identity.no_persisted_search_cache():
+        assert not cache_identity.write_persisted_search_cache(cache, b"text")
+    assert not cache.exists()
+    assert cache_identity.write_persisted_search_cache(cache, b"text")
+    path = tmp_path / "little.txt"
+    path.write_bytes(ENCODED["little.txt"])
+    seen = []
+
+    def search(copy: str, _config: SearchConfig) -> SearchResult:
+        seen.append(cache_identity.write_persisted_search_cache(cache, b"other"))
+        return SearchResult()
+
+    search_decoded(search, str(path), SearchConfig())
+    assert seen == [False]
+
+
+@pytest.mark.parametrize("failure", [BackendExecutionError, PassthroughExecutionError])
+def test_an_error_names_the_original_file(tmp_path: Path, failure) -> None:
+    path = tmp_path / "little.txt"
+    path.write_bytes(ENCODED["little.txt"])
+
+    def search(copy: str, _config: SearchConfig) -> SearchResult:
+        raise failure(f"cannot search {copy} {copy!r}")
+
+    with pytest.raises(failure) as caught:
+        search_decoded(search, str(path), SearchConfig())
+    assert str(caught.value) == f"cannot search {path} {str(path)!r}"
+
+
+def test_a_copy_that_cannot_be_written_is_a_clean_error(tmp_path: Path, monkeypatch) -> None:
+    def full(*_args, **_kwargs):
+        raise OSError("no space left")
+
+    path = tmp_path / "little.txt"
+    path.write_bytes(ENCODED["little.txt"])
+    monkeypatch.setattr("tempfile.TemporaryDirectory", full)
+    result = _search(path, "--json", "other")
+    assert result.exit_code == 2
+    assert "no space left" in json.loads(result.stdout)["detail"]
+
+
+def test_files_without_match_lists_utf16(marked: Path) -> None:
+    assert _search(marked, "--files-without-match", "zzz").stdout.strip() == str(marked)
 
 
 def test_the_mcp_search_finds_utf16(tmp_path: Path, monkeypatch) -> None:

@@ -63,7 +63,9 @@ def search_with_cpu_fallback(
         "retried on the CPU backend.\n"
     )
     result = search_decoded(
-        lambda path: CPUBackend().search(path, pattern, config=config), current_file, config
+        lambda path, options: CPUBackend().search(path, pattern, config=options),
+        current_file,
+        config,
     )
     result.fallback_reason = cpu_fallback_reason(current_file, exc)
     return result

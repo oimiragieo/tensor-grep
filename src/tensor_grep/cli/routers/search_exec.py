@@ -789,7 +789,7 @@ def _execute_search_command(
                     span.set_attribute("path", current_file)
                 try:
                     result = search_decoded(
-                        lambda path: backend.search(path, pattern, config=file_search_config),
+                        lambda path, options: backend.search(path, pattern, config=options),
                         current_file,
                         file_search_config,
                     )

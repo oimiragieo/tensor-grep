@@ -768,7 +768,9 @@ def tg_search(
                         break
                     try:
                         result = search_decoded(
-                            lambda path: backend.search(path, search_pattern, config=config),
+                            lambda path, options: backend.search(
+                                path, search_pattern, config=options
+                            ),
                             current_file,
                             config,
                         )

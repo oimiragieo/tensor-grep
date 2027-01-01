@@ -337,6 +337,10 @@ def _ordered_path_output(paths: list[str], config: SearchConfig) -> list[str]:
 
 
 def _looks_like_binary_path(path: str) -> bool:
+    from tensor_grep.cli.marked_text import encoding_mark
+
+    if encoding_mark(path) is not None:
+        return False
     try:
         with Path(path).open("rb") as handle:
             return b"\0" in handle.read(8192)
