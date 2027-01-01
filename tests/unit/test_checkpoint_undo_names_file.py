@@ -75,6 +75,26 @@ def test_a_read_only_file_leaves_no_temporary_file_behind(tmp_path: Path) -> Non
                 path.chmod(0o666)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows cleanup path")
+def test_a_failed_cleanup_does_not_hide_the_original_error(tmp_path: Path, monkeypatch) -> None:
+    from tensor_grep.io import confined
+
+    def stop(_descriptor: int, temporary: Path) -> None:
+        temporary.chmod(0o444)
+        monkeypatch.setattr(confined.os, "chmod", refuse)
+        raise OSError("original")
+
+    def refuse(*_args, **_kwargs) -> None:
+        raise PermissionError("cleanup refused")
+
+    with pytest.raises(OSError, match="original") as caught:
+        confined.publish_confined(tmp_path, tmp_path / "a.txt", b"new", temp_ready=stop)
+    monkeypatch.undo()
+    (left,) = tmp_path.iterdir()
+    left.chmod(0o666)
+    assert str(left) in " ".join(caught.value.__notes__)
+
+
 @pytest.mark.parametrize("name", ["b.py", "added.py"])
 def test_a_file_with_a_second_hard_link_is_named_with_the_reason(project, name: str) -> None:
     root, checkpoint_id = project
