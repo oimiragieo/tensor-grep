@@ -11,6 +11,19 @@ from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.result import MatchLine, SearchResult, is_context_match
 
 
+def unsupported_text_options(config: SearchConfig) -> list[str]:
+    """Options that change ripgrep's text output and that RipgrepFormatter cannot reproduce."""
+    context = bool(config.context or config.before_context or config.after_context)
+    checks = (
+        (config.byte_offset, "--byte-offset"),
+        (config.passthru, "--passthru"),
+        (context and config.context_separator != "--", "--context-separator"),
+        (context and config.field_context_separator != "-", "--field-context-separator"),
+        (config.field_match_separator != ":", "--field-match-separator"),
+    )
+    return [name for active, name in checks if active]
+
+
 class RipgrepFormatter(OutputFormatter):
     def __init__(self, config: SearchConfig | None = None):
         self.config = config or SearchConfig()
@@ -35,6 +48,14 @@ class RipgrepFormatter(OutputFormatter):
         if match.meta_variables and match.meta_variables.get("binary_notice") is True:
             return True
         return "\0" in str(match.text)
+
+    def _after_path(self) -> str:
+        return "\0" if self.config.null else ":"
+
+    def _trim_text(self, text: str) -> str:
+        if not self.config.trim:
+            return text
+        return "\n".join(line.lstrip(" \t\v\f\r") for line in text.split("\n"))
 
     def _truncate_text(self, text: str) -> str:
         limit = self.config.max_columns
@@ -136,7 +157,9 @@ class RipgrepFormatter(OutputFormatter):
                         and not self.config.no_filename
                         and result.total_files > 1
                     ):
-                        lines.append(f"{self._format_path(str(file_path))}:{count}")
+                        lines.append(
+                            f"{self._format_path(str(file_path))}{self._after_path()}{count}"
+                        )
                     else:
                         lines.append(f"{count}")
             return "\n".join(lines)
@@ -175,34 +198,35 @@ class RipgrepFormatter(OutputFormatter):
                 columns = submatch_columns or [self._column_for_match(match)]
                 for column in columns:
                     lines.append(
-                        ":".join([
-                            self._format_path(str(match.file)),
-                            str(match.line_number),
-                            str(column),
-                            str(match.text),
-                        ])
+                        f"{self._format_path(str(match.file))}{self._after_path()}"
+                        f"{match.line_number}:{column}:{self._trim_text(str(match.text))}"
                     )
                 continue
 
+            path_prefix = ""
             prefix_parts = []
             if self.config.with_filename or (
                 self.config.file_patterns is None
                 and not self.config.no_filename
                 and result.total_files > 1
             ):
-                prefix_parts.append(self._format_path(str(match.file)))
+                path = self._format_path(str(match.file))
+                if self.config.null:
+                    path_prefix = f"{path}\0"
+                else:
+                    prefix_parts.append(path)
 
             if self.config.line_number:
                 prefix_parts.append(str(match.line_number))
 
-            text = self._truncate_text(str(match.text))
+            text = self._truncate_text(self._trim_text(str(match.text)))
             if is_context_match(match):
                 # rg: context lines use `-` between fields and have no column
-                lines.append("-".join([*prefix_parts, text]))
+                lines.append(path_prefix + "-".join([*prefix_parts, text]))
             elif self.config.column:
                 columns = submatch_columns or [self._column_for_match(match)]
                 for column in columns:
-                    lines.append(":".join([*prefix_parts, str(column), text]))
+                    lines.append(path_prefix + ":".join([*prefix_parts, str(column), text]))
             else:
-                lines.append(":".join([*prefix_parts, text]))
+                lines.append(path_prefix + ":".join([*prefix_parts, text]))
         return "\n".join(lines)

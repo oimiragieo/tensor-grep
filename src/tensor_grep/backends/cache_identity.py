@@ -1,10 +1,26 @@
 import hashlib
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import BinaryIO
 
 _CONTENT_FINGERPRINT_CHUNK_BYTES = 1024 * 1024
 _PERSISTED_SEARCH_CACHE_MAX_BYTES = 256 * 1024 * 1024
+
+
+_cache_writes_allowed: ContextVar[bool] = ContextVar("_cache_writes_allowed", default=True)
+
+
+@contextmanager
+def no_persisted_search_cache() -> Iterator[None]:
+    """Write no cache for a temporary copy: it would keep the text and never be used again."""
+    token = _cache_writes_allowed.set(False)
+    try:
+        yield
+    finally:
+        _cache_writes_allowed.reset(token)
 
 
 def content_fingerprint(stream: BinaryIO) -> str:
@@ -34,7 +50,7 @@ def read_persisted_search_cache(path: Path) -> bytes:
 
 def write_persisted_search_cache(path: Path, data: bytes) -> bool:
     """Atomically publish a bounded cache without following or truncating existing links."""
-    if len(data) > _PERSISTED_SEARCH_CACHE_MAX_BYTES:
+    if not _cache_writes_allowed.get() or len(data) > _PERSISTED_SEARCH_CACHE_MAX_BYTES:
         return False
     from tensor_grep.io.confined import prepare_directory, publish_confined
 

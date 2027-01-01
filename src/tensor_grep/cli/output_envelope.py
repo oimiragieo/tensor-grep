@@ -336,12 +336,18 @@ def _ordered_path_output(paths: list[str], config: SearchConfig) -> list[str]:
     return paths
 
 
-def _looks_like_binary_path(path: str) -> bool:
+def _looks_like_binary_path(path: str, encoding: str = "auto") -> bool:
     try:
         with Path(path).open("rb") as handle:
-            return b"\0" in handle.read(8192)
+            start = handle.read(8192)
     except OSError:
         return False
+    if encoding == "auto" and start.startswith((
+        b"\xff\xfe",
+        b"\xfe\xff",
+    )):  # UTF-16: every other byte can be zero
+        return "\0" in start.decode("utf-16", errors="replace")
+    return b"\0" in start
 
 
 def _path_has_hidden_component(path: str) -> bool:

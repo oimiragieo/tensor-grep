@@ -24,6 +24,7 @@ from tensor_grep.cli.incompleteness import (
     incomplete_class_fragment as _incomplete_class_fragment,
 )
 from tensor_grep.cli.incompleteness import is_positive_finite_deadline
+from tensor_grep.cli.marked_text import search_decoded
 from tensor_grep.cli.mcp import ranked_selection as _ranked
 from tensor_grep.cli.mcp.security import (
     _broad_root_scan_refusal_result,
@@ -766,7 +767,13 @@ def tg_search(
                         all_results.incomplete_reason_class = "deadline"
                         break
                     try:
-                        result = backend.search(current_file, search_pattern, config=config)
+                        result = search_decoded(
+                            lambda path, options: backend.search(
+                                path, search_pattern, config=options
+                            ),
+                            current_file,
+                            config,
+                        )
                     except BackendExecutionError as exc:
                         # A native backend failed at runtime; retry on the always-available CPU
                         # backend so the search returns correct partial results instead of
