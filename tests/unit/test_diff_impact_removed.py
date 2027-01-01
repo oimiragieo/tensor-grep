@@ -262,18 +262,37 @@ def test_a_caller_that_names_the_old_path_of_a_moved_file(project: Path) -> None
     assert diff_impact.build_diff_blast_radius(root=project, staged=True)["caller_count"] >= 6
 
 
-def test_a_removed_default_export_is_disclosed(project: Path) -> None:
+@pytest.mark.parametrize(
+    "pay",
+    [
+        "export default function pay(x) {\n  return x;\n}\n",
+        "function pay(x) {\n  return x;\n}\nexport { pay as default };\n",
+        "function pay(x) {\n  return x;\n}\nmodule.exports = pay;\n",
+    ],
+)
+def test_a_removed_default_export_is_disclosed(project: Path, pay: str) -> None:
     keep = "export function keep() {\n  return 0;\n}\n"
     _commit_files(
         project,
         {
-            "a.ts": keep + "export default function pay(x) {\n  return x;\n}\n",
+            "a.ts": keep + pay,
             "b.ts": "import charge from './a';\nexport function run() {\n  return charge(1);\n}\n",
         },
     )
     (project / "a.ts").write_text(keep, encoding="utf-8")
     payload = diff_impact.build_diff_blast_radius(root=project)
     assert "removed_symbols_not_analyzed" in payload["downgrade_reasons"]
+
+
+def test_a_deleted_symlink_is_disclosed(project: Path) -> None:
+    oid = subprocess.run(
+        ["git", "hash-object", "-w", "lib.py"], cwd=project, check=True, capture_output=True
+    ).stdout.decode()
+    _git(project, "update-index", "--add", "--cacheinfo", f"120000,{oid.strip()},link.py")
+    _git(project, "commit", "-qm", "l")
+    _git(project, "rm", "-q", "--cached", "link.py")
+    payload = diff_impact.build_diff_blast_radius(root=project, staged=True)
+    assert payload["downgrade_reasons"] == ["deleted_files_symbols_not_analyzed"]
 
 
 def test_a_deleted_file_in_an_unknown_language_is_disclosed(project: Path) -> None:

@@ -11,6 +11,7 @@ from typing import Any
 from tensor_grep.cli import lang_registry, repo_map
 
 _NAME_RE = re.compile(r"[^\W\d]\w*")
+_DEFAULT_EXPORT_RE = re.compile(r"export default|\bas default\b|module\.exports")
 
 
 def _hunk_new_range(match: re.Match[str]) -> tuple[int, int]:
@@ -155,7 +156,7 @@ def removed_symbols(
                 and _is_removed_here(symbol, lines)
             ]
             removed += gone
-            if gone and any("export default" in text for text in lines.values()):
+            if gone and any(map(_DEFAULT_EXPORT_RE.search, lines.values())):
                 problem = "unread"  # shortcut: importers of a default export choose their own name
     return removed, problem
 
