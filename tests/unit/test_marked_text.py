@@ -150,7 +150,7 @@ def test_files_without_match_leaves_out_real_binary_data(tmp_path: Path) -> None
     assert result.stdout.split() == [str(tmp_path / "text.txt")]
 
 
-def test_files_without_match_does_not_decode_when_told_not_to(tmp_path: Path) -> None:
+def test_files_without_match_does_not_decode_when_told_not_to(tmp_path: Path, rg_path) -> None:
     (tmp_path / "wide.txt").write_bytes(ENCODED["little.txt"])
     (tmp_path / "text.txt").write_bytes(b"plain\n")
     result = _search(tmp_path, "-E", "none", "--files-without-match", "zzz")
