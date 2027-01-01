@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from tensor_grep.cli import output_envelope, repo_map, repo_map_coverage_gaps, session_store
+from tensor_grep.cli import (
+    diff_impact,
+    output_envelope,
+    repo_map,
+    repo_map_coverage_gaps,
+    session_store,
+)
 
 
 def _project(tmp_path: Path, folder: str, name: str = "tool.py") -> Path:
@@ -119,6 +125,7 @@ def test_a_look_that_cannot_finish_is_not_called_complete(
         payload, "hidden", third_party=True, deadline_monotonic=0.0 if limit == "deadline" else None
     )
     assert [gap["files_sample"] for gap in gaps] == [["build"]]
+    assert "limit" in gaps[0]["reason"]
 
 
 def test_the_warning_says_how_to_search_the_folder(tmp_path: Path) -> None:
@@ -144,3 +151,47 @@ def test_an_open_session_notices_a_new_skipped_folder(tmp_path: Path) -> None:
         session.session_id, str(tmp_path), refresh_on_stale=True
     )
     assert payload["repo_map"]["skipped_folders"] == [str(tmp_path / "build")]
+
+
+def test_a_longer_name_is_not_the_name(tmp_path: Path) -> None:
+    root = _project(tmp_path, "build")
+    for file in (root / "build").iterdir():
+        file.write_text("unhidden = hidden_2 = 1\n", encoding="utf-8")
+    assert not _skip_gaps(repo_map.build_symbol_defs("hidden", root))
+
+
+def test_the_file_limit_holds_for_all_folders_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("a/build", "b/build", "c/build"):
+        (tmp_path / name).mkdir(parents=True)
+        (tmp_path / name / "t.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(repo_map_coverage_gaps, "_SKIPPED_FOLDER_MAX_FILES", 2)
+    (gap,) = repo_map_coverage_gaps.skipped_folder_gaps(
+        repo_map.build_repo_map(tmp_path), "hidden", third_party=True, deadline_monotonic=None
+    )
+    assert len(gap["files_sample"]) == 1
+
+
+def test_diff_impact_reads_the_folders_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "t.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text(
+        "def a():\n    return 1\n\n\ndef b():\n    return 1\n", "utf-8"
+    )
+    reads: list[Path] = []
+    real = repo_map_coverage_gaps._names_in_file
+    monkeypatch.setattr(
+        repo_map_coverage_gaps, "_names_in_file", lambda p: reads.append(p) or real(p)
+    )
+    diff = (
+        "diff --git a/main.py b/main.py\n--- a/main.py\n+++ b/main.py\n"
+        "@@ -2 +2 @@\n-    return 0\n+    return 1\n"
+        "@@ -6 +6 @@\n-    return 0\n+    return 1\n"
+    )
+    for expected in (1, 2):
+        payload = diff_impact.build_diff_blast_radius(root=tmp_path, diff_text=diff)
+        assert [s["name"] for s in payload["changed_symbols"]] == ["a", "b"]
+        assert len(reads) == expected
