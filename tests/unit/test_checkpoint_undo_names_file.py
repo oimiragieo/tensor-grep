@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -204,22 +205,47 @@ def test_contents_that_cannot_be_put_back_are_saved(folder_project, monkeypatch)
 
 @pytest.mark.parametrize("content", [b"important", checkpoint_undo_io.SymlinkPayload("target.txt")])
 def test_a_locked_folder_does_not_lose_the_contents(tmp_path: Path, monkeypatch, content) -> None:
-    """Path.is_file and is_symlink raise PermissionError there on some Python versions."""
     locked = tmp_path / "locked" / "u.txt"
+    lstat = Path.lstat
 
-    def refuse(self: Path, *_args, **_kwargs) -> bool:
+    def refuse(self: Path) -> os.stat_result:
         if self == locked:
             raise PermissionError(13, "Access is denied")
-        return False
+        return lstat(self)
 
     with monkeypatch.context() as patch:
-        for name in ("is_file", "is_symlink"):
-            patch.setattr(Path, name, refuse)
+        patch.setattr(Path, "lstat", refuse)
         note = checkpoint_undo_io.save_unrestored(tmp_path, [locked], [(locked, content)])
     assert str(locked) in note
     if isinstance(content, bytes):
-        (saved,) = tmp_path.glob("u.txt.tg-saved-*")
+        (saved,) = tmp_path.rglob("u.txt.tg-saved-*")
         assert saved.read_bytes() == content
+
+
+def test_a_huge_file_in_the_way_is_not_read_completely(tmp_path: Path) -> None:
+    path = tmp_path / "u.txt"
+    with path.open("wb") as huge:
+        huge.truncate(64 * 1024 * 1024)
+    tracemalloc.start()
+    try:
+        note = checkpoint_undo_io.save_unrestored(tmp_path, [path], [(path, b"important")])
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    (saved,) = tmp_path.glob("u.txt.tg-saved-*")
+    assert saved.read_bytes() == b"important"
+    assert str(saved) in note
+    assert peak < 8 * 1024 * 1024
+
+
+def test_only_the_folders_the_undo_made_are_removed(tmp_path: Path) -> None:
+    made: dict[Path, tuple[int, int]] = {}
+    checkpoint_undo_io.make_parents(tmp_path / "ours" / "deep", made)
+    checkpoint_undo_io.make_parents(tmp_path / "new", made)
+    (tmp_path / "new").rename(tmp_path / "moved")
+    (tmp_path / "new").mkdir()
+    checkpoint_undo_io.remove_empty_directories(tmp_path, made, [])
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["moved", "new"]
 
 
 def test_a_removed_folder_with_a_link_is_no_false_alarm(tmp_path: Path) -> None:
@@ -228,7 +254,7 @@ def test_a_removed_folder_with_a_link_is_no_false_alarm(tmp_path: Path) -> None:
     parent = checkpoint_undo_io.dir_identity(folder)
     link = checkpoint_undo_io._PublishedSymlinkIdentity((1, 2))
     entries = [(folder / "link", None, None, parent, [link, None], [True])]
-    checkpoint_undo_io.remove_empty_directories(tmp_path, [folder], entries)
+    checkpoint_undo_io.remove_empty_directories(tmp_path, {folder: parent}, entries)
     assert not folder.exists()
     assert checkpoint_undo_io.rollback_overwrites(tmp_path, entries) == []
 
@@ -237,7 +263,9 @@ def test_a_folder_outside_the_project_is_left_alone(tmp_path: Path) -> None:
     (tmp_path / "project").mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    checkpoint_undo_io.remove_empty_directories(tmp_path / "project", [outside], [])
+    checkpoint_undo_io.remove_empty_directories(
+        tmp_path / "project", {outside: checkpoint_undo_io.dir_identity(outside)}, []
+    )
     assert outside.is_dir()
 
 
@@ -248,7 +276,7 @@ def test_a_moved_folder_with_a_link_is_reported(tmp_path: Path) -> None:
     link = checkpoint_undo_io._PublishedSymlinkIdentity((1, 2))
     entries = [(folder / "link", None, None, parent, [link, None], [True])]
     folder.rename(tmp_path / "moved")
-    checkpoint_undo_io.remove_empty_directories(tmp_path, [folder], entries)
+    checkpoint_undo_io.remove_empty_directories(tmp_path, {folder: parent}, entries)
     assert checkpoint_undo_io.rollback_overwrites(tmp_path, entries) == [folder / "link"]
 
 

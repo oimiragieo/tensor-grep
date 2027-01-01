@@ -371,15 +371,15 @@ def _cleanup_owned_temp_symlink(
         return
 
 
-def make_parents(directory: Path, created: list[Path]) -> None:
-    """Create ``directory`` and put the folders made here, deepest first, in ``created``."""
+def make_parents(directory: Path, created: dict[Path, tuple[int, int]]) -> None:
+    """Create ``directory`` and add the folders made here, deepest last, to ``created``."""
     missing = [path for path in (directory, *directory.parents) if not os.path.lexists(path)]
     for folder in reversed(missing):
         try:
             folder.mkdir()
         except FileExistsError:
             continue  # someone else made it meanwhile, so it is not ours to remove
-        created.insert(0, folder)
+        created[folder] = dir_identity(folder)
     directory.mkdir(parents=True, exist_ok=True)  # fails if something else is in the way
 
 
@@ -434,21 +434,26 @@ def is_same_content(path: Path, content: PriorContent) -> bool:
     try:
         if isinstance(content, SymlinkPayload):
             return os.readlink(path) == content.target
-        return path.is_file() and path.read_bytes() == content
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        with path.open("rb") as current:  # bounded: the file there now can be huge
+            return current.read(len(content) + 1) == content
     except OSError:
         return False
 
 
 def remove_empty_directories(
-    root: Path, directories: list[Path], overwrites: Sequence[tuple[Any, ...]]
+    root: Path,
+    directories: dict[Path, tuple[int, int]],
+    overwrites: Sequence[tuple[Any, ...]],
 ) -> None:
     """Remove the folders an undo made. Windows keeps a folder while a handle below it is open."""
     for *_, identities, _state in overwrites:
         if _is_deleted(identities[0]):
             close_published_identity(identities[0])
-    for directory in directories:
+    for directory, made in reversed(directories.items()):
         try:
-            if not directory.is_dir() or any(directory.iterdir()):
+            if dir_identity(directory) != made or any(directory.iterdir()):
                 continue
             rmdir_confined(root, directory)
         except (OSError, ValueError):

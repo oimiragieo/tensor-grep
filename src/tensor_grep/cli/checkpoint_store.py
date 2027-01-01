@@ -1289,7 +1289,7 @@ def undo_checkpoint(
         # here we attempt a best-effort revert of already-committed changes.
 
         current, removed_paths = root, 0
-        created_folders: list[Path] = []
+        created_folders: dict[Path, tuple[int, int]] = {}
         # round-7 rank-6: store (path, prior_content) -- NOT just the path -- so a commit-phase
         # failure can recreate a file it already unlinked. Previously the revert had only the path
         # and permanently lost the content.
