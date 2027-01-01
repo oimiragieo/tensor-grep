@@ -5,6 +5,22 @@ from __future__ import annotations
 from typing import Any
 
 
+def _omitted_files_gap(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The files the symbol cache left out, in the shape of a coverage gap."""
+    from tensor_grep.cli import repo_map_coverage_gaps as gaps
+
+    omitted = payload.get("symbol_cache_coverage")
+    if not (isinstance(omitted, dict) and omitted.get("omitted_files")):
+        return None
+    kind = "parse-cap" if omitted.get("parse_cap_only") else "unreadable"
+    names = [str(entry.get("path")) for entry in omitted.get("sample", [])]
+    return {
+        "reason": gaps._REASON[kind],
+        "remediation": gaps._REMEDIATION[kind],
+        "files_sample": names,
+    }
+
+
 def coverage_gap_banner(payload: dict[str, Any]) -> str | None:
     """Banner for a scan that was blocked by a coverage gap, naming that gap's OWN remedy.
 
@@ -13,10 +29,9 @@ def coverage_gap_banner(payload: dict[str, Any]) -> str | None:
     error). ASCII-only: it prints to Windows consoles."""
     limit = payload.get("coverage_gap_limit")
     if not (isinstance(limit, dict) and limit.get("possibly_truncated")):
-        if payload.get("partial_reason") != "source_coverage":
+        limit = _omitted_files_gap(payload)
+        if limit is None:
             return None
-        gaps = payload.get("resolution_gaps") or []
-        limit = next((gap for gap in gaps if "could not be read" in str(gap.get("reason"))), {})
     reason = str(limit.get("reason") or "files were skipped by the symbol graph")
     remedy = str(limit.get("remediation") or "narrow PATH")
     sample = ", ".join(str(name) for name in limit.get("files_sample", []))

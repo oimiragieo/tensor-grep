@@ -19,6 +19,7 @@ from tensor_grep.cli.inventory import _CODE_SUFFIXES as _INVENTORY_CODE_SUFFIXES
 from tensor_grep.cli.output_envelope import _validate_deadline_option
 from tensor_grep.cli.repo_map_coverage_gaps import (
     LOSSY_DECODE_REASON,
+    missing_parser_gaps,
     python_syntax_error_gap,
     source_coverage_gaps,
 )
@@ -304,36 +305,39 @@ def _detect_columns_read(conn: Any, query: str) -> set[tuple[str, str]]:
         trigger_or_view: str | None,
     ) -> int:
         if action == sqlite3.SQLITE_READ and param1:
-            read.add((param1, param2 or ""))
+            read.add((param1.lower(), param2 or ""))  # may be spelled as the user typed it
         return sqlite3.SQLITE_OK
 
     conn.set_authorizer(_detect_authorizer)
     try:
         conn.execute(explain_query)
     except sqlite3.Error:
-        read.add(("imports", ""))
+        read.update({("imports", ""), ("symbols", "signature")})
     finally:
         conn.set_authorizer(None)
     return read
 
 
-def _with_signatures(records: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
-    """The symbol rows with the first line of each definition as their last column."""
+def _signatures(records: list[tuple[Any, ...]]) -> list[str | None]:
+    """The first line of each symbol row's definition."""
     from tensor_grep.cli import lang_registry
     from tensor_grep.cli.repo_map import _read_source_text_cached
 
     lines_of: dict[str, list[str]] = {}
-
-    def signature(file: str, line: int) -> str | None:
+    found: list[str | None] = []
+    for file, _, _, line, *_ in records:
         if file not in lines_of:
             try:
-                lines_of[file] = lang_registry.split_source_lines(_read_source_text_cached(file))
+                source = _read_source_text_cached(file)
             except OSError:
-                lines_of[file] = []
+                source = ""
+            lines_of[file] = [
+                text.strip()[:_SIGNATURE_MAX_CHARS]
+                for text in lang_registry.split_source_lines(source)
+            ]
         lines = lines_of[file]
-        return lines[line - 1].strip()[:_SIGNATURE_MAX_CHARS] if 0 < line <= len(lines) else None
-
-    return [(*record[:-1], signature(record[0], record[3])) for record in records]
+        found.append(lines[line - 1] if 0 < line <= len(lines) else None)
+    return found
 
 
 def _run_imports_pass(
@@ -891,6 +895,11 @@ def sql_command(
         conn.execute("CREATE INDEX idx_symbols_kind ON symbols(kind);")
         conn.execute("CREATE INDEX idx_symbols_name ON symbols(symbol);")
 
+        conn.executemany(
+            "INSERT INTO symbols (file, symbol, kind, line, end_line, language, signature) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            symbol_records,
+        )
+
         conn.execute("""
             CREATE TABLE imports (
                 file TEXT NOT NULL,
@@ -938,29 +947,29 @@ def sql_command(
         columns_read = _detect_columns_read(conn, query)
         imports_referenced = any(table == "imports" for table, _ in columns_read)
         if ("symbols", "signature") in columns_read:
-            symbol_records = _with_signatures(symbol_records)
-        conn.executemany(
-            "INSERT INTO symbols (file, symbol, kind, line, end_line, language, signature) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            symbol_records,
-        )
-        conn.commit()
+            conn.executemany(
+                "UPDATE symbols SET signature = ? WHERE rowid = ?",
+                ((text, row) for row, text in enumerate(_signatures(symbol_records), 1)),
+            )
+            conn.commit()
         symbol_gaps: list[dict[str, Any]] = []
         symbols_deadline = SimpleNamespace(hit=False)
         if any(table == "symbols" for table, _ in columns_read):
-            symbol_gaps = [
-                gap
-                for gap in source_coverage_gaps(
-                    [
-                        Path(file)
-                        for file in [*repo_map.get("files", []), *repo_map.get("tests", [])]
-                    ],
-                    target_path,
-                    deadline_monotonic=deadline_monotonic,
-                    deadline_hit=symbols_deadline,
-                )
-                if gap["reason"] != LOSSY_DECODE_REASON  # its symbols are in the table
+            files = [
+                Path(file) for file in [*repo_map.get("files", []), *repo_map.get("tests", [])]
             ]
-        symbols_incomplete = map_scan_incomplete or bool(symbol_gaps) or symbols_deadline.hit
+            root = target_path.parent if target_path.is_file() else target_path
+            limits: dict[str, Any] = {
+                "deadline_monotonic": deadline_monotonic,
+                "deadline_hit": symbols_deadline,
+            }
+            symbol_gaps = [
+                *source_coverage_gaps(files, root, **limits),
+                *missing_parser_gaps(files, root, **limits),
+            ]
+        # Only non-ASCII names can be missing from a file that is merely not UTF-8: name it, no more.
+        blocking_gaps = [gap for gap in symbol_gaps if gap["reason"] != LOSSY_DECODE_REASON]
+        symbols_incomplete = map_scan_incomplete or bool(blocking_gaps) or symbols_deadline.hit
         imports_deadline_hit = False
         imports_unsupported_files_hit = False
         imports_parse_errors_hit = False
@@ -1014,7 +1023,7 @@ def sql_command(
             incomplete_reasons.append(
                 cli_main._scan_truncation_warning(repo_map) or "repository scan was incomplete"
             )
-        if symbol_gaps:
+        if blocking_gaps:
             incomplete_reasons.append("symbols_missing_files")
         if symbols_deadline.hit and not map_scan_incomplete:
             incomplete_reasons.append("symbols_deadline")
@@ -1229,7 +1238,9 @@ def sql_command(
             else:
                 table_desc = "symbols table holds"
             where = "; ".join(
-                f"{gap['reason']} (e.g. {', '.join(gap['files_sample'])})" for gap in symbol_gaps
+                f"{gap['language']}: {gap['reason']}"
+                + (f" (e.g. {', '.join(gap['files_sample'])})" if "files_sample" in gap else "")
+                for gap in blocking_gaps
             )
             typer.echo(
                 f"INCOMPLETE RESULT: {where or 'repository scan was incomplete'}; the {table_desc} "

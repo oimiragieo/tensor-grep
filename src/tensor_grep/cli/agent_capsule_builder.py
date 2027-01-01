@@ -974,17 +974,21 @@ def _build_agent_capsule_from_map_impl(
         source_coverage_partial = bool(payload.get("symbol_cache_coverage"))
         result["partial_reason"] = "source_coverage" if source_coverage_partial else "deadline"
         deadline_limit = payload.get("deadline_limit") or call_site_evidence.get("deadline_limit")
-        result["deadline_limit"] = (
-            dict(deadline_limit)
-            if isinstance(deadline_limit, dict)
-            else {
+        own_deadline_hit = (
+            deadline_exceeded_at_return
+            or outbound_dependencies_deadline_hit.hit
+            or detect_vendored_deadline_hit.hit
+        )
+        if isinstance(deadline_limit, dict):
+            result["deadline_limit"] = dict(deadline_limit)
+            if own_deadline_hit:  # the copied limit describes an earlier stage
+                result["deadline_limit"]["deadline_exceeded"] = True
+        else:
+            result["deadline_limit"] = {
                 "deadline_exceeded": not source_coverage_partial
-                or deadline_exceeded_at_return
-                or outbound_dependencies_deadline_hit.hit
-                or detect_vendored_deadline_hit.hit
+                or own_deadline_hit
                 or bool(call_site_evidence.get("partial"))
             }
-        )
         # Cold-path assembly-tail SLA fix (#220): additive observability for the post-deadline
         # ASSEMBLY stages this fix bounds (vendored_subtree_detection, suggested_scope,
         # context_pack_assembly -- the last added by #222) -- distinct

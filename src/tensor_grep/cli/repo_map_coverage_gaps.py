@@ -354,7 +354,9 @@ def _classify_uncached(
             try:
                 read_content_bytes(current).decode("utf-8-sig")
             except UnicodeDecodeError:
-                record("lossy-decode", language, current)
+                # a UTF-16 file loses every symbol, any other encoding only its non-ASCII names
+                cause = "UTF-16" if chr(0) in text else None
+                record("lossy-decode", language, current, cause)
             except OSError:
                 record("unreadable", language, current)
     return buckets
@@ -531,6 +533,14 @@ def universe_gaps(
         )
         if gap.get("affects_completeness") != "never"
     ]
+
+
+def missing_parser_gaps(
+    files: list[Path], root: Path | None, **limits: Any
+) -> list[dict[str, Any]]:
+    """Languages whose symbols are all missing because their parser is not installed."""
+    gaps = _language_coverage_gaps_for_universe(files, root, **limits)
+    return [gap for gap in gaps if "(fail-closed)" in gap["reason"]]
 
 
 def target_file_gaps(target: Path) -> list[dict[str, Any]]:
