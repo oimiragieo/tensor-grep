@@ -230,3 +230,16 @@ def test_the_warning_lists_few_files_and_only_those_of_its_cause() -> None:
     assert "big.py" not in warning
     assert "f4.py" in warning
     assert "f5.py" not in warning
+
+
+def test_files_left_out_of_a_complete_answer_give_no_warning():
+    """`callers` with an answer stays complete even though one file was too large to parse."""
+    from tensor_grep.cli.completeness_output import coverage_gap_banner
+
+    omitted = {
+        "omitted_files": 1,
+        "parse_cap_only": True,
+        "sample": [{"path": "big.py", "reason": "symbol cache file exceeds 1024 bytes: big.py"}],
+    }
+    assert coverage_gap_banner({"symbol_cache_coverage": omitted}) is None
+    assert "big.py" in str(coverage_gap_banner({"symbol_cache_coverage": omitted, "partial": True}))

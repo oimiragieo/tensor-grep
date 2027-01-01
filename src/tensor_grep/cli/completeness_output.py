@@ -11,7 +11,7 @@ def _omitted_files_gap(payload: dict[str, Any]) -> dict[str, Any] | None:
     from tensor_grep.cli import repo_map_coverage_gaps as gaps
 
     omitted = payload.get("symbol_cache_coverage")
-    if not (isinstance(omitted, dict) and omitted.get("omitted_files")):
+    if not (payload.get("partial") and isinstance(omitted, dict) and omitted.get("omitted_files")):
         return None
     entries = [(str(e.get("path")), str(e.get("reason"))) for e in omitted.get("sample", [])]
     if any("deadline" in reason for _, reason in entries):
