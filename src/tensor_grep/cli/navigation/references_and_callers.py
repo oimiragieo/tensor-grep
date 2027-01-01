@@ -8,6 +8,7 @@ from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
 from tensor_grep.cli.navigation.lsp_hints import attach_missing_lsp_hint
 from tensor_grep.cli.repo_map_cache import request_graph_memo
+from tensor_grep.cli.repo_map_coverage_gaps import answer_empty, skipped_folder_gaps
 
 
 def _dedupe_symbol_references(references: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -447,6 +448,10 @@ def build_symbol_refs_from_map(
                 "ceiling": _repo_map.CALLER_SCAN_FILE_CEILING,
                 "files_total": len(refs_universe_files) + len(refs_universe_tests),
             },
+        )
+    if answer_empty(payload, "refs"):
+        payload["resolution_gaps"] += skipped_folder_gaps(
+            repo_map, symbol, third_party=False, deadline_monotonic=deadline_monotonic
         )
     _repo_map.apply_answer_gaps(payload, "refs")
     return payload
@@ -1031,6 +1036,10 @@ def build_symbol_callers_from_map(
                 "ceiling": _repo_map.CALLER_SCAN_FILE_CEILING,
                 "files_total": len(callers_universe_files) + len(callers_universe_tests),
             },
+        )
+    if answer_empty(payload, "callers"):
+        payload["resolution_gaps"] += skipped_folder_gaps(
+            repo_map, symbol, third_party=False, deadline_monotonic=deadline_monotonic
         )
     _repo_map.apply_answer_gaps(payload, "callers")
     return _repo_map._attach_profiling(payload, _profiling_collector)
