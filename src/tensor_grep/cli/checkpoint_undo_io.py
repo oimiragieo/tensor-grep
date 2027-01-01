@@ -123,6 +123,21 @@ def _pin_published_file(path: Path, source_descriptor: int) -> int:
     return descriptor
 
 
+def _reopen_if_hidden(path: Path, pinned: _PinnedFileIdentity) -> None:
+    """Windows drives under WSL hide a renamed file while a handle from before is open."""
+    if os.name == "nt" or os.path.lexists(path):
+        return
+    pinned.close()
+    descriptor = os.open(
+        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
+    info = os.fstat(descriptor)
+    if (info.st_dev, info.st_ino) != pinned:
+        os.close(descriptor)
+        raise OSError("checkpoint restore target changed before its published handle was retained")
+    pinned._descriptor = descriptor
+
+
 def _check_pinned_leaf(
     root: Path,
     path: Path,
@@ -738,6 +753,7 @@ def publish_restored_file(
             effective_file_identity = None
     times = (metadata.st_atime_ns, metadata.st_mtime_ns)
     mode = stat.S_IMODE(metadata.st_mode)
+    pins: list[_PinnedFileIdentity] = []
 
     def preserve_metadata(descriptor: int, temporary: Path) -> None:
         if os.name == "nt":
@@ -755,6 +771,7 @@ def publish_restored_file(
                 (info.st_dev, info.st_ino), _pin_published_file(temporary, descriptor)
             )
             pinned._temporary = temporary
+            pins.append(pinned)
             try:
                 on_new_file_identity(pinned)
             except BaseException:
@@ -775,6 +792,8 @@ def publish_restored_file(
         expected_file_identity=effective_file_identity,
         after_publish=record_published_identity,
     )
+    for pinned in pins:
+        _reopen_if_hidden(path, pinned)
 
 
 def rollback_overwrites(
