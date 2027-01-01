@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import json
 import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -147,6 +148,27 @@ def test_files_without_match_leaves_out_real_binary_data(tmp_path: Path) -> None
     (tmp_path / "text.txt").write_bytes(ENCODED["big.txt"])
     result = _search(tmp_path, "--files-without-match", "zzz")
     assert result.stdout.split() == [str(tmp_path / "text.txt")]
+
+
+def test_files_without_match_does_not_decode_when_told_not_to(tmp_path: Path) -> None:
+    (tmp_path / "wide.txt").write_bytes(ENCODED["little.txt"])
+    (tmp_path / "text.txt").write_bytes(b"plain\n")
+    result = _search(tmp_path, "-E", "none", "--files-without-match", "zzz")
+    assert result.stdout.split() == [str(tmp_path / "text.txt")]
+
+
+def test_a_copy_that_cannot_be_deleted_does_not_lose_the_result(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "little.txt"
+    path.write_bytes(ENCODED["little.txt"])
+    found = SearchResult()
+
+    def blocked(*_args, **_kwargs) -> None:
+        raise PermissionError("in use")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "tempdir", str(tmp_path))
+        patch.setattr(os, "unlink", blocked)
+        assert search_decoded(lambda *_: found, str(path), SearchConfig()) is found
 
 
 def test_invalid_utf8_after_the_mark_reaches_the_engine_unchanged(tmp_path: Path) -> None:

@@ -77,7 +77,7 @@ def search_decoded(
     copied = False
     try:
         with (
-            tempfile.TemporaryDirectory(prefix="tg-text-") as folder,
+            tempfile.TemporaryDirectory(prefix="tg-text-", ignore_cleanup_errors=True) as folder,
             no_persisted_search_cache(),
         ):
             copy = os.path.join(os.path.realpath(folder), "text")

@@ -1067,7 +1067,9 @@ def _execute_search_command(
         }
         if not (config.text or config.binary):
             unmatched_candidates = {
-                path for path in unmatched_candidates if not _looks_like_binary_path(path)
+                path
+                for path in unmatched_candidates
+                if not _looks_like_binary_path(path, config.encoding)
             }
         if config.max_filesize is not None:
             unmatched_candidates = set(
