@@ -451,7 +451,7 @@ def remove_empty_directories(
             if not directory.is_dir() or any(directory.iterdir()):
                 continue
             rmdir_confined(root, directory)
-        except OSError:
+        except (OSError, ValueError):
             continue  # an empty folder is harmless and must not hide how the undo ended
         for path, *_, identities, state in overwrites:
             if path.parent == directory and _is_deleted(identities[0]):  # nothing left to do

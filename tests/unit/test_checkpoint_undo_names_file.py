@@ -233,6 +233,14 @@ def test_a_removed_folder_with_a_link_is_no_false_alarm(tmp_path: Path) -> None:
     assert checkpoint_undo_io.rollback_overwrites(tmp_path, entries) == []
 
 
+def test_a_folder_outside_the_project_is_left_alone(tmp_path: Path) -> None:
+    (tmp_path / "project").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    checkpoint_undo_io.remove_empty_directories(tmp_path / "project", [outside], [])
+    assert outside.is_dir()
+
+
 def test_a_moved_folder_with_a_link_is_reported(tmp_path: Path) -> None:
     folder = tmp_path / "made"
     folder.mkdir()
