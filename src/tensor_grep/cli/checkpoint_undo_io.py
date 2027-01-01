@@ -383,7 +383,9 @@ def check_restore_target(
         if not allow_symlink:
             raise OSError("checkpoint restore target identity changed")
         return
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or _is_link_or_junction(path):
+    if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+        raise OSError("the file has another hard link, which the undo would change or break")
+    if not stat.S_ISREG(info.st_mode) or _is_link_or_junction(path):
         raise OSError("checkpoint restore target identity changed")
 
 

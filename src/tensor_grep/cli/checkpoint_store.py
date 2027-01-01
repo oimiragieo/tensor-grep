@@ -1284,7 +1284,7 @@ def undo_checkpoint(
         # Now we perform the actual working-tree mutations.  If any step fails
         # here we attempt a best-effort revert of already-committed changes.
 
-        removed_paths = 0
+        current, removed_paths = root, 0
         # round-7 rank-6: store (path, prior_content) -- NOT just the path -- so a commit-phase
         # failure can recreate a file it already unlinked. Previously the revert had only the path
         # and permanently lost the content.
@@ -1307,6 +1307,7 @@ def undo_checkpoint(
                 for rel_path in sorted(new_paths.difference(kept_paths), reverse=True)
             ] + [resolved_targets[rel_path] for rel_path, exists in entries.items() if not exists]
             for remove_path in [] if only_rewritten is not False else removal_targets:
+                current = remove_path
                 if os.path.lexists(remove_path):
                     # Task #297: fail CLOSED if rollback capture fails, rolling back already
                     # applied mutations so no file is permanently lost.
@@ -1333,7 +1334,7 @@ def undo_checkpoint(
 
             # Swap staged copies into the working tree.
             for staged, target, is_dir_symlink in staging_pairs:
-                # Record pre-existing content for revert.
+                current = target  # Record pre-existing content for revert.
                 target.parent.mkdir(parents=True, exist_ok=True)
                 parent_identity = dir_identity(target.parent)
                 prior_bytes: PriorContent | None = None
@@ -1446,6 +1447,10 @@ def undo_checkpoint(
                 raise overwrite_error from original_error
             if rollback_interruptions:
                 raise rollback_interruptions[0] from original_error
+            if isinstance(original_error, OSError):
+                original_error.add_note(
+                    f"(the undo stopped at {current}; all files are as they were before the undo)"
+                )
             raise
         finally:
             for _, _, _, _, published_identity, _ in committed_overwrites:
