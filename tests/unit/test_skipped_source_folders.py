@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -216,3 +217,22 @@ def test_a_look_that_reads_too_much_is_not_called_complete(
         repo_map.build_repo_map(tmp_path), "hidden", third_party=True, deadline_monotonic=None
     )
     assert "limit" in gap["reason"]
+
+
+@pytest.mark.parametrize("limit", ["request", "own"])
+def test_folders_without_files_respect_the_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    for i in range(5):
+        (tmp_path / "build" / f"d{i}" / "e").mkdir(parents=True)
+    payload = repo_map.build_repo_map(tmp_path)
+    if limit == "own":
+        monkeypatch.setattr(repo_map_coverage_gaps, "_SKIPPED_FOLDER_MAX_SECONDS", 0, raising=False)
+    listed: list[str] = []
+    real = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path: listed.append(str(path)) or real(path))
+    (gap,) = repo_map_coverage_gaps.skipped_folder_gaps(
+        payload, "hidden", third_party=True, deadline_monotonic=0.0 if limit == "request" else None
+    )
+    assert "limit" in gap["reason"]
+    assert listed == []

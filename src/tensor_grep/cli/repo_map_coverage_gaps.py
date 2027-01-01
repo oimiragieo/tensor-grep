@@ -39,6 +39,7 @@ from tensor_grep.cli.symbols_cache import (
 _SAMPLE_LIMIT = 5
 _SKIPPED_FOLDER_MAX_FILES = 2000
 _SKIPPED_FOLDER_MAX_BYTES = 32_000_000
+_SKIPPED_FOLDER_MAX_SECONDS = 10
 _SkippedFolder = tuple[Path, list[tuple[str, frozenset[str] | None]], bool]
 _SKIPPED_FOLDER_NAMES: ContextVar[dict[Any, list[_SkippedFolder]] | None] = ContextVar(
     "skipped_folder_names", default=None
@@ -462,6 +463,9 @@ def _look_into_skipped_folders(
     if memo is not None and key in memo:
         return memo[key]
     looked = read = 0
+    deadline = time.monotonic() + _SKIPPED_FOLDER_MAX_SECONDS
+    if deadline_monotonic is not None:
+        deadline = min(deadline, deadline_monotonic)
     result: list[_SkippedFolder] = []
     for top in tops:
         sources: list[tuple[str, frozenset[str] | None]] = []
@@ -477,8 +481,10 @@ def _look_into_skipped_folders(
                 folder, is_dir=True, stack=rules
             ):
                 continue
-            for current in _rm._iter_repo_bucket_files(folder, rules, unreadable_hit=walk):
-                late = deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+            for current in _rm._iter_repo_bucket_files(
+                folder, rules, unreadable_hit=walk, deadline_monotonic=deadline
+            ):
+                late = time.monotonic() >= deadline
                 spec = lang_registry.spec_for_path(current)
                 full = looked >= _SKIPPED_FOLDER_MAX_FILES or read >= _SKIPPED_FOLDER_MAX_BYTES
                 if late or (spec is not None and full):

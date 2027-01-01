@@ -657,7 +657,12 @@ def _iter_repo_bucket_files(
     ancestor_stack: tuple[_repo_map._GitignoreMatcher, ...] = (),
     *,
     unreadable_hit: _repo_map._UnreadablePathFlag | None = None,
+    deadline_monotonic: float | None = None,
 ) -> Iterator[_repo_map.Path]:
+    if deadline_monotonic is not None and _repo_map.time.monotonic() >= deadline_monotonic:
+        if unreadable_hit is not None:
+            unreadable_hit.record(TimeoutError("time limit"))
+        return
     # Load this directory's matcher so nested .gitignore rules override ancestors.
     own = _repo_map._load_gitignore_matcher(str(root))
     stack = (*ancestor_stack, own) if own.has_rules else ancestor_stack
@@ -702,12 +707,12 @@ def _iter_repo_bucket_files(
 
     for directory in source_dirs:
         yield from _repo_map._iter_repo_bucket_files(
-            directory, stack, unreadable_hit=unreadable_hit
+            directory, stack, unreadable_hit=unreadable_hit, deadline_monotonic=deadline_monotonic
         )
     yield from file_paths
     for directory in other_dirs:
         yield from _repo_map._iter_repo_bucket_files(
-            directory, stack, unreadable_hit=unreadable_hit
+            directory, stack, unreadable_hit=unreadable_hit, deadline_monotonic=deadline_monotonic
         )
 
 
