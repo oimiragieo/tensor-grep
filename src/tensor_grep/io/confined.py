@@ -123,6 +123,7 @@ def _verify_published(
         unchanged = stat.S_ISREG(current.st_mode) and (current.st_dev, current.st_ino) == identity
     except FileNotFoundError:
         # Windows drives under WSL hide a renamed file while it is open, but still list it.
+        os.lseek(parent_fd, 0, os.SEEK_SET)  # a borrowed descriptor can be partly read
         with os.scandir(parent_fd) as entries:
             unchanged = any(
                 entry.name == name

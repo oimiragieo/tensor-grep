@@ -44,6 +44,20 @@ def test_an_existing_file_is_replaced(tmp_path: Path, monkeypatch) -> None:
     assert list(tmp_path.iterdir()) == [path]
 
 
+def test_a_partly_read_parent_descriptor_works(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"old")
+    _behave_like_such_a_drive(monkeypatch)
+    parent = os.open(tmp_path, os.O_RDONLY)
+    try:
+        with os.scandir(parent) as entries:
+            list(entries)
+        confined.publish_confined(tmp_path, path, b"new", parent_fd=parent)
+    finally:
+        os.close(parent)
+    assert path.read_bytes() == b"new"
+
+
 def test_a_file_swapped_after_the_rename_is_still_refused(tmp_path: Path, monkeypatch) -> None:
     path = tmp_path / "a.txt"
     path.write_bytes(b"old")
