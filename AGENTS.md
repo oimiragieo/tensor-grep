@@ -1,7 +1,7 @@
 # Contributor guidance
 
 <!--
-release_docs_current_tag: v2.1.44
+release_docs_current_tag: v2.1.45
 -->
 
 Tensor-grep combines text search, structural search, repository context, and optional GPU execution.

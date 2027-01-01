@@ -3,6 +3,11 @@
 Published versions and their release pages are listed below.
 
 
+## v2.1.45
+
+[Release details](https://github.com/oimiragieo/tensor-grep/releases/tag/v2.1.45)
+
+
 ## v2.1.44
 
 [Release details](https://github.com/oimiragieo/tensor-grep/releases/tag/v2.1.44)
