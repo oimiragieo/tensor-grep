@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal, NoReturn
 
 import typer
@@ -16,7 +17,11 @@ import typer
 from tensor_grep.cli.docs_coverage import _SOURCE_SUFFIXES as _DOCS_SOURCE_SUFFIXES
 from tensor_grep.cli.inventory import _CODE_SUFFIXES as _INVENTORY_CODE_SUFFIXES
 from tensor_grep.cli.output_envelope import _validate_deadline_option
-from tensor_grep.cli.repo_map_coverage_gaps import python_syntax_error_gap
+from tensor_grep.cli.repo_map_coverage_gaps import (
+    LOSSY_DECODE_REASON,
+    python_syntax_error_gap,
+    source_coverage_gaps,
+)
 
 # Suffixes of files that can carry imports. A file with no registered language spec counts as
 # an undetermined import set ONLY when it is one of these; docs, config, data and binaries have
@@ -261,8 +266,13 @@ def _install_query_deadline_handler(
     return deadline_tripped
 
 
-def _detect_imports_referenced(conn: Any, query: str) -> bool:
-    """Prepare-only pass: does *query* actually touch the ``imports`` table?
+_SIGNATURE_MAX_CHARS = 200  # a minified source line can be megabytes long
+
+
+def _detect_columns_read(conn: Any, query: str) -> set[tuple[str, str]]:
+    """Prepare-only pass: which ``(table, column)`` pairs does *query* actually read?
+
+    `count(*)` reads the pair ``(table, "")``.
 
     Perf finding : the imports pass added a +90% latency tax to EVERY
     `tg sql` call, including a bare ``SELECT * FROM symbols`` that never looks at `imports`. A
@@ -271,20 +281,20 @@ def _detect_imports_referenced(conn: Any, query: str) -> bool:
     instead asks SQLite itself: compile *query* with ``EXPLAIN`` (compiles the real statement,
     including every subquery/CTE/alias it references, but does not execute the resulting VDBE
     program) against a connection that already has the `imports` SCHEMA (empty) in place, with an
-    authorizer that records every ``SQLITE_READ`` on table ``"imports"``. The authorizer callback
+    authorizer that records every ``SQLITE_READ``. The authorizer callback
     receives SQLite's own resolved table name -- never an alias -- so `FROM imports AS i`, a CTE
     that selects from `imports`, and a sub-SELECT all resolve to the same `param1 == "imports"`
     check. Deliberately permissive (always returns ``SQLITE_OK``): this is pure detection, not
     enforcement -- the real run's `_sql_read_only_authorizer` still gates execution.
 
     A query that fails to even compile (bad syntax, or some `EXPLAIN`-incompatible shape) is
-    reported as referencing `imports` -- fail TOWARD building the table, never toward silently
+    reported as reading `imports` -- fail TOWARD building the table, never toward silently
     skipping a real dependency; the real run below will raise the identical error either way.
     """
     import sqlite3
 
     explain_query = query if query.strip().upper().startswith("EXPLAIN") else f"EXPLAIN {query}"
-    referenced = {"hit": False}
+    read: set[tuple[str, str]] = set()
 
     def _detect_authorizer(
         action: int,
@@ -293,18 +303,37 @@ def _detect_imports_referenced(conn: Any, query: str) -> bool:
         db_name: str | None,
         trigger_or_view: str | None,
     ) -> int:
-        if action == sqlite3.SQLITE_READ and param1 == "imports":
-            referenced["hit"] = True
+        if action == sqlite3.SQLITE_READ and param1:
+            read.add((param1, param2 or ""))
         return sqlite3.SQLITE_OK
 
     conn.set_authorizer(_detect_authorizer)
     try:
         conn.execute(explain_query)
     except sqlite3.Error:
-        referenced["hit"] = True
+        read.add(("imports", ""))
     finally:
         conn.set_authorizer(None)
-    return referenced["hit"]
+    return read
+
+
+def _with_signatures(records: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+    """The symbol rows with the first line of each definition as their last column."""
+    from tensor_grep.cli import lang_registry
+    from tensor_grep.cli.repo_map import _read_source_text_cached
+
+    lines_of: dict[str, list[str]] = {}
+
+    def signature(file: str, line: int) -> str | None:
+        if file not in lines_of:
+            try:
+                lines_of[file] = lang_registry.split_source_lines(_read_source_text_cached(file))
+            except OSError:
+                lines_of[file] = []
+        lines = lines_of[file]
+        return lines[line - 1].strip()[:_SIGNATURE_MAX_CHARS] if 0 < line <= len(lines) else None
+
+    return [(*record[:-1], signature(record[0], record[3])) for record in records]
 
 
 def _run_imports_pass(
@@ -322,7 +351,7 @@ def _run_imports_pass(
     unreadable_hit: Any = None,
 ) -> tuple[list[tuple[str, str, int, str | None]], bool, bool, bool, bool]:
     """The actual `imports` extraction+resolution pass -- ONLY called when
-    `_detect_imports_referenced` says the query needs it .
+    `_detect_columns_read` says the query needs it .
 
     Defined as a MODULE-LEVEL function in `sql_query.py` (not `repo_map.py`) precisely so a test
     can spy on ITS entry point directly (`monkeypatch.setattr(sql_query, "_run_imports_pass",
@@ -835,7 +864,6 @@ def sql_command(
                     if spec is not None
                     else lang_map.get(ext, ext.lstrip(".") or "unknown")
                 )
-        sig_val = item.get("signature")
         symbol_records.append((
             file_val,
             sym_val,
@@ -843,7 +871,7 @@ def sql_command(
             line_val,
             end_line_val,
             lang_val,
-            sig_val,
+            None,
         ))
 
     conn = sqlite3.connect(":memory:")
@@ -863,11 +891,6 @@ def sql_command(
         conn.execute("CREATE INDEX idx_symbols_kind ON symbols(kind);")
         conn.execute("CREATE INDEX idx_symbols_name ON symbols(symbol);")
 
-        conn.executemany(
-            "INSERT INTO symbols (file, symbol, kind, line, end_line, language, signature) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            symbol_records,
-        )
-
         conn.execute("""
             CREATE TABLE imports (
                 file TEXT NOT NULL,
@@ -883,7 +906,7 @@ def sql_command(
         # Sol audit round 3: connection-wide limits and the query deadline/progress handler must
         # be in place BEFORE ANY statement is compiled on this connection -- including the
         # `EXPLAIN`-only detection probe below. Applying them only before the REAL execution left
-        # `_detect_imports_referenced`'s compile running under SQLite's much larger DEFAULT
+        # `_detect_columns_read`'s compile running under SQLite's much larger DEFAULT
         # limits (unbounded `SQLITE_LIMIT_SQL_LENGTH`, 2000-column `SQLITE_LIMIT_COLUMN`).
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
         conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 100)
@@ -908,11 +931,36 @@ def sql_command(
 
         # Perf finding : populating `imports` unconditionally taxed EVERY
         # `tg sql` call +90% (measured on src/tensor_grep), including a bare symbols-only SELECT.
-        # `_detect_imports_referenced` asks SQLite's own authorizer whether *query* actually
+        # `_detect_columns_read` asks SQLite's own authorizer whether *query* actually
         # touches `imports` (through any subquery/CTE/alias) BEFORE running the extraction pass;
         # `_run_imports_pass` -- the pass itself -- only runs when it does. Per-instruction:
         # imports incompleteness is reported ONLY when the pass actually ran.
-        imports_referenced = _detect_imports_referenced(conn, query)
+        columns_read = _detect_columns_read(conn, query)
+        imports_referenced = any(table == "imports" for table, _ in columns_read)
+        if ("symbols", "signature") in columns_read:
+            symbol_records = _with_signatures(symbol_records)
+        conn.executemany(
+            "INSERT INTO symbols (file, symbol, kind, line, end_line, language, signature) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            symbol_records,
+        )
+        conn.commit()
+        symbol_gaps: list[dict[str, Any]] = []
+        symbols_deadline = SimpleNamespace(hit=False)
+        if any(table == "symbols" for table, _ in columns_read):
+            symbol_gaps = [
+                gap
+                for gap in source_coverage_gaps(
+                    [
+                        Path(file)
+                        for file in [*repo_map.get("files", []), *repo_map.get("tests", [])]
+                    ],
+                    target_path,
+                    deadline_monotonic=deadline_monotonic,
+                    deadline_hit=symbols_deadline,
+                )
+                if gap["reason"] != LOSSY_DECODE_REASON  # its symbols are in the table
+            ]
+        symbols_incomplete = map_scan_incomplete or bool(symbol_gaps) or symbols_deadline.hit
         imports_deadline_hit = False
         imports_unsupported_files_hit = False
         imports_parse_errors_hit = False
@@ -954,7 +1002,7 @@ def sql_command(
         # Sol R4: combine BEFORE the text banner, the JSON flag, and the exit-2 gate below -- an
         # imports-only cutoff must read exactly like any other scan incompleteness, not a silent
         # partial `imports` table under a `result_incomplete: false` payload.
-        scan_incomplete = map_scan_incomplete or imports_incomplete
+        scan_incomplete = symbols_incomplete or imports_incomplete
 
         # Sol audit round 2, finding 1: a machine-readable `incomplete_reason` list, not just the
         # human text banner -- an agent branching on JSON must be able to tell "the repo scan
@@ -966,6 +1014,10 @@ def sql_command(
             incomplete_reasons.append(
                 cli_main._scan_truncation_warning(repo_map) or "repository scan was incomplete"
             )
+        if symbol_gaps:
+            incomplete_reasons.append("symbols_missing_files")
+        if symbols_deadline.hit and not map_scan_incomplete:
+            incomplete_reasons.append("symbols_deadline")
         if imports_deadline_hit:
             incomplete_reasons.append("imports_deadline")
         if imports_unsupported_files_hit:
@@ -1142,6 +1194,8 @@ def sql_command(
         payload["scan_incomplete"] = True
         payload["scan_truncated"] = True
         payload["incomplete_reason"] = incomplete_reasons
+    if symbol_gaps:
+        payload["resolution_gaps"] = symbol_gaps
     if imports_unreadable_hit.hit:
         # Mirrors inventory.py/docs_coverage.py's `unreadable_paths` shape (#276/#767/#768):
         # a bounded sample (never unbounded for a tree with thousands of denied paths) plus the
@@ -1168,14 +1222,17 @@ def sql_command(
         # (map_scan_incomplete False) must never claim "the symbols table", which would send a
         # reader investigating the wrong half of the sandbox.
         if scan_incomplete and not cli_main._emit_scan_incompleteness_banner(repo_map):
-            if imports_incomplete and map_scan_incomplete:
+            if imports_incomplete and symbols_incomplete:
                 table_desc = "symbols and imports tables hold"
             elif imports_incomplete:
                 table_desc = "imports table holds"
             else:
                 table_desc = "symbols table holds"
+            where = "; ".join(
+                f"{gap['reason']} (e.g. {', '.join(gap['files_sample'])})" for gap in symbol_gaps
+            )
             typer.echo(
-                f"INCOMPLETE RESULT: repository scan was incomplete; the {table_desc} "
+                f"INCOMPLETE RESULT: {where or 'repository scan was incomplete'}; the {table_desc} "
                 "partial repository data."
             )
         if not rows:

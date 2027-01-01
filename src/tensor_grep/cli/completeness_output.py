@@ -13,7 +13,10 @@ def coverage_gap_banner(payload: dict[str, Any]) -> str | None:
     error). ASCII-only: it prints to Windows consoles."""
     limit = payload.get("coverage_gap_limit")
     if not (isinstance(limit, dict) and limit.get("possibly_truncated")):
-        return None
+        if payload.get("partial_reason") != "source_coverage":
+            return None
+        gaps = payload.get("resolution_gaps") or []
+        limit = next((gap for gap in gaps if "could not be read" in str(gap.get("reason"))), {})
     reason = str(limit.get("reason") or "files were skipped by the symbol graph")
     remedy = str(limit.get("remediation") or "narrow PATH")
     sample = ", ".join(str(name) for name in limit.get("files_sample", []))

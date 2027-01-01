@@ -372,7 +372,7 @@ def test_sql_over_length_query_rejected_before_the_imports_probe_ever_compiles_i
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Sol audit round 3: connection limits (`SQLITE_LIMIT_SQL_LENGTH`/`SQLITE_LIMIT_COLUMN`) and
-    the progress handler/deadline must be applied BEFORE `_detect_imports_referenced` ever
+    the progress handler/deadline must be applied BEFORE `_detect_columns_read` ever
     compiles anything -- an over-length query must be rejected with the SAME error as before that
     reorder, and the detection probe must never even see it (spy on the module's own entry
     point, not a `repo_map` symbol -- mind the bare-call ratchet)."""
@@ -382,13 +382,13 @@ def test_sql_over_length_query_rejected_before_the_imports_probe_ever_compiles_i
     _write(proj / "a.py", "import os\n")
 
     calls: list[object] = []
-    real_detect = sql_query_module._detect_imports_referenced
+    real_detect = sql_query_module._detect_columns_read
 
     def spy(*args, **kwargs):
         calls.append(args)
         return real_detect(*args, **kwargs)
 
-    monkeypatch.setattr(sql_query_module, "_detect_imports_referenced", spy)
+    monkeypatch.setattr(sql_query_module, "_detect_columns_read", spy)
 
     over_length_query = "SELECT " + "1," * 5000 + "1"
     assert len(over_length_query) > 10_000
