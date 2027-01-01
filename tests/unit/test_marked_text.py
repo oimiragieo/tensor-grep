@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ from typer.testing import CliRunner
 
 from tensor_grep.backends.base import BackendExecutionError, PassthroughExecutionError
 from tensor_grep.cli.main import app
-from tensor_grep.cli.marked_text import search_decoded
+from tensor_grep.cli.marked_text import encoding_mark, search_decoded
 from tensor_grep.core.config import SearchConfig
 from tensor_grep.core.result import SearchResult
 
@@ -137,6 +138,47 @@ def test_a_copy_that_cannot_be_written_is_a_clean_error(tmp_path: Path, monkeypa
 
 def test_files_without_match_lists_utf16(marked: Path) -> None:
     assert _search(marked, "--files-without-match", "zzz").stdout.strip() == str(marked)
+
+
+def test_files_without_match_leaves_out_real_binary_data(tmp_path: Path) -> None:
+    text = "alpha\0beta\n"
+    (tmp_path / "nul16.txt").write_bytes(codecs.BOM_UTF16_LE + text.encode("utf-16-le"))
+    (tmp_path / "nul8.txt").write_bytes(codecs.BOM_UTF8 + text.encode())
+    (tmp_path / "text.txt").write_bytes(ENCODED["big.txt"])
+    result = _search(tmp_path, "--files-without-match", "zzz")
+    assert result.stdout.split() == [str(tmp_path / "text.txt")]
+
+
+def test_invalid_utf8_after_the_mark_reaches_the_engine_unchanged(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.txt"
+    path.write_bytes(codecs.BOM_UTF8 + b"caf\xe9\n")
+    seen = []
+
+    def search(copy: str, _config: SearchConfig) -> SearchResult:
+        seen.append(Path(copy).read_bytes())
+        return SearchResult()
+
+    search_decoded(search, str(path), SearchConfig())
+    assert seen == [b"caf\xe9\n"]
+
+
+@pytest.mark.parametrize("failure", [OSError, UnicodeError])
+def test_an_error_of_the_engine_is_not_called_a_decoding_error(tmp_path: Path, failure) -> None:
+    path = tmp_path / "little.txt"
+    path.write_bytes(ENCODED["little.txt"])
+
+    def search(_copy: str, _config: SearchConfig) -> SearchResult:
+        raise failure("engine")
+
+    with pytest.raises(failure, match=r"^engine$"):
+        search_decoded(search, str(path), SearchConfig())
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_a_named_pipe_is_not_read(tmp_path: Path) -> None:
+    path = tmp_path / "pipe"
+    os.mkfifo(path)
+    assert encoding_mark(str(path)) is None  # must neither block nor take bytes
 
 
 def test_the_mcp_search_finds_utf16(tmp_path: Path, monkeypatch) -> None:

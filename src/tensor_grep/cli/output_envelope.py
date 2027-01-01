@@ -337,15 +337,14 @@ def _ordered_path_output(paths: list[str], config: SearchConfig) -> list[str]:
 
 
 def _looks_like_binary_path(path: str) -> bool:
-    from tensor_grep.cli.marked_text import encoding_mark
-
-    if encoding_mark(path) is not None:
-        return False
     try:
         with Path(path).open("rb") as handle:
-            return b"\0" in handle.read(8192)
+            start = handle.read(8192)
     except OSError:
         return False
+    if start.startswith((b"\xff\xfe", b"\xfe\xff")):  # UTF-16: every other byte can be zero
+        return "\0" in start.decode("utf-16", errors="replace")
+    return b"\0" in start
 
 
 def _path_has_hidden_component(path: str) -> bool:

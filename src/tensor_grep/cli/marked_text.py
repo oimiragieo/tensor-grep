@@ -11,6 +11,7 @@ import dataclasses
 import io
 import os
 import shutil
+import stat
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -34,6 +35,8 @@ def encoding_mark(file_path: str) -> str | None:
     except OSError:
         return None  # the engine opens the file itself and reports the error
     try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None  # reading a pipe would take its first bytes away from the engine
         start = os.read(descriptor, 3)
     except OSError:
         return None
@@ -71,6 +74,7 @@ def search_decoded(
     if not _needs_copy(file_path, config):
         return search(file_path, config)
     copy = ""
+    copied = False
     try:
         with (
             tempfile.TemporaryDirectory(prefix="tg-text-") as folder,
@@ -90,6 +94,7 @@ def search_decoded(
                     text.detach()
                 else:  # byte for byte: invalid UTF-8 after the mark stays as it is
                     shutil.copyfileobj(source, target.buffer)
+            copied = True
             result = search(copy, dataclasses.replace(config, max_filesize=None))
     except BackendExecutionError as exc:
         message = str(exc)
@@ -97,7 +102,9 @@ def search_decoded(
             for spell in (lambda path: repr(path)[1:-1], str):  # messages quote paths either way
                 message = message.replace(spell(copy), spell(file_path))
         raise type(exc)(message) from exc
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
+        if copied:
+            raise  # from the engine, not from making the copy
         raise BackendExecutionError(f"cannot decode {file_path!r} for the search: {exc}") from exc
 
     def name(path: str) -> str:
