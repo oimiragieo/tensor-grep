@@ -1260,7 +1260,11 @@ def plan_python_workspace_rename(
     if not target_modules:
         return None
 
-    norm_ref_keys = {os.path.normcase(k) for k in ref_entries_by_file}
+    norm_ref_keys = {
+        os.path.normcase(key)
+        for key, entries in ref_entries_by_file.items()
+        if not all(entry.get("alias") for entry in entries)  # a rename keeps the alias
+    }
     orig_key_by_norm: dict[str, str] = {}
     candidate_modules: set[str] = set()
     parsed_docs: list[_ParsedPythonDoc] = []

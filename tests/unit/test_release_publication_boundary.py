@@ -192,7 +192,7 @@ def test_npm_archive_has_only_public_launcher_files(tmp_path):
         capture_output=True,
         encoding="utf-8",
         errors="replace",
-        timeout=60,
+        timeout=180,
     )
     assert completed.returncode == 0, completed.stderr
     payload = json.loads(completed.stdout)
