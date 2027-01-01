@@ -118,7 +118,8 @@ def _download(
             if _response_is_closed(response):
                 return
             _set_read_timeout(response, remaining)
-            chunk = response.read(min(_CHUNK_BYTES, max_bytes - total + 1))
+            # The parent restarts a download whose file stops growing, so write what has arrived.
+            chunk = response.read1(min(_CHUNK_BYTES, max_bytes - total + 1))
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"{label} download exceeded its deadline")
             if not chunk:
@@ -127,6 +128,7 @@ def _download(
             if total > max_bytes:
                 raise RuntimeError(f"{label} download exceeded {max_bytes} bytes")
             output.write(chunk)
+            output.flush()
 
 
 def main(argv: list[str]) -> int:
