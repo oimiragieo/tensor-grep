@@ -1449,7 +1449,7 @@ def undo_checkpoint(
                 raise rollback_interruptions[0] from original_error
             if isinstance(original_error, OSError):
                 original_error.add_note(
-                    f"(the undo stopped at {current}; all files are as they were before the undo)"
+                    f"(the undo stopped at {current}; the contents of files it had changed were put back)"
                 )
             raise
         finally:

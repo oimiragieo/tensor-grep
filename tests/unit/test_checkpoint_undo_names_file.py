@@ -1,4 +1,4 @@
-"""A refused undo names the file that stopped it, and says that nothing was changed."""
+"""A refused undo names the file that stopped it and puts back what it had already changed."""
 
 import json
 import os
@@ -46,8 +46,33 @@ def test_a_restore_that_fails_names_the_file(project, monkeypatch) -> None:
     detail = _refused_undo(root, checkpoint_id)
     assert "Access is denied" in detail
     assert str(root / "b.py") in detail
-    assert "before the undo" in detail
+    assert "were put back" in detail
     assert {(root / name).read_text(encoding="utf-8") for name in NAMES} == {"new = 2\n"}
+
+
+def test_a_read_only_file_leaves_no_temporary_file_behind(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "b.py"
+    target.write_text("old = 1\n", encoding="utf-8")
+    target.chmod(0o444)
+    created = checkpoint_store.create_checkpoint(str(root))
+    target.chmod(0o666)
+    target.write_text("new = 2\n", encoding="utf-8")
+    target.chmod(0o444)
+    before = sorted(path.name for path in root.iterdir())
+    try:
+        result = CliRunner().invoke(app, ["checkpoint", "undo", created.checkpoint_id, str(root)])
+        assert sorted(path.name for path in root.iterdir()) == before
+        if result.exit_code:  # Windows does not replace a read-only file
+            assert str(target) in result.stderr
+            assert target.read_text(encoding="utf-8") == "new = 2\n"
+        else:
+            assert target.read_text(encoding="utf-8") == "old = 1\n"
+    finally:
+        for path in root.iterdir():
+            if path.is_file():
+                path.chmod(0o666)
 
 
 @pytest.mark.parametrize("name", ["b.py", "added.py"])

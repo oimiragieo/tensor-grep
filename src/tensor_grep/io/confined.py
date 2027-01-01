@@ -109,6 +109,8 @@ def _publish_windows(
                 callback_started = True
                 on_published()
             if not published:
+                if not os.fstat(descriptor).st_mode & stat.S_IWRITE:
+                    os.chmod(temporary, stat.S_IWRITE)  # Windows keeps a read-only file
                 discard_open(descriptor)
         finally:
             os.close(descriptor)
