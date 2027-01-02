@@ -22,7 +22,8 @@ def radius_is_doubtful(radius: dict[str, Any]) -> bool:
         or radius.get("result_incomplete")
         or not isinstance(callers, list)
         or len(radius.get("definitions") or []) > 1
-        or blocking_gaps(radius.get("resolution_gaps") or [], answer_empty=not callers)
+        # One caller that was found does not show that an unread file holds no other.
+        or blocking_gaps(radius.get("resolution_gaps") or [], answer_empty=True)
     )
 
 
