@@ -540,15 +540,43 @@ pub(super) fn verify_rewrite_edits(edits: &[RewriteEdit]) -> Result<VerifyResult
     })
 }
 
-/// The file as `git apply` reads it: relative to the current folder, without `.`, with `/`.
+/// A header name as git writes it: C-quoted if it holds a control character, `"` or `\`, and
+/// ended by a tab if it holds a space.
+fn diff_header_name(side: &str, path: &str) -> String {
+    let name = format!("{side}/{path}");
+    if !name
+        .chars()
+        .any(|c| c.is_ascii_control() || c == '"' || c == '\\')
+    {
+        let end = if name.contains(' ') { "\t" } else { "" };
+        return name + end;
+    }
+    let escaped: String = name
+        .chars()
+        .map(|c| match c {
+            '\t' => "\\t".to_string(),
+            '\n' => "\\n".to_string(),
+            '\r' => "\\r".to_string(),
+            '"' | '\\' => format!("\\{c}"),
+            c if c.is_ascii_control() => format!("\\{:03o}", u32::from(c)),
+            c => c.to_string(),
+        })
+        .collect();
+    format!("\"{escaped}\"")
+}
+
+/// The file as `git apply` reads it: relative to the current folder, without `.` or `..`, with `/`.
 /// A file outside the current folder keeps its full name, which `git apply` refuses.
 fn diff_header_path(file: &Path) -> String {
-    let below_current_dir = file
-        .is_absolute()
+    // `..` is resolved on disk, not by dropping the name before it, which may be a link.
+    let has_parent = file
+        .components()
+        .any(|c| c == std::path::Component::ParentDir);
+    let below_current_dir = (file.is_absolute() || has_parent)
         .then(std::env::current_dir)
         .and_then(|cwd| {
             let cwd = cwd.ok()?;
-            if let Ok(rest) = file.strip_prefix(&cwd) {
+            if let Some(rest) = file.strip_prefix(&cwd).ok().filter(|_| !has_parent) {
                 return Some(rest.to_path_buf());
             }
             // The same folder can be spelled two ways (letter case, short names).
@@ -581,8 +609,11 @@ pub(super) fn generate_diff_for_edits(edits: &[RewriteEdit]) -> Result<String> {
         let new_lines = split_diff_lines(&rewritten);
 
         let display_path = diff_header_path(file);
-        output.push_str(&format!("--- a/{display_path}\n"));
-        output.push_str(&format!("+++ b/{display_path}\n"));
+        let (old, new) = (
+            diff_header_name("a", &display_path),
+            diff_header_name("b", &display_path),
+        );
+        output.push_str(&format!("--- {old}\n+++ {new}\n"));
         emit_unified_hunks(&orig_lines, &new_lines, 3, &mut output);
     }
 
