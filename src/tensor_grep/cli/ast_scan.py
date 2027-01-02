@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from tensor_grep.backends.ast_wrapper_backend import _AST_GREP_SUFFIXES
 from tensor_grep.cli import _ast_scan_paths
 from tensor_grep.cli._index_lock import WriteAuthorizationError, atomic_write_bytes_anchored
 from tensor_grep.cli._main_binding import _self as _self
@@ -728,6 +729,8 @@ def _regex_rule_targets_file(rule_language: str, file_path: str) -> bool:
 # the scope for a wrapper rule. Keyed by the names `normalize_ast_language` produces (the
 # `markdown` entry has no tg alias; it is kept so the table equals the official one).
 _AST_GREP_LANGUAGE_SUFFIXES: dict[str, frozenset[str]] = {
+    # The languages tg selects files for itself: one source, so the two cannot drift.
+    **{language: frozenset(suffixes) for language, suffixes in _AST_GREP_SUFFIXES.items()},
     "bash": frozenset({
         ".bash",
         ".bats",
@@ -751,21 +754,16 @@ _AST_GREP_LANGUAGE_SUFFIXES: dict[str, frozenset[str]] = {
     "hcl": frozenset({".hcl"}),
     "html": frozenset({".html", ".htm", ".xhtml"}),
     "java": frozenset({".java"}),
-    "javascript": frozenset({".cjs", ".js", ".mjs", ".jsx"}),
     "json": frozenset({".json"}),
     "kotlin": frozenset({".kt", ".ktm", ".kts"}),
     "lua": frozenset({".lua"}),
     "markdown": frozenset({".markdown", ".md"}),
     "nix": frozenset({".nix"}),
     "php": frozenset({".php"}),
-    "python": frozenset({".py", ".py3", ".pyi", ".bzl"}),
     "ruby": frozenset({".rb", ".rbw", ".gemspec"}),
-    "rust": frozenset({".rs"}),
     "scala": frozenset({".scala", ".sc", ".sbt"}),
     "solidity": frozenset({".sol"}),
     "swift": frozenset({".swift"}),
-    "tsx": frozenset({".tsx"}),
-    "typescript": frozenset({".ts", ".cts", ".mts"}),
     "yaml": frozenset({".yml", ".yaml"}),
 }
 # Official double-suffix entries: `Path.suffix` of `x.sh.in` is `.in`, so match the file name.

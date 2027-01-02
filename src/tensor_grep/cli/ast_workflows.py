@@ -91,6 +91,7 @@ from tensor_grep.cli.ast_workflow_rules import (
 from tensor_grep.cli.ast_workflow_rules import (
     main_entry as main_entry,
 )
+from tensor_grep.cli.marked_text import disclose_unsearched_sources
 from tensor_grep.cli.scan_guardrails import BroadScanRefusedError, ensure_scan_not_broad
 
 if TYPE_CHECKING:
@@ -508,6 +509,7 @@ def run_command(
         ast_stdin=stdin,
         ast_stdin_input=stdin_input,
         glob=list(globs or []),
+        json_mode=json_mode,
     )
     try:
         backend = _select_ast_backend_for_pattern(cfg, pattern)
@@ -605,8 +607,6 @@ def run_command(
         return _ast_search_backend_error(
             str(exc), pattern, search_path, json_mode=json_mode, backend_name=backend_name
         )
-
-    from tensor_grep.cli.marked_text import disclose_unsearched_sources
 
     missed = disclose_unsearched_sources(all_results, backend, [search_path], candidate_files, cfg)
 
