@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import _thread
 import os
 import signal
 import sys
+from collections import deque
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -175,3 +178,36 @@ def test_ctrl_c_does_not_hide_an_incomplete_rollback(
 
     assert signal_cleanup.signalled()
     assert signal_cleanup._held is False, "the hold must end with the undo"
+
+
+def _fail_with_ctrl_c_pending(missing: Path) -> None:
+    """A system call that fails while a Ctrl+C arrives: Python runs the handler only at its next
+    call. Both happen inside one C call, as ``raise_signal`` would run the handler at once.
+    """
+    calls = [partial(_thread.interrupt_main, signal.SIGINT), partial(os.stat, str(missing))]
+    deque(map(partial.__call__, calls), maxlen=0)
+
+
+def test_ctrl_c_during_a_failing_call_still_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, checkpoint_id = _project(tmp_path)
+    identity = checkpoint_store.dir_identity
+    checked: list[Path] = []
+
+    def fail_for_the_second_file(folder: Path) -> tuple[int, int]:
+        checked.append(folder)
+        if len(checked) == 2:  # a.txt and extra.txt are changed by now
+            _fail_with_ctrl_c_pending(root / "missing")
+        return identity(folder)
+
+    monkeypatch.setattr(checkpoint_store, "dir_identity", fail_for_the_second_file)
+
+    try:
+        with pytest.raises(FileNotFoundError):
+            checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+    except KeyboardInterrupt:  # would end the whole test run
+        pytest.fail("the interruption replaced the error")
+
+    assert signal_cleanup.signalled()
+    assert _left(root) == WORKING
