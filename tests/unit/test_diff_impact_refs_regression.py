@@ -81,7 +81,7 @@ def test_imported_alias_call_disables_uncalled_cap_and_preserves_gate_exit(
 
     assert payload["caller_count"] == 1
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "high"
+    assert payload["risk_tier"] == "critical"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
     assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
@@ -733,8 +733,8 @@ def test_alias_call_counts_like_a_direct_call(tmp_path: Path, monkeypatch: Any) 
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["caller_count"] == 1
-    assert payload["blast_radius_score"] == 0.591
-    assert payload["risk_tier"] == "high"
+    assert payload["blast_radius_score"] == 0.882
+    assert payload["risk_tier"] == "critical"
     assert payload["risk_cap_evidence"] == "complete"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
@@ -903,7 +903,7 @@ def test_malformed_test_reference_lookup_preserves_payload_and_exit(
         "callers": [],
         "affected_files": ["pkg/core.py"],
         "affected_tests": ["tests/test_broken.py"],
-        "blast_radius_score": 1.0,
+        "blast_radius_score": 0.833,
         "risk_tier": "critical",
         "partial": False,
         "downgrade_reasons": [],

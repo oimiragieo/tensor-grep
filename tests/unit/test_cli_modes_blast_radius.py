@@ -1866,12 +1866,8 @@ def test_blast_radius_json_returns_transitive_symbol_radius(tmp_path):
     assert payload["files"][0] == str(module_path.resolve())
     assert payload["affected_files"] == payload["files"]
     assert payload["blast_radius_score"] is not None
-    # H6 audit: `blast_radius_score` is `round(min(1.0, evidence_score /
-    # evidence_denominator), 3)` with a non-negative numerator and a `max(1, ...)`
-    # denominator (repo_map.py:19307), so it can never be negative and the upper clamp
-    # makes >1.0 unreachable -- pin the exact value this deterministic fixture produces
-    # (verified 3x): 0.75.
-    assert payload["blast_radius_score"] == 0.75
+    # H6 audit: pin the exact value this deterministic fixture produces: n / (n + 0.4), n = 5.
+    assert payload["blast_radius_score"] == 0.926
     assert str(service_path.resolve()) in payload["files"]
     assert str(api_path.resolve()) in payload["files"]
     assert payload["tests"][0] == str(test_path.resolve())
