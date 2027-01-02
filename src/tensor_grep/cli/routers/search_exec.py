@@ -1202,7 +1202,15 @@ def _execute_search_command(
     else:
         from tensor_grep.cli.formatters.ripgrep_fmt import RipgrepFormatter
 
-        formatter = RipgrepFormatter(config=config)
+        # rg's rule: a folder or several paths name the file, however many of them matched.
+        # Applied here, not to `config` above: with_filename changes backend selection.
+        names_files = not config.no_filename and (
+            len(paths_to_search) > 1
+            or any(path != "-" and Path(path).is_dir() for path in paths_to_search)
+        )
+        formatter = RipgrepFormatter(
+            config=dataclasses.replace(config, with_filename=True) if names_files else config
+        )
 
     _safe_stdout_line(formatter.format(all_results))
     _emit_stats()
