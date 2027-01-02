@@ -183,7 +183,8 @@ def test_streaming_passthrough_atexit_handler_kills_running_child(
     proc_mock = _make_fake_popen(returncode=0)
     proc_mock.poll.return_value = None  # still running when atexit fires
 
-    def _fake_terminate_child(proc: subprocess.Popen[bytes]) -> None:
+    def _fake_terminate_child(proc: subprocess.Popen[bytes], *, patient: bool) -> None:
+        assert not patient, "only a native `tg run` may take its time"
         terminate_called["n"] += 1
 
     monkeypatch.setattr(bootstrap, "_popen_child", lambda _argv: proc_mock)
@@ -210,7 +211,7 @@ def test_keyboard_interrupt_forwards_and_reraises(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(bootstrap, "_popen_child", lambda _argv: proc_mock)
     monkeypatch.setattr(bootstrap, "run_subprocess", _ORIG_RUN_SUBPROCESS)
-    monkeypatch.setattr(bootstrap, "_terminate_child", lambda p: term_calls.append(p))
+    monkeypatch.setattr(bootstrap, "_terminate_child", lambda p, patient: term_calls.append(p))
 
     with pytest.raises(KeyboardInterrupt):
         bootstrap._streaming_passthrough_returncode(["fake-binary"])
