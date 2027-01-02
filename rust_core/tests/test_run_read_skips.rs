@@ -70,6 +70,42 @@ fn a_hard_linked_file_is_searched_but_never_rewritten() {
     }
 }
 
+#[test]
+fn no_write_route_replaces_a_hard_linked_file() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("b.py"), "foo(2)\n").unwrap();
+    fs::hard_link(src.join("b.py"), dir.path().join("second_name.py")).unwrap();
+    fs::write(
+        dir.path().join("batch.json"),
+        r#"{"rewrites":[{"pattern":"foo($A)","replacement":"bar($A)","lang":"python"}]}"#,
+    )
+    .unwrap();
+    let single = ["-p", "foo($A)", "--rewrite", "bar($A)"];
+    let batch = ["--batch-rewrite", "batch.json"];
+    for (rules, flags) in [
+        (&single[..], &["--verify"][..]),
+        (&single[..], &["--json"]),
+        (&batch[..], &[]),
+    ] {
+        let mut args = vec!["run", "--lang", "python", "--apply"];
+        args.extend_from_slice(rules);
+        args.extend_from_slice(flags);
+        args.push("src");
+        let (code, out, err) = tg(dir.path(), &args);
+        assert_ne!(code, Some(0), "{args:?}\n{out}\n{err}");
+        assert!(
+            format!("{out}{err}").contains("multiply-linked"),
+            "{args:?}\n{out}\n{err}"
+        );
+        // Still one file under two names.
+        fs::write(dir.path().join("second_name.py"), "foo(9)\n").unwrap();
+        assert_eq!(fs::read_to_string(src.join("b.py")).unwrap(), "foo(9)\n");
+        fs::write(dir.path().join("second_name.py"), "foo(2)\n").unwrap();
+    }
+}
+
 fn utf16(text: &str) -> Vec<u8> {
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
