@@ -170,6 +170,8 @@ def test_create_checkpoint_refuses_symlinked_ancestor_directory(tmp_path: Path) 
     (outside / "b.txt").write_text("SECRET-OUT-OF-ROOT-VIA-ANCESTOR\n", encoding="utf-8")
 
     link = _plant_ancestor_link_or_skip(repo, "a", outside)
+    # Ignored, the link itself is not saved, so only this guard stands before `a/b.txt`.
+    (repo / ".git" / "info" / "exclude").write_text("a\n", encoding="utf-8")
 
     assert (link / "b.txt").resolve() == (outside / "b.txt").resolve(), (
         "fixture is vacuous: the ancestor link does not resolve into the out-of-root dir"

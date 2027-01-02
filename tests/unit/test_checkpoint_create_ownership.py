@@ -681,3 +681,29 @@ def test_checkpoint_copies_are_owner_only(tmp_path: Path, storage_exists: bool) 
         finally:
             winsec.close_handle(handle)
         assert queried is not None and set(queried[1]) == {sid}, (path, queried)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+@pytest.mark.parametrize("mask", [0o000, 0o022], ids=["umask-000", "umask-022"])
+@requires_checkpoint_creation
+def test_checkpoint_folders_are_private_and_undo_restores_modes(tmp_path: Path, mask: int) -> None:
+    source = tmp_path / "pkg" / "a.py"
+    source.parent.mkdir()
+    source.write_text("a\n", encoding="utf-8")
+    source.chmod(0o640)
+    previous = os.umask(mask)
+    try:
+        created = checkpoint_store.create_checkpoint(str(tmp_path))
+    finally:
+        os.umask(previous)
+    storage = tmp_path / ".tensor-grep" / "checkpoints"
+
+    assert storage.stat().st_mode & 0o777 == 0o700
+    assert (storage / created.checkpoint_id).stat().st_mode & 0o777 == 0o700
+
+    source.write_text("changed\n", encoding="utf-8")
+    source.chmod(0o600)
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(tmp_path))
+
+    assert source.read_text(encoding="utf-8") == "a\n"
+    assert source.stat().st_mode & 0o777 == 0o640

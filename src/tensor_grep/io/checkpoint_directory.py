@@ -372,7 +372,7 @@ class CheckpointDirectoryOwner:
         return identity
 
     def create_directory(self, path: Path, *, owner_only: bool = False) -> tuple[int, int]:
-        """``owner_only`` applies on Windows, and is inherited by what is created below."""
+        """``owner_only``: mode 0700, or on Windows a descriptor that content below inherits."""
         key = self._key(path)
         if key in self._handles:
             raise FileExistsError(
@@ -380,7 +380,7 @@ class CheckpointDirectoryOwner:
             )
         if os.name == "posix":
             parent_fd = self._parent_descriptor(path)
-            os.mkdir(path.name, dir_fd=parent_fd)
+            os.mkdir(path.name, 0o700 if owner_only else 0o777, dir_fd=parent_fd)
             self._created_paths.append(path)
             _fsync_directory(parent_fd)
             descriptor = os.open(path.name, self._posix_flags(), dir_fd=parent_fd)
