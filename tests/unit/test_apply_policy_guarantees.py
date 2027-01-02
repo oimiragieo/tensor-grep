@@ -6,6 +6,7 @@ import codecs
 import importlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -322,3 +323,208 @@ def test_an_unusable_command_is_reported_when_the_policy_is_loaded(
         apply_policy.load_apply_policy(str(_policy(tmp_path, command)))
 
     assert excinfo.value.details[0]["field"] == "lint_cmd", excinfo.value.details
+
+
+# THE TABLE: the native program follows the same rows (rust_core/tests/test_inserted_name_rule.rs).
+# Known checking tools with the name as an argument of its own, nothing before it but a
+# subcommand or a flag that takes no value.
+_TOOLS = [
+    "eslint --fix $file",
+    "ruff check --fix $file",
+    "black --check $file",
+    "mypy.exe --strict $file",
+    "python -B -m ruff --fix $file",
+    "python -m mypy --strict $file",
+]
+# The name directly after the program is data for any program.
+_FILE_FIRST = "eslint $file --fix"
+# Everything else: a program that may read an argument as code, one that is not on the list, or
+# an option before the name that may take it as its value.
+_OTHERS = [
+    'sh -c "cat $file"',
+    """python -c "print('$file')" """,
+    "python3.12 --check $file",
+    """node -e "f('$file')" """,
+    'env sh -c "cat $file"',
+    "xargs -0 cat $file",
+    "sometool --check $file",
+    "uv run mypy --strict $file",
+    "npx eslint --fix $file",
+    "python -m timeit --setup $file",
+    "eslint -c $file",
+    "eslint --config $file",
+    "eslint --rulesdir $file",
+    "eslint --resolve-plugins-relative-to $file",
+    "eslint --max-warnings 0 $file",
+    "eslint --fix=$file",
+    "prettier --plugin $file",
+]
+
+
+def _takes(
+    base: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    template: str,
+    file: str,
+    working: str,
+    repositories: tuple[str, ...],
+) -> bool:
+    """Whether ``template``, typed in ``working``, takes ``file``. The policy root lies elsewhere,
+    so the whole path is inserted."""
+    path = base / file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x\n", encoding="utf-8")
+    for repository in repositories:
+        (base / repository / ".git").mkdir(parents=True, exist_ok=True)
+    elsewhere = base / "elsewhere"
+    elsewhere.mkdir(exist_ok=True)
+    monkeypatch.chdir(base / working)
+    started = _record_spawns(monkeypatch)
+    if template.startswith("lint.cmd "):
+        batch = str(base / "elsewhere-tools" / "lint.cmd")
+        monkeypatch.setattr(apply_policy.shutil, "which", lambda *_a, **_k: batch)
+    inserted = apply_policy._policy_file_arg(path, working_root=elsewhere)
+    apply_policy._run_policy_command("lint", template, elsewhere, 10, inserted=inserted)
+    return bool(started)
+
+
+def _below(base: Path, monkeypatch: pytest.MonkeyPatch, above: str, template: str) -> bool:
+    project = f"{above}/project"
+    return _takes(base, monkeypatch, template, f"{project}/a.py", project, (project,))
+
+
+@pytest.mark.parametrize(
+    "above", ["a (b)", "o'brien", "R&D", "a;b", "\uff08\u65b0\uff09", "a\u3000b"]
+)
+def test_a_checking_tool_takes_a_name_below_the_users_own_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, above: str
+) -> None:
+    for template in [*_TOOLS, _FILE_FIRST]:
+        assert _below(tmp_path, monkeypatch, above, template), template
+
+
+@pytest.mark.parametrize("above", ["a$(x)", "a${x}", "a`b"])
+def test_an_expansion_above_the_project_is_refused_where_a_plain_name_is_needed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, above: str
+) -> None:
+    for template in _TOOLS:
+        assert not _below(tmp_path, monkeypatch, above, template), template
+
+
+# Quote, backslash, `$`, `%`, `&`, `|`, `<`, `>`, `^`, space.
+@pytest.mark.parametrize(
+    "mark",
+    list("\uff02\uff3c\uff04\uff05\uff06\uff5c\uff1c\uff1e\uff3e\u2003"),
+)
+def test_what_a_code_page_turns_into_syntax_is_refused_above_the_project_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mark: str
+) -> None:
+    for template in [*_TOOLS, "tool $file"]:
+        assert _below(tmp_path, monkeypatch, f"a{mark}b", template) is (os.name != "nt"), template
+
+
+@_WINDOWS
+@pytest.mark.parametrize("above", ["\uff08\u65b0\uff09", "a\u3000b"])
+def test_a_batch_file_gets_the_full_code_page_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, above: str
+) -> None:
+    assert not _below(tmp_path, monkeypatch, above, "lint.cmd $file")
+
+
+@pytest.mark.parametrize("above", ["a (b)", "o'brien", "R&D", "a;b"])
+def test_every_other_command_has_the_whole_path_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, above: str
+) -> None:
+    for template in _OTHERS:
+        assert not _below(tmp_path, monkeypatch, above, template), template
+
+
+@pytest.mark.parametrize("name", ["a (b)/x.py", "app/(group)/page.tsx", "a;b/x.py"])
+def test_folder_names_inside_a_repository_still_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    project = ("up/project", ("up/project",))
+    file = f"up/project/{name}"
+
+    for template in ["tool $file", _FILE_FIRST]:
+        assert _takes(tmp_path, monkeypatch, template, file, *project), template
+    for template in _TOOLS:
+        assert not _takes(tmp_path, monkeypatch, template, file, *project), template
+
+
+def test_a_git_folder_inside_a_crafted_folder_does_not_hide_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def takes(working: str, repositories: tuple[str, ...], template: str) -> bool:
+        return _takes(tmp_path, monkeypatch, template, "project/a;b/a.py", working, repositories)
+
+    crafted = "project/a;b"
+    # The user stands above it.
+    assert not takes("project", (crafted,), _TOOLS[0])
+    # The user stands in it: a folder of their own now, for a normal tool only.
+    assert takes(crafted, (crafted,), _TOOLS[0])
+    assert not takes(crafted, (crafted,), _OTHERS[0])
+    # It is a submodule: the outer repository decides.
+    assert not takes(crafted, ("project", crafted), _TOOLS[0])
+
+
+@pytest.mark.parametrize("above", ["a (b)", "o'brien", "R&D", "a;b"])
+def test_a_normal_tool_receives_that_path_as_one_argument(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, above: str
+) -> None:
+    rustc = shutil.which("rustc")
+    if rustc is None:
+        pytest.skip("no rustc to build the argument printer")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    source = tools / "printer.rs"
+    source.write_text(
+        'fn main() { for a in std::env::args().skip(1) { println!("[{a}]") } }', encoding="utf-8"
+    )
+    suffix = ".exe" if os.name == "nt" else ""
+    printer = tools / f"printer{suffix}"
+    subprocess.run([rustc, str(source), "-o", str(printer)], check=True)
+    project = tmp_path / above / "project"
+    (project / ".git").mkdir(parents=True)
+    (project / "a.py").write_text("x\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(project)
+    inserted = apply_policy._policy_file_arg(project / "a.py", working_root=elsewhere)
+    outputs: list[str] = []
+    real = apply_policy.run_contained_command
+
+    def keep(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        completed = real(argv, **options)
+        outputs.append(completed.stdout)
+        return completed
+
+    monkeypatch.setattr(apply_policy, "run_contained_command", keep)
+    for tool, options in [
+        ("eslint", "--fix"),
+        ("ruff", "check --fix"),
+        ("black", "--check"),
+        ("mypy", "--strict"),
+    ]:
+        programs = [tools / f"{tool}{suffix}"]
+        shutil.copy(printer, programs[0])
+        if os.name == "nt":
+            programs.append(tools / f"{tool}.cmd")
+            programs[1].write_text(f'@"{printer}" %*\r\n', encoding="utf-8")
+        for program in programs:
+            command = f'"{program.as_posix()}" {options} $file'
+            result = apply_policy._run_policy_command(
+                "lint", command, elsewhere, 30, inserted=inserted
+            )
+            assert result["passed"], (command, result)
+            expected = [f"[{argument}]" for argument in [*options.split(), inserted]]
+            assert outputs[-1].splitlines() == expected, command
+
+
+@pytest.mark.parametrize("name", ["CHECKING_TOOLS", "BEFORE_THE_NAME"])
+def test_both_programs_hold_the_same_lists(name: str) -> None:
+    source = Path(__file__).parents[2] / "rust_core" / "src" / "trusted_program.rs"
+    found = re.search(rf"const {name}: &\[&str\] = &\[(.*?)\];", source.read_text("utf-8"), re.S)
+    if found is None:
+        pytest.skip("the native program does not hold the list yet")
+    assert set(re.findall(r'"([^"]+)"', found[1])) == getattr(apply_policy, f"_{name}")

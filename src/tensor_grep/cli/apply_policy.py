@@ -495,6 +495,17 @@ _PLAIN_NAME = re.compile(r"[\w./\\:-]+", re.ASCII) if os.name == "nt" else re.co
 # These run their arguments as commands or code; PowerShell and make go by prefix and suffix.
 _WRAPPERS = {"cmd", "ssh", "wsl", "parallel", "watch", "just"}
 # Modules that read a file named after them; `python -m` is no option in front of these.
+# Checking and formatting tools that only read the files named to them, and what may stand between
+# such a tool and the name: subcommands, and flags that take no value. The native program holds the
+# same lists (rust_core/src/trusted_program.rs).
+_CHECKING_TOOLS = frozenset(
+    "eslint prettier stylelint biome tsc ruff black isort flake8 pylint mypy pyright bandit "
+    "rustfmt gofmt golangci-lint clang-format clang-tidy shellcheck rubocop".split()
+)
+_BEFORE_THE_NAME = frozenset(
+    "check format run lint ci -- --check --fix --strict --diff --write --quiet --verbose "
+    "--no-cache".split()
+)
 _PYTHON = re.compile(r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?", re.IGNORECASE)
 _READING_MODULES = frozenset(
     "py_compile compileall mypy ruff pytest flake8 pylint black isort pyright bandit".split()
@@ -523,7 +534,15 @@ def _command_line(argv: list[str], inserted: str | None) -> str:
     return " ".join(parts)
 
 
-def _changes_in_ansi(name: str) -> bool:
+def _breaks_out(character: str, mark: bytes) -> bool:
+    """Whether ``mark`` can end an argument or be read as syntax. The wide space (U+3000) only
+    becomes a space, and an argument that holds it is always quoted."""
+    if mark == b" ":
+        return character != "\u3000"
+    return mark in b'"\\$`%&|<>^' or mark[0] < 32 or mark[0] == 127
+
+
+def _changes_in_ansi(name: str, counts: Callable[[str, bytes], bool] | None = None) -> bool:
     """Whether the system ANSI code page, or 1252, turns a non-ASCII character of ``name`` into an
     ASCII character that is not a letter, a digit or ``?``."""
     if sys.platform != "win32":
@@ -537,7 +556,8 @@ def _changes_in_ansi(name: str) -> bool:
             codecs.code_page_encode(1252, character, "replace")[0],
         ):
             if len(form) == 1 and form.isascii() and not (form.isalnum() or form == b"?"):
-                return True
+                if counts is None or counts(character, form):
+                    return True
     return False
 
 
@@ -588,6 +608,53 @@ def _needs_plain_name(argv: list[str]) -> bool:
             or _runs_its_arguments(argument)
         )
     return False
+
+
+def _takes_it_as_an_argument(argv: list[str]) -> bool:
+    """Whether a known checking tool gets the name as an argument of its own: the program, or
+    ``python -m`` with a checking module, then only ``_BEFORE_THE_NAME`` up to each
+    placeholder."""
+    program, arguments = argv[0], argv[1:]
+    if _PYTHON.fullmatch(_base_name(program)):
+        if "-m" not in arguments:
+            return False
+        at = arguments.index("-m")
+        flags = {"-B", "-u", "-I", "-E", "-3"}
+        module = arguments[at + 1 : at + 2]
+        if not set(arguments[:at]) <= flags or not set(module) & _READING_MODULES:
+            return False
+        arguments = arguments[at + 2 :]
+    elif re.sub(r"\.(exe|cmd)$", "", _base_name(program).lower()) not in _CHECKING_TOOLS:
+        return False
+    return all(
+        _FILE_PLACEHOLDER.fullmatch(argument)
+        and all(
+            _FILE_PLACEHOLDER.fullmatch(before) or before in _BEFORE_THE_NAME
+            for before in arguments[:index]
+        )
+        for index, argument in enumerate(arguments)
+        if _FILE_PLACEHOLDER.search(argument)
+    )
+
+
+def _split_at_project(inserted: str, root: Path) -> tuple[str, str]:
+    """``(above, below)``: ``below`` is what of the inserted name lies under the outermost of the
+    repository root, ``root`` and the current folder. A ``.git`` does not show that the folders
+    above it are the user's own, so it only adds to what is judged."""
+    full = Path(os.path.abspath(os.path.join(root, inserted)))
+    marked = [d for d in full.parents if any(os.path.exists(d / m) for m in (".git", ".jj"))]
+    folders = [*marked[-1:], Path(os.path.abspath(root))]
+    try:
+        folders.append(Path.cwd())
+    except OSError:  # deleted from under us
+        pass
+    holding = [folder for folder in folders if full.is_relative_to(folder)]
+    if not holding:
+        return "", inserted
+    below = os.path.relpath(full, min(holding, key=lambda folder: len(folder.parts)))
+    if len(below) >= len(inserted.removeprefix("./")):
+        return "", inserted
+    return inserted[: -len(below)], below
 
 
 def _path_is_under(path: Path, root: Path) -> bool:
@@ -879,10 +946,21 @@ def _run_policy_command(
             passed=False, detail=f"{name} command executable {argv[0]!r}: {refusal}"
         )
     if inserted is not None:
-        refusal = batch_argument_refusal(str(resolved_path), [("edited file name", inserted)])
+        above, below = _split_at_project(inserted, cwd)
+        program = resolved_path.name.lower().rstrip(". ")
+        cmd_exe = program in ("cmd", "cmd.exe")
+        # cmd.exe reads the whole line; a batch file gets what is above the project as it is,
+        # but `%`, which would be expanded.
+        seen_by_cmd = inserted if cmd_exe or "%" in inserted else below
+        refusal = batch_argument_refusal(str(resolved_path), [("edited file name", seen_by_cmd)])
         if refusal is not None:
             return _command_result(passed=False, detail=f"{name} command not run: {refusal}.")
-        if _changes_in_ansi(inserted):
+        takes_it = _takes_it_as_an_argument(template)
+        if takes_it and not cmd_exe and not program.endswith((".cmd", ".bat")):
+            misread = _changes_in_ansi(below) or _changes_in_ansi(above, _breaks_out)
+        else:
+            misread = _changes_in_ansi(inserted)
+        if misread:
             return _command_result(
                 passed=False,
                 detail=(
@@ -890,7 +968,12 @@ def _run_policy_command(
                     f"the file name {inserted!r} into a space or punctuation; rename it."
                 ),
             )
-        if not _PLAIN_NAME.fullmatch(inserted) and _needs_plain_name(template):
+        if takes_it:
+            expands = any(mark in inserted for mark in ("$(", "${", "`"))
+            unplain = expands or not _PLAIN_NAME.fullmatch(below)
+        else:
+            unplain = not _PLAIN_NAME.fullmatch(inserted)
+        if unplain and _needs_plain_name(template):
             return _command_result(
                 passed=False,
                 detail=(
