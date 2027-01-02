@@ -22,6 +22,7 @@ from tensor_grep.cli import lang_registry, repo_map
 from tensor_grep.cli.diff_impact_cap import (
     apply_evidence_floor,
     collect_test_reference_evidence,
+    defining_files,
     radius_is_doubtful,
     risk_cap_evidence_status,
 )
@@ -1248,6 +1249,7 @@ def build_diff_blast_radius(
     constant_resolution_incomplete = False
     resolution_gaps_count = 0
 
+    defined_in = defining_files(repo_m.get("symbols", []))
     for sym in to_look_up:
         symbol_name = str(sym.get("name", ""))
         if not symbol_name:
@@ -1283,7 +1285,7 @@ def build_diff_blast_radius(
                 deadline_monotonic=deadline_monotonic,
             )
 
-            if radius_is_doubtful(sym_radius):
+            if radius_is_doubtful(sym_radius, len(defined_in.get(symbol_name, ()))):
                 symbol_evidence_complete = False
 
         # `dist/` and the like are not walked: a use there is in no count.

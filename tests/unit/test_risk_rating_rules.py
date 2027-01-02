@@ -45,6 +45,9 @@ _DYNAMIC = "import core\nname = input()\ngetattr(core, name)()\n"
 _UNPARSEABLE = "from core import run\ndef (:\n"
 
 # Each row: a diff, and the same diff with one more file, symbol, use or caller.
+_TWINS: dict[str, str | bytes] = {"util.py": _CORE, "leaf.py": _CORE}
+_CALLS = "from {} import run\n\ndef {}():\n    return run()\n"
+
 _EXTENSIONS: dict[str, tuple[dict, dict, dict, dict]] = {
     "unused_function_beside_many_documents": (
         _DOCS,
@@ -69,6 +72,18 @@ _EXTENSIONS: dict[str, tuple[dict, dict, dict, dict]] = {
         {"core.py": 2},
         {"core.py": _CORE, "bad.py": _UNPARSEABLE, "a.py": "import core\ncore.run\n"},
         {"core.py": 2},
+    ),
+    "caller_of_one_of_two_definitions": (
+        _TWINS,
+        {"util.py": 2},
+        {**_TWINS, "a.py": _CALLS.format("util", "one")},
+        {"util.py": 2},
+    ),
+    "caller_of_the_other_definition": (
+        _TWINS,
+        {"util.py": 2},
+        {**_TWINS, "b.py": _CALLS.format("leaf", "two")},
+        {"util.py": 2},
     ),
 }
 
@@ -133,5 +148,14 @@ def test_one_readable_caller_does_not_hide_an_unread_one(
     files = {"core.py": _CORE, "one.py": _CALL.format("one"), path: second}
     payload = _impact(tmp_path, files, {"core.py": 2})
 
+    assert _RANK[payload["risk_tier"]] >= _RANK["high"]
+    assert "incomplete_evidence" in payload["risk_reasons"]
+
+
+def test_a_name_defined_in_two_files_stays_doubtful_with_a_caller(tmp_path: Path) -> None:
+    files = {**_TWINS, "a.py": _CALLS.format("util", "one")}
+    payload = _impact(tmp_path, files, {"util.py": 2})
+
+    assert payload["caller_count"] == 1
     assert _RANK[payload["risk_tier"]] >= _RANK["high"]
     assert "incomplete_evidence" in payload["risk_reasons"]

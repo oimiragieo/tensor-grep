@@ -13,7 +13,15 @@ from tensor_grep.cli.repo_map_coverage_gaps import blocking_gaps
 from tensor_grep.cli.sql_query import _IMPORT_BEARING_SUFFIXES
 
 
-def radius_is_doubtful(radius: dict[str, Any]) -> bool:
+def defining_files(symbols: list[dict[str, Any]]) -> dict[str, set[str]]:
+    """The files that define each name, in one pass over the map."""
+    files: dict[str, set[str]] = {}
+    for symbol in symbols:
+        files.setdefault(str(symbol.get("name")), set()).add(str(symbol.get("file")))
+    return files
+
+
+def radius_is_doubtful(radius: dict[str, Any], files_defining: int) -> bool:
     """Whether one changed symbol's caller count may be short, or be another symbol's."""
     callers = radius.get("callers")
     return bool(
@@ -22,6 +30,8 @@ def radius_is_doubtful(radius: dict[str, Any]) -> bool:
         or radius.get("result_incomplete")
         or not isinstance(callers, list)
         or len(radius.get("definitions") or []) > 1
+        # A caller's import narrows `definitions`; the other file's callers stay uncertain.
+        or files_defining > 1
         # One caller that was found does not show that an unread file holds no other.
         or blocking_gaps(radius.get("resolution_gaps") or [], answer_empty=True)
     )
