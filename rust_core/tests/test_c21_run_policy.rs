@@ -63,6 +63,12 @@ fn without_times(value: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(without_times),
         // A checkpoint id also turns up inside `undo_argv` and messages.
         Value::String(text) if text.contains("ckpt-") => *text = "ckpt".into(),
+        // The folder with the saved copies is named after the time of the undo.
+        Value::String(text) => {
+            if let Some(at) = text.find("saved").filter(|_| text.contains("is kept in")) {
+                text.truncate(at);
+            }
+        }
         _ => {}
     }
 }

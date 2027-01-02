@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import IO, Any
@@ -553,13 +555,14 @@ def create_new_restricted(
     return handle
 
 
-def create_directory_restricted(path: str, sid: str, *, exist_ok: bool = True) -> bool:
-    """``CreateDirectoryW`` with a PROTECTED descriptor ``D:P(A;OICI;FA;;;<sid>)``: the directory (and
-    what it will contain) is user-only from the first instant, with no grants inherited from the
-    parent (which on a multi-account machine may hand other accounts Modify / delete rights).
-    True if created, or if it exists and exist_ok is set; False on failure."""
+@contextmanager
+def restricted_directory_attributes(sid: str) -> Iterator[Any | None]:
+    """``SECURITY_ATTRIBUTES`` with the PROTECTED descriptor ``D:P(A;OICI;FA;;;<sid>)``, for a call
+    that creates a directory: it and what it will contain is user-only from the first instant, with
+    no grants inherited from the parent. Yields ``None`` on any failure (fail closed)."""
     if sys.platform != "win32":
-        return False
+        yield None
+        return
     import ctypes
     from ctypes import wintypes
 
@@ -580,20 +583,37 @@ def create_directory_restricted(path: str, sid: str, *, exist_ok: bool = True) -
     ]
     adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
     k32.LocalFree.argtypes = [ctypes.c_void_p]
-    k32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
-    k32.CreateDirectoryW.restype = wintypes.BOOL
     descriptor = ctypes.c_void_p()
     if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         f"D:P(A;OICI;FA;;;{sid})", 1, ctypes.byref(descriptor), None
     ):
-        return False
+        yield None
+        return
     try:
         attrs = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), descriptor, False)
-        if k32.CreateDirectoryW(path, ctypes.byref(attrs)):
-            return True
-        return exist_ok and int(ctypes.get_last_error()) == 183  # ERROR_ALREADY_EXISTS
+        yield ctypes.byref(attrs)
     finally:
         k32.LocalFree(descriptor)
+
+
+def create_directory_restricted(path: str, sid: str, *, exist_ok: bool = True) -> bool:
+    """``CreateDirectoryW`` with `restricted_directory_attributes` (on a multi-account machine the
+    parent may hand other accounts Modify / delete rights).
+    True if created, or if it exists and exist_ok is set; False on failure."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
+    k32.CreateDirectoryW.restype = wintypes.BOOL
+    with restricted_directory_attributes(sid) as attrs:
+        if attrs is None:
+            return False
+        if k32.CreateDirectoryW(path, attrs):
+            return True
+        return exist_ok and int(ctypes.get_last_error()) == 183  # ERROR_ALREADY_EXISTS
 
 
 def write_all(handle: Any, data: bytes) -> bool:

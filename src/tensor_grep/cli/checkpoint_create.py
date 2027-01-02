@@ -6,11 +6,13 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterable
 from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+from tensor_grep.cli.checkpoint_scope import scope_violation
 from tensor_grep.cli.git_project_config import GitRefused
 
 if TYPE_CHECKING:
@@ -111,6 +113,29 @@ def build_output_check(git_ls_files: Callable[..., list[str]]) -> Callable[[Path
     return is_build_output
 
 
+def _refuse_links_undo_cannot_restore(snapshot_dir: Path, links: Iterable[str]) -> None:
+    """Run undo's own check on the copied links: where it refuses one, undo restores no file."""
+    from tensor_grep.cli.checkpoint_undo_io import stage_snapshot_entry
+
+    resolved = snapshot_dir.resolve()
+    refused = []
+    with tempfile.TemporaryDirectory(prefix="tg-link-check-") as staging:
+        for number, rel in enumerate(links):
+            staged = Path(staging) / str(number)
+            try:
+                stage_snapshot_entry(snapshot_dir, resolved, snapshot_dir / rel, staged, rel)
+            except (ValueError, RuntimeError):  # RuntimeError: a symlink loop
+                refused.append(rel)
+    if refused:
+        shown = ", ".join(repr(rel) for rel in refused[:5])
+        more = f" (+{len(refused) - 5} more)" if len(refused) > 5 else ""
+        raise ValueError(
+            f"Checkpoint refused: undo could not restore these symlinks: {shown}{more}. "
+            "Each target is absolute or outside the checkpoint root. Make the link relative "
+            "and inside the root, remove it, or leave it out with --paths."
+        )
+
+
 def create_checkpoint_with_owner(
     scope: _CheckpointScope,
     paths: list[str] | None,
@@ -171,6 +196,21 @@ def create_checkpoint_with_owner(
             for key, value in entries.items()
             if store.matches_scoped_paths(key, scoped_paths)
         }
+        # Undo applies the same rule to every entry of a scoped checkpoint.
+        for rel in entries:
+            if message := scope_violation(
+                root_resolved, root / rel, rel, scoped_paths, "Target path"
+            ):
+                raise ValueError(
+                    f"Checkpoint refused, undo would refuse it: {message}. "
+                    "Add the link target to --paths, or leave the link out."
+                )
+
+    unmatched_paths = [
+        scoped
+        for scoped in scoped_paths or []
+        if not any(store.matches_scoped_paths(key, [scoped]) for key in entries)
+    ]
 
     # Check budgets before creating any snapshot directories.
     store._check_checkpoint_disk_budget(root, entries)
@@ -181,25 +221,31 @@ def create_checkpoint_with_owner(
     try:
         owner.ensure_storage(root, storage_dir)
         checkpoint_dir = storage_dir / checkpoint_id
-        owner.create_directory(checkpoint_dir)
+        owner.create_directory(checkpoint_dir, owner_only=True)
         snapshot_dir = checkpoint_dir / store._SNAPSHOT_SUBDIR
         owner.create_directory(snapshot_dir)
 
-        for relative_path, exists in entries.items():
-            if not exists:
-                continue
-            try:
-                owner.copy_snapshot_file(root, snapshot_dir, relative_path)
-            except _SnapshotCopyLimitExceededError as exc:
-                raise store.CheckpointBudgetExceededError(
-                    f"Checkpoint refused: {relative_path!r} {exc.strerror} (raise "
-                    f"{store._CHECKPOINT_MAX_FILE_BYTES_ENV} or "
-                    f"{store._CHECKPOINT_MAX_TOTAL_BYTES_ENV} to allow a larger snapshot)."
-                ) from exc
-            except OSError as exc:
-                if "refuses a reparse point" in str(exc) or "is not a real directory" in str(exc):
-                    store._resolve_parent_within_root(root, root_resolved, relative_path)
-                raise
+        # Links first: a refused link then leaves no copy of any file behind.
+        saved = [rel for rel, exists in entries.items() if exists]
+        links = {rel for rel in saved if (root / rel).is_symlink()}
+        for batch in (sorted(links), [rel for rel in saved if rel not in links]):
+            for relative_path in batch:
+                try:
+                    owner.copy_snapshot_file(root, snapshot_dir, relative_path)
+                except _SnapshotCopyLimitExceededError as exc:
+                    raise store.CheckpointBudgetExceededError(
+                        f"Checkpoint refused: {relative_path!r} {exc.strerror} (raise "
+                        f"{store._CHECKPOINT_MAX_FILE_BYTES_ENV} or "
+                        f"{store._CHECKPOINT_MAX_TOTAL_BYTES_ENV} to allow a larger snapshot)."
+                    ) from exc
+                except OSError as exc:
+                    if "refuses a reparse point" in str(exc) or "is not a real directory" in str(
+                        exc
+                    ):
+                        store._resolve_parent_within_root(root, root_resolved, relative_path)
+                    raise
+            if links.issuperset(batch):
+                _refuse_links_undo_cannot_restore(snapshot_dir, batch)
 
         result = store.CheckpointCreateResult(
             checkpoint_id=checkpoint_id,
@@ -212,6 +258,7 @@ def create_checkpoint_with_owner(
             skipped_nested_repos=skipped_nested_repos,
             scoped_paths=scoped_paths,
             label=normalized_label,
+            unmatched_paths=unmatched_paths,
         )
         store._write_checkpoint_metadata(
             root,

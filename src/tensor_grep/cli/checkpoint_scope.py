@@ -1,4 +1,4 @@
-"""Scoped-checkpoint (`tg checkpoint create --paths`) path confinement helpers.
+"""Checkpoint path rules: `--paths` confinement and what undo may overwrite or remove.
 
 Split out of ``checkpoint_store.py`` (file-size ratchet), mirroring ``checkpoint_retention.py``.
 """
@@ -9,12 +9,201 @@ import hashlib
 import math
 import os
 import stat
+import sys
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
+from uuid import uuid4
 
 from tensor_grep.cli.checkpoint_retention import _created_at_sort_key
+
+_JUNCTION = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+
+
+def linked_parent(root: Path, rel_paths: Iterable[str]) -> str | None:
+    """The first folder between ``root`` and one of ``rel_paths`` that is a link or junction.
+
+    Writing or removing below one reaches files under another name.
+    """
+    seen: set[Path] = set()
+    for rel in rel_paths:
+        folder = root
+        for part in PurePosixPath(rel).parts[:-1]:
+            folder = folder / part
+            if folder in seen:
+                continue
+            try:
+                info = folder.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                break
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _JUNCTION:
+                return folder.relative_to(root).as_posix()
+            seen.add(folder)
+    return None
+
+
+@dataclass
+class SavedCopies:
+    """What undo kept before it overwrote or removed it."""
+
+    folder: Path | None = None
+    files: list[str] = field(default_factory=list)
+    # What each file held when it was looked at. ``None``: this undo keeps no copies.
+    digests: dict[Path, bytes] | None = None
+
+    def check(self, path: Path, current: object) -> None:
+        """Refuse to destroy ``current`` unless it is what was looked at."""
+        if current is not None and self.digests is not None:
+            if self.digests.get(path) != _digest_of(current):
+                raise OSError(f"{str(path)!r} changed during undo, so it was left as it is")
+
+
+def _digest_of(content: Any) -> bytes:
+    """Of a file's bytes, or of a link's target text."""
+    data = content if isinstance(content, bytes) else os.fsencode(content.target)
+    return hashlib.sha256(data).digest()
+
+
+def _private_folder(folder: Path) -> None:
+    if sys.platform != "win32":
+        folder.mkdir(mode=0o700, exist_ok=True)
+        return
+    from tensor_grep.io import winsec
+
+    sid = winsec.current_user_sid()
+    if sid is None or not winsec.create_directory_restricted(str(folder), sid):
+        raise OSError(f"cannot create the owner-only folder {str(folder)!r}")
+
+
+def _keep_git_away(root: Path, folder: Path) -> None:
+    """``folder/.gitignore`` holds ``*``: the copies can hold what the project ignores, and not
+    every checkpoint has the ``.git/info/exclude`` entry (native tg writes none).
+    """
+    from tensor_grep.cli import checkpoint_undo_io
+
+    marker = folder / ".gitignore"
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{str(marker)!r} is not a regular file")
+        if marker.read_bytes() == b"*\n":
+            return
+        marker.unlink()
+    checkpoint_undo_io._write_for_this_user(root, marker, b"*\n")
+
+
+def save_current(
+    root: Path,
+    storage: Path,
+    doomed: Iterable[tuple[str, Path, Path | None]],
+) -> SavedCopies:
+    """Copy what undo is about to destroy into a new folder below ``storage``/saved.
+
+    ``doomed`` holds (relative path, file there now, snapshot copy that replaces it or ``None``
+    when it is removed). A file that already equals its snapshot copy needs none. Runs before
+    any change, so a copy that cannot be made stops the undo. Nothing here is ever deleted.
+    """
+    from tensor_grep.cli import checkpoint_undo_io
+
+    saved = SavedCopies(digests={})
+    assert saved.digests is not None
+    for rel, path, snapshot in doomed:
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        link = stat.S_ISLNK(info.st_mode)
+        if link:
+            content = os.fsencode(os.readlink(path))
+        elif stat.S_ISREG(info.st_mode):
+            content = path.read_bytes()
+        else:
+            continue  # nothing of its own to lose; the commit phase refuses it
+        saved.digests[path] = hashlib.sha256(content).digest()
+        if snapshot is not None and snapshot.is_symlink() == link:
+            kept = os.fsencode(os.readlink(snapshot)) if link else snapshot.read_bytes()
+            if kept == content:
+                continue
+        if saved.folder is None:
+            base = storage / "saved"
+            name = f"{datetime.now(UTC):%Y%m%d%H%M%S}-{uuid4().hex[:4]}"
+            if found := linked_parent(root, [(base / name / "x").relative_to(root).as_posix()]):
+                raise OSError(f"{found!r} is a link")
+            _private_folder(base)
+            _keep_git_away(root, base)
+            _private_folder(base / name)
+            saved.folder = base / name
+        copy = saved.folder / (f"{rel}.link" if link else rel)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint_undo_io._write_for_this_user(root, copy, content)
+        saved.files.append(rel)
+    saved.files.sort()
+    return saved
+
+
+def paths_modified_since_checkpoint(
+    created_at: str, resolved_targets: dict[str, Path]
+) -> tuple[list[str], list[str]]:
+    """Which targets were modified AFTER the checkpoint was taken (task #308).
+
+    `created_at` is an ISO time, or whole epoch seconds from a native `tg run --checkpoint`;
+    there the fraction is unknown, so files from that same second are not claimed.
+
+    mtime, not content hashing, is the discriminator on purpose. "Differs from the snapshot" is
+    the NORMAL case for undo and would flag every file every time, which is noise rather than
+    signal. "Changed since the checkpoint was taken" is the thing a caller cannot otherwise see.
+
+    Fails OPEN, deliberately and narrowly: an unparseable timestamp or an unstattable file yields
+    NO claim rather than a false one. This function only ever adds disclosure -- it gates no
+    behaviour, so a missing entry costs a caller information, while a fabricated entry would tell
+    them a file was clobbered when it was not. Under-claiming is the safer error here, and it is
+    the opposite of the fail-closed rule that applies to completeness fields.
+    """
+    known, threshold, raw_time = _created_at_sort_key(created_at)
+    if not known:
+        return [], []
+    if raw_time.isdigit():
+        threshold += 1
+
+    diverged: list[str] = []
+    unchecked: list[str] = []
+    for rel_path, target in resolved_targets.items():
+        try:
+            if target.is_file() and target.stat().st_mtime > threshold:
+                diverged.append(rel_path)
+        except OSError:
+            # Record unreadable files so missing mtime evidence is disclosed instead of dropped.
+            unchecked.append(rel_path)
+    return sorted(diverged), sorted(unchecked)
+
+
+def prune_emptied_folders(
+    root: Path, removed: list[Path], storage: Path, scoped_paths: list[str] | None
+) -> None:
+    """Remove the folders that removing ``removed`` left empty."""
+    for directory in undo_prune_candidates(root, removed):
+        # Never follow/remove symlinks: is_dir() follows links to dirs.
+        if directory.is_symlink() or not directory.is_dir() or directory == storage:
+            continue
+        try:
+            relative = directory.relative_to(root)
+        except ValueError:
+            continue
+        if any(part in {".git", storage.name} for part in relative.parts):
+            continue
+        if scoped_paths is not None and not matches_scoped_paths(relative.as_posix(), scoped_paths):
+            continue
+        try:
+            if not any(directory.iterdir()):
+                directory.rmdir()
+        except OSError:
+            pass
 
 
 def resolved_rel_within(root_resolved: Path, target: Path) -> str | None:
@@ -108,8 +297,11 @@ def unsaved_paths(
         return _content_digest(path) if path.is_file() else None
 
     rules = [p for p in {*entries, *new_paths} if p.split("/")[-1] == ".gitignore"]
-    if not isinstance(ignored, list) and any(
-        content(root / p) != content(snapshot_dir / p) for p in rules
+    # Only a Git snapshot leaves files out by ignore rule.
+    if (
+        metadata.get("mode") != "filesystem-snapshot"
+        and not isinstance(ignored, list)
+        and any(content(root / p) != content(snapshot_dir / p) for p in rules)
     ):
         kept = new_paths
     else:

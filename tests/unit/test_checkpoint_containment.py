@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -808,8 +809,9 @@ def test_checkpoint_disk_budget_ignores_symlink_target_size(
         ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
     )
 
-    created = checkpoint_store.create_checkpoint(str(repo))
-    assert created.file_count == 3
+    # Create refuses a link that leads outside, so ask the budget check itself.
+    entries = dict.fromkeys(["small.py", "big_link", "dangling_link"], True)
+    checkpoint_store._check_checkpoint_disk_budget(repo, entries)
 
 
 @pytest.mark.skipif(
@@ -914,3 +916,91 @@ def test_create_checkpoint_refuses_dangling_directory_reparse_attributes(
         checkpoint_store.create_checkpoint(str(dangling))
 
     assert not (repo / checkpoint_store._CHECKPOINT_DIRNAME).exists()
+
+
+@pytest.mark.parametrize("kind", ["outside", "relative-outside", "absolute-inside"])
+@requires_checkpoint_creation
+def test_create_refuses_a_link_that_undo_would_refuse(tmp_path: Path, kind: str) -> None:
+    repo = tmp_path / "repo"
+    (repo / "d").mkdir(parents=True)
+    (repo / "real.py").write_text("in-repo content\n", encoding="utf-8")
+    (tmp_path / "outside.txt").write_text("outside\n", encoding="utf-8")
+    target = {
+        "outside": str(tmp_path / "outside.txt"),
+        "relative-outside": os.path.join("..", "..", "outside.txt"),
+        "absolute-inside": str(repo / "real.py"),
+    }[kind]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    try:
+        (repo / "d" / "link").symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    with pytest.raises(ValueError, match="'d/link'"):
+        checkpoint_store.create_checkpoint(str(repo))
+
+    storage = repo / ".tensor-grep" / "checkpoints"
+    assert not [p for p in storage.rglob("*") if p.is_file() and not p.is_symlink()]
+    # Leaving the link out with --paths still gives a checkpoint that undo accepts.
+    created = checkpoint_store.create_checkpoint(str(repo), paths=["real.py"])
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(repo))
+
+
+@requires_checkpoint_creation
+def test_create_accepts_a_relative_link_inside_the_root(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "d").mkdir(parents=True)
+    (repo / "real.py").write_text("in-repo content\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    try:
+        (repo / "d" / "link").symlink_to(os.path.join("..", "real.py"))
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    created = checkpoint_store.create_checkpoint(str(repo))
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(repo))
+
+
+def _link(link: Path, target: str, *, folder: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=folder)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation requires privilege on this platform")
+
+
+@requires_checkpoint_creation
+def test_create_refuses_a_link_that_leaves_the_chosen_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "d").mkdir(parents=True)
+    (repo / "real.py").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    _link(repo / "d" / "link", os.path.join("..", "real.py"))
+
+    with pytest.raises(ValueError, match="'d/link'"):
+        checkpoint_store.create_checkpoint(str(repo), paths=["d"])
+
+    # With the target chosen too, undo accepts the checkpoint, so create must.
+    created = checkpoint_store.create_checkpoint(str(repo), paths=["d", "real.py"])
+    checkpoint_store.undo_checkpoint(created.checkpoint_id, str(repo))
+
+
+@requires_checkpoint_creation
+def test_create_and_undo_agree_on_a_target_through_a_folder_link(tmp_path: Path) -> None:
+    """`hop/..` is not the folder that holds `hop` where links are followed first (POSIX)."""
+    repo = tmp_path / "repo"
+    (repo / "d").mkdir(parents=True)
+    (repo / "real.py").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    _link(repo / "d" / "hop", "..", folder=True)  # stays inside: d/.. is the root
+    _link(repo / "d" / "out", os.path.join("hop", "..", "real.py"))
+
+    try:
+        created = checkpoint_store.create_checkpoint(str(repo))
+    except ValueError as exc:
+        assert "'d/out'" in str(exc)
+        assert sys.platform != "win32"  # Windows collapses `..` first: this target is inside
+        # A refused create keeps only links: no copy of the files.
+        storage = repo / ".tensor-grep" / "checkpoints"
+        assert not [p for p in storage.rglob("*") if p.is_file() and not p.is_symlink()]
+    else:
+        checkpoint_store.undo_checkpoint(created.checkpoint_id, str(repo))
