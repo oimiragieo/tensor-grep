@@ -40,7 +40,7 @@ def test_score_covers_the_totals_of_all_changed_symbols(tmp_path: Path) -> None:
 
 
 _DOCS: dict[str, str | bytes] = {f"doc{i}.md": "hello\n" for i in range(30)}
-_DOC_LINES = {name: 1 for name in _DOCS}
+_DOC_LINES = dict.fromkeys(_DOCS, 1)
 _DYNAMIC = "import core\nname = input()\ngetattr(core, name)()\n"
 _UNPARSEABLE = "from core import run\ndef (:\n"
 
