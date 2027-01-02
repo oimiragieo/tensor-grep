@@ -533,7 +533,7 @@ def _path_is_under(path: Path, root: Path) -> bool:
 def _policy_file_arg(path_value: object, *, working_root: Path) -> str | None:
     if not isinstance(path_value, (str, os.PathLike)):
         return None
-    raw_path = Path(path_value).expanduser()
+    raw_path = Path(path_value)  # an edited file: a leading `~` is part of its name
     try:
         resolved = raw_path.resolve()
     except (OSError, RuntimeError):
@@ -542,17 +542,9 @@ def _policy_file_arg(path_value: object, *, working_root: Path) -> str | None:
         relative = resolved.relative_to(working_root.resolve()).as_posix()
     except ValueError:
         return str(resolved)
-    # CWE-88 (adversarial gate finding, 2026-08-01 backlog campaign PR-D): this string is
-    # substituted verbatim into a $file/{file} policy-command template BEFORE argv splitting
-    # (_policy_command_instances). A repo-controlled filename that happens to start with '-'
-    # (e.g. "-cevil.ini") would then parse as a FLAG to the downstream tool, not a path --
-    # neither `shlex.quote` nor `subprocess.list2cmdline` escape a leading dash, since both
-    # only quote for whitespace/shell-metacharacters, not argv-parse ambiguity. Prefixing with
-    # "./" makes it unambiguously a path for every tool that reads argv, on both platforms;
-    # this is NOT the same as the deliberately-omitted `--` sentinel in `_run_policy_command`
-    # (that omission concerns the OPERATOR-authored tokens, which this function does not
-    # touch -- only the ONE token this repo's own code appends).
-    return f"./{relative}" if relative.startswith("-") else relative
+    # The name goes to a program as an argument, where a leading `-` reads as an option and `@`
+    # as a file of options. Anything that does not start like a word is passed as ./name.
+    return relative if re.match(r"[\w.]", relative) else f"./{relative}"
 
 
 def _edited_file_args(
