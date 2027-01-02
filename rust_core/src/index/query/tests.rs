@@ -79,20 +79,20 @@ fn fixed_string_prefilter_trigrams_drops_unsafe_ascii_fold_trigrams_under_ignore
 #[test]
 fn search_matcher_fixed_ignore_case_uses_unicode_simple_case_folding() {
     let key_ci = SearchMatcher::new("key", true, true).unwrap();
-    assert!(key_ci.is_match("\u{212A}ey word"));
-    assert!(key_ci.is_match("alpha_\u{212A}ey tag"));
+    assert!(key_ci.is_match("\u{212A}ey word".as_bytes()));
+    assert!(key_ci.is_match("alpha_\u{212A}ey tag".as_bytes()));
 
     let key_cs = SearchMatcher::new("key", false, true).unwrap();
-    assert!(!key_cs.is_match("\u{212A}ey word"));
+    assert!(!key_cs.is_match("\u{212A}ey word".as_bytes()));
 
     let sun_ci = SearchMatcher::new("sun", true, true).unwrap();
-    assert!(sun_ci.is_match("\u{017F}un rise"));
+    assert!(sun_ci.is_match("\u{017F}un rise".as_bytes()));
 
     let sun_cs = SearchMatcher::new("sun", false, true).unwrap();
-    assert!(!sun_cs.is_match("\u{017F}un rise"));
+    assert!(!sun_cs.is_match("\u{017F}un rise".as_bytes()));
 
     let cafe_ci = SearchMatcher::new("café", true, true).unwrap();
-    assert!(cafe_ci.is_match("Bienvenue au CAFÉ"));
+    assert!(cafe_ci.is_match("Bienvenue au CAFÉ".as_bytes()));
 }
 
 #[test]

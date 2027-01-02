@@ -408,7 +408,7 @@ fn test_c3_f2_no_ignore_index_remains_fresh_after_ignore_rule_added() {
 }
 
 #[test]
-fn test_c3_f25_indexed_search_matches_lossy_utf8_identically_to_full_scan() {
+fn test_c3_f25_indexed_search_matches_raw_bytes_identically_to_full_scan() {
     let dir = tempdir().unwrap();
     let bad_path = dir.path().join("bad.txt");
     let literal_fffd_path = dir.path().join("literal_fffd.txt");
@@ -457,12 +457,9 @@ fn test_c3_f25_indexed_search_matches_lossy_utf8_identically_to_full_scan() {
     for (ignore_case, fixed_strings) in [(false, true), (true, true), (false, false), (true, false)]
     {
         let expected = collect_full_scan("a\u{FFFD}b", ignore_case, fixed_strings);
-        assert_eq!(expected.len(), 2);
-        assert!(expected.iter().any(|(f, _, _)| f.ends_with("bad.txt")));
-        assert!(expected
-            .iter()
-            .any(|(f, _, _)| f.ends_with("literal_fffd.txt")));
-        assert!(!expected.iter().any(|(f, _, _)| f.ends_with("clean.txt")));
+        // An invalid byte is not U+FFFD, with or without an index.
+        assert_eq!(expected.len(), 1);
+        assert!(expected[0].0.ends_with("literal_fffd.txt"));
 
         let mut actual_idx: Vec<_> = idx
             .search("a\u{FFFD}b", ignore_case, fixed_strings)
