@@ -125,16 +125,25 @@ def _pin_published_file(path: Path, source_descriptor: int) -> int:
 
 def _reopen_if_hidden(path: Path, pinned: _PinnedFileIdentity) -> None:
     """Windows drives under WSL hide a renamed file while a handle from before is open."""
-    if os.name == "nt" or os.path.lexists(path):
+    if pinned._descriptor is None:
         return
-    pinned.close()
+    try:
+        os.fstat(pinned._descriptor)
+        return
+    except FileNotFoundError:
+        pinned.close()
     descriptor = os.open(
         path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     )
-    info = os.fstat(descriptor)
-    if (info.st_dev, info.st_ino) != pinned:
+    try:
+        info = os.fstat(descriptor)
+        if (info.st_dev, info.st_ino) != pinned:
+            raise OSError(
+                "checkpoint restore target changed before its published handle was retained"
+            )
+    except BaseException:
         os.close(descriptor)
-        raise OSError("checkpoint restore target changed before its published handle was retained")
+        raise
     pinned._descriptor = descriptor
 
 
@@ -146,8 +155,7 @@ def _check_pinned_leaf(
 ) -> None:
     if not isinstance(file_identity, _PinnedFileIdentity):
         return
-    descriptor = file_identity._descriptor
-    if descriptor is None:
+    if file_identity._descriptor is None:
         raise OSError("checkpoint restore target's pinned handle is closed")
     temporary = getattr(file_identity, "_temporary", None)
     if temporary is not None:
@@ -162,8 +170,9 @@ def _check_pinned_leaf(
             pass
         file_identity._temporary = None
     validate_confined_parent_prefix(root, path)
+    _reopen_if_hidden(path, file_identity)
     info = path.lstat()
-    pinned = os.fstat(descriptor)
+    pinned = os.fstat(file_identity._descriptor)
     if (
         (parent_identity is not None and dir_identity(path.parent) != parent_identity)
         or not stat.S_ISREG(info.st_mode)
