@@ -908,6 +908,43 @@ def _rust_parser_symbols(path: Path) -> list[dict[str, Any]]:
     return symbols
 
 
+_RUST_MACRO_TOKEN_NODES = frozenset({"token_tree", "token_repetition"})
+
+
+def _rust_is_token_tree_call(node: Any) -> bool:
+    """True when an identifier inside a macro's token_tree is followed by a call's `(...)`."""
+    parent = node.parent
+    if parent is None or parent.type not in _RUST_MACRO_TOKEN_NODES:
+        return False
+    ancestor = parent.parent
+    while ancestor is not None and ancestor.type in _RUST_MACRO_TOKEN_NODES:
+        ancestor = ancestor.parent
+    # Attribute arguments are token trees too: `#[cfg(all(unix))]` calls nothing. A macro_rules!
+    # arm is a `macro_rule`; its pattern is a `token_tree_pattern`, which is not accepted.
+    if ancestor is None or ancestor.type not in {"macro_invocation", "macro_rule"}:
+        return False
+    previous = node.prev_sibling
+    if previous is not None and previous.type in {"fn", "struct", "enum"}:
+        return False
+    following = node.next_sibling
+    if following is not None and following.type == "::":
+        following = following.next_sibling
+        if following is None or following.type != "<":
+            return False
+        depth = 0
+        while following is not None:
+            depth += {"<": 1, "<<": 2, ">": -1, ">>": -2}.get(following.type, 0)
+            following = following.next_sibling
+            if depth <= 0:
+                break
+    return bool(
+        following is not None
+        and following.type == "token_tree"
+        and following.children
+        and following.children[0].type == "("
+    )
+
+
 def _rust_references_and_calls(
     path: Path,
     symbol: str,
@@ -968,7 +1005,10 @@ def _rust_references_and_calls(
 
     def _walk(node: Any) -> None:
         node_type = node.type
-        if node_type == "identifier":
+        # `default()`/`union()` inside a macro lex as keywords, not identifiers.
+        if node_type == "identifier" or (
+            node_type in {"default", "union"} and _rust_is_token_tree_call(node)
+        ):
             node_text = _node_text(node)
             alias_resolution = local_name_resolution_by_name.get(node_text)
             if (
@@ -982,6 +1022,28 @@ def _rust_references_and_calls(
                     # F20: a classifier bug must only default THIS row to "value", never drop
                     # every reference in the file.
                     ref_kind = "value"
+                if _rust_is_token_tree_call(node):
+                    ref_kind = "call"
+                    calls.append({
+                        "name": symbol,
+                        "kind": "call",
+                        "ref_kind": "call",
+                        "file": str(path),
+                        "line": node.start_point[0] + 1,
+                        "text": _line_text(node),
+                        **(
+                            {
+                                "resolution_provenance": list(
+                                    alias_resolution.get("provenance", [])
+                                ),
+                                "resolution_confidence": float(
+                                    alias_resolution.get("confidence", 0.95)
+                                ),
+                            }
+                            if alias_resolution
+                            else {}
+                        ),
+                    })
                 references.append({
                     "name": symbol,
                     "kind": "reference",
@@ -1004,6 +1066,12 @@ def _rust_references_and_calls(
             function_node = node.child_by_field_name("function")
             matched = False
             call_resolution: dict[str, Any] | None = None
+            # `x\n.parse::<T>()` is reported on the line of the name, not where the chain starts.
+            at = node
+            if function_node is not None and function_node.type == "generic_function":
+                function_node = function_node.child_by_field_name("function")
+                if function_node is not None and function_node.type == "field_expression":
+                    at = function_node.child_by_field_name("field") or node
             if function_node is not None:
                 if function_node.type == "identifier":
                     function_name = _node_text(function_node)
@@ -1021,8 +1089,8 @@ def _rust_references_and_calls(
                     "kind": "reference",
                     "ref_kind": "call",
                     "file": str(path),
-                    "line": node.start_point[0] + 1,
-                    "text": _line_text(node),
+                    "line": at.start_point[0] + 1,
+                    "text": _line_text(at),
                     **(
                         {
                             "resolution_provenance": list(call_resolution.get("provenance", [])),
@@ -1037,8 +1105,8 @@ def _rust_references_and_calls(
                     "kind": "call",
                     "ref_kind": "call",
                     "file": str(path),
-                    "line": node.start_point[0] + 1,
-                    "text": _line_text(node),
+                    "line": at.start_point[0] + 1,
+                    "text": _line_text(at),
                     **(
                         {
                             "resolution_provenance": list(call_resolution.get("provenance", [])),
