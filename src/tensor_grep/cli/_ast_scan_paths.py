@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from bisect import bisect_right
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -91,57 +92,90 @@ def occurrence(file_path: str, line_number: int, match: object = None) -> dict[s
     }
 
 
-def _utf16_column(prefix: str) -> int:
-    """1-based column after ``prefix``, in UTF-16 code units."""
-    return len(prefix.encode("utf-16-le", "surrogatepass")) // 2 + 1
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
-def regex_occurrence(
-    file_path: str, line_number: int, line_text: str, match: re.Match[str]
-) -> dict[str, object]:
+def regex_occurrences(
+    file_path: str, line_number: int, line_text: str, matches: Sequence[re.Match[str]]
+) -> list[dict[str, object]]:
+    """``finditer`` matches of one line, with 1-based columns in UTF-16 code units.
+
+    The matches come in order, so each column is carried forward from the one before:
+    the line is copied once, however many matches it has.
+    """
+    ascii_line = line_text.isascii()
     # A byte order mark is not a column.
-    start, end = (
-        _utf16_column(line_text[:offset].removeprefix("\ufeff"))
-        for offset in (match.start(), match.end())
-    )
-    region = {"startColumn": start, "endLine": line_number, "endColumn": end}
-    return occurrence(file_path, line_number) | {"region": region}
+    done, column = int(line_text.startswith("\ufeff")), 1
+
+    def column_at(offset: int) -> int:
+        nonlocal done, column
+        if ascii_line:
+            return offset + 1
+        if offset > done:
+            column += _utf16_length(line_text[done:offset])
+            done = offset
+        return column
+
+    found = []
+    for match in matches:
+        start, end = column_at(match.start()), column_at(match.end())
+        region = {"startColumn": start, "endLine": line_number, "endColumn": end}
+        found.append(occurrence(file_path, line_number) | {"region": region})
+    return found
 
 
-def span_region(
-    path: Path,
-    line_number: int,
-    start_byte: object,
-    end_byte: object,
-    cache: dict[Path, bytes | None],
-) -> dict[str, int]:
-    """Columns and end line for a byte span; empty when they cannot be known."""
-    if not isinstance(start_byte, int) or not isinstance(end_byte, int):
-        return {}
-    if path not in cache:
+def _byte_positions(data: bytes, offsets: set[int]) -> dict[int, tuple[int, int]]:
+    """(line, UTF-16 column) of each byte offset, in one pass over ``data``."""
+    line_starts = [0]
+    while (newline := data.find(b"\n", line_starts[-1])) >= 0:
+        line_starts.append(newline + 1)
+    ascii_data = data.isascii()
+    positions: dict[int, tuple[int, int]] = {}
+    line, done, column = 0, 0, 1
+    for offset in sorted(offsets):
+        index = bisect_right(line_starts, offset) - 1
+        start = line_starts[index]
+        if index + 1 != line:
+            line, done, column = index + 1, start, 1
+            if start == 0 and data.startswith(b"\xef\xbb\xbf"):
+                done = 3
+        if ascii_data:
+            column = offset - start + 1
+        elif offset > done:
+            column += _utf16_length(data[done:offset].decode("utf-8", "replace"))
+            done = offset
+        positions[offset] = (line, column)
+    return positions
+
+
+def span_regions(root_dir: Path, spans: list[dict[str, object]]) -> list[dict[str, int]]:
+    """Columns and end line for each byte span; empty when they cannot be known."""
+    offsets: dict[str, set[int]] = {}
+    for span in spans:
+        start, end = span["start_byte"], span["end_byte"]
+        if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end:
+            offsets.setdefault(cast(str, span["file"]), set()).update((start, end))
+    positions: dict[str, dict[int, tuple[int, int]]] = {}
+    for file_path, wanted in offsets.items():
         try:
-            data = path.read_bytes()
+            data = (root_dir / file_path).read_bytes()
             data.decode("utf-8")  # offsets into a lossy decode would not match the file
         except (OSError, UnicodeDecodeError):
-            cache[path] = None
+            continue
+        positions[file_path] = _byte_positions(data, {o for o in wanted if o <= len(data)})
+
+    regions: list[dict[str, int]] = []
+    for span in spans:
+        known = positions.get(cast(str, span["file"]), {})
+        first = known.get(cast(int, span["start_byte"]))
+        last = known.get(cast(int, span["end_byte"]))
+        # Another start line: the file changed, or the offsets count something else.
+        if first is None or last is None or first[0] != span["line"]:
+            regions.append({})
         else:
-            cache[path] = data
-    data_or_none = cache[path]
-    if data_or_none is None or not 0 <= start_byte <= end_byte <= len(data_or_none):
-        return {}
-
-    def position(offset: int) -> tuple[int, int]:
-        line_start = data_or_none.rfind(b"\n", 0, offset) + 1
-        prefix = data_or_none[line_start:offset].decode("utf-8", "replace")
-        if line_start == 0:
-            prefix = prefix.removeprefix("\ufeff")
-        return data_or_none.count(b"\n", 0, line_start) + 1, _utf16_column(prefix)
-
-    start_line, start_column = position(start_byte)
-    if start_line != line_number:  # the file changed, or the offsets count something else
-        return {}
-    end_line, end_column = position(end_byte)
-    return {"startColumn": start_column, "endLine": end_line, "endColumn": end_column}
+            regions.append({"startColumn": first[1], "endLine": last[0], "endColumn": last[1]})
+    return regions
 
 
 def annotate_taint(
@@ -151,13 +185,18 @@ def annotate_taint(
     is_suppressed: Callable[..., bool],
 ) -> None:
     """SARIF-only keys on taint rows: the sink's region and its inline ``tg-ignore``."""
-    files: dict[Path, bytes | None] = {}
-    lines: dict[str, list[str]] = {}
-    for row, flow in zip(rows, flows, strict=True):
+    spans: list[dict[str, object]] = []
+    for flow in flows:
         start_byte, end_byte = flow.sink_span or (None, None)
-        row["sarif_region"] = span_region(
-            root_dir / flow.file, flow.sink_line, start_byte, end_byte, files
-        )
+        spans.append({
+            "file": flow.file,
+            "line": flow.sink_line,
+            "start_byte": start_byte,
+            "end_byte": end_byte,
+        })
+    lines: dict[str, list[str]] = {}
+    for row, flow, region in zip(rows, flows, span_regions(root_dir, spans), strict=True):
+        row["sarif_region"] = region
         suppressed = is_suppressed(
             occurrence_file=flow.file,
             occurrence_line=flow.sink_line,
@@ -178,16 +217,17 @@ def group_occurrences(
     as ``sarif_matches``: its columns and end line, never its text.
     """
     rows: dict[tuple[str, int], dict[tuple[int, int, int], dict[str, int]]] = {}
-    files: dict[Path, bytes | None] = {}
+    if sarif_root is not None:
+        pending = [item for item in occurrences if "region" not in item]
+        for item, found in zip(pending, span_regions(sarif_root, pending), strict=True):
+            item["region"] = found
     for item in occurrences:
         file_path, line = cast(str, item["file"]), cast(int, item["line"])
         matches = rows.setdefault((file_path, line), {})
         if sarif_root is None:
             continue
         start_byte, end_byte = item.get("start_byte"), item.get("end_byte")
-        region = cast("dict[str, int] | None", item.get("region"))
-        if region is None:
-            region = span_region(sarif_root / file_path, line, start_byte, end_byte, files)
+        region = cast("dict[str, int]", item["region"])
         key = (
             region.get("startColumn", 0),
             start_byte if isinstance(start_byte, int) else -1,
