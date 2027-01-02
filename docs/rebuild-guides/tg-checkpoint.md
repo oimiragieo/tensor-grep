@@ -67,8 +67,9 @@ checkpoint_store.undo_checkpoint(checkpoint_id, path)
         |   assert both stay inside their respective roots, verify every snapshot
         |   blob that should exist is present and readable. Abort here -> tree untouched.
         |
-        +-- STAGING (still no working-tree mutation): copy every restorable file
-        |   into a throwaway tempfile.TemporaryDirectory().
+        +-- STAGING (still no working-tree mutation): copy the files that differ from the
+        |   snapshot (type, content, mode or name case), and every saved link, into a
+        |   throwaway tempfile.TemporaryDirectory(). Unchanged files are not written.
         |
         +-- COMMIT (mutates the working tree): remove files not in the snapshot,
         |   remove files the snapshot recorded as deleted, copy staged files over
@@ -211,11 +212,11 @@ Real output:
 
 After this: `a.txt` is back to `hello world` (its checkpoint content, even though it was edited
 *after* the checkpoint — undo always wins, that is what it is for); `sub/b.txt` is restored;
-`c.txt` (never part of the checkpoint) is removed. `restored_files=2` counts the two entries copied
-back from the snapshot; `removed_paths=1` counts `c.txt`. `diverged_paths` is the honesty field
-added in task #308 (`_paths_modified_since_checkpoint`, `checkpoint_store.py:1163`): it names every
-path whose *mtime* is newer than the checkpoint's `created_at`, i.e. every file whose
-post-checkpoint edits undo is about to discard. It is not a warning that something went wrong —
+`c.txt` (never part of the checkpoint) is removed. `restored_files=2` counts the two files written
+back from the snapshot (unchanged files are not written); `removed_paths=1` counts `c.txt`. `diverged_paths` is the honesty field
+added in task #308 (`paths_modified_since_checkpoint`, `checkpoint_scope.py`): it names every
+path that undo wrote or removed and whose *mtime* was newer than the checkpoint's `created_at`,
+i.e. every file whose post-checkpoint edits undo discarded. It is not a warning that something went wrong —
 discarding post-checkpoint work is undo's entire job — it answers "what did I just lose?", which
 matters most when a *second* agent edited the same tree between checkpoint and undo.
 
