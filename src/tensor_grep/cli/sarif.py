@@ -123,8 +123,8 @@ def _normalize_uri(path: str, base_path: str | None = None) -> str:
 
 
 def sarif_base_path(root_dir: str, scan_paths: list[str]) -> str:
-    """The directory URIs are relative to; a file argument is not one."""
-    if not os.path.isfile(root_dir):
+    """The directory URIs are relative to: the scan root, or the arguments' common folder."""
+    if not os.path.isfile(root_dir) and len(scan_paths) < 2:
         return root_dir
     paths = [os.path.abspath(path) for path in (root_dir, *scan_paths)]
     try:
@@ -224,11 +224,14 @@ def _occurrence_results(
     """
     entries: list[tuple[dict[str, Any] | None, str]] = []
     covered: set[str] = set()
+    uris: dict[str, str] = {}
     for row in finding.get("occurrences") or []:
         if not row.get("sarif_matches"):
             continue
-        uri = _normalize_uri(row["file"], base_path)
-        covered.add(uri)
+        uri = uris.get(row["file"])
+        if uri is None:
+            uri = uris[row["file"]] = _normalize_uri(row["file"], base_path)
+            covered.add(uri)
         for match_region in row["sarif_matches"]:
             physical: dict[str, Any] = {"artifactLocation": {"uri": uri}}
             if row["line"] >= 1:

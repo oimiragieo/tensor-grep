@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -177,3 +178,109 @@ def test_single_and_multiple_file_arguments_give_relative_uris(tmp_path: Path) -
 
     assert uris("d/s.py") == ["s.py"]
     assert uris("d/s.py", "e/t.py") == ["d/s.py", "e/t.py"]
+
+
+class _CountingText(str):
+    """A line that records how many characters are copied out of it."""
+
+    copied = 0
+
+    def __getitem__(self, key: Any) -> str:
+        part = str.__getitem__(self, key)
+        _CountingText.copied += len(part)
+        return part
+
+
+class _CountingBytes(bytes):
+    """File content that records how many bytes are copied or scanned."""
+
+    touched = 0
+
+    def __getitem__(self, key: Any) -> Any:
+        part = bytes.__getitem__(self, key)
+        _CountingBytes.touched += len(part) if isinstance(part, bytes) else 1
+        return part
+
+    def count(self, *args: Any) -> int:
+        _CountingBytes.touched += len(bytes.__getitem__(self, slice(*args[1:3])))
+        return bytes.count(self, *args)
+
+    def find(self, *args: Any) -> int:
+        found = bytes.find(self, *args)
+        _CountingBytes.touched += (len(self) if found < 0 else found) - (args[1:2] or (0,))[0]
+        return found
+
+
+def test_columns_of_many_matches_on_one_line_cost_the_line_once() -> None:
+    line = _CountingText("\u00e9 TOKEN " * 500)
+    _CountingText.copied = 0
+    found = list(re.finditer("TOKEN", line))
+    rows = _ast_scan_paths.regex_occurrences("a.py", 1, line, found)
+    assert [row["region"]["startColumn"] for row in rows[:2]] == [3, 11]
+    assert _CountingText.copied <= len(line)
+
+
+def test_columns_of_many_ast_matches_cost_the_file_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _CountingBytes("\u00e9 = f()\n".encode() * 500)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: data)
+    _CountingBytes.touched = 0
+    size = len(data) // 500
+    matches = [
+        _ast_scan_paths.occurrence(
+            "a.py", n + 1, SimpleNamespace(start_byte=n * size + 5, end_byte=n * size + 8)
+        )
+        for n in range(500)
+    ]
+    rows = _ast_scan_paths.group_occurrences(matches, sarif_root=tmp_path)
+    assert rows[-1]["sarif_matches"] == [{"startColumn": 5, "endLine": 500, "endColumn": 8}]
+    assert _CountingBytes.touched <= 3 * len(data)
+
+
+def _regex_rule_file(tmp_path: Path) -> str:
+    rule = tmp_path / "rule.yml"
+    rule.write_text(
+        "id: tok\nlanguage: python\nengine: regex\nrule:\n  pattern: TOKEN\n", encoding="utf-8"
+    )
+    return str(rule)
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"], ["--sarif"]])
+@pytest.mark.parametrize("option", ["--baseline", "--suppressions"])
+def test_taint_results_say_when_baseline_and_suppressions_do_not_cover_them(
+    tmp_path: Path, mode: list[str], option: str
+) -> None:
+    pytest.importorskip("tree_sitter_python")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text(
+        "import subprocess  # TOKEN\nsubprocess.run(input(), shell=True)\n", encoding="utf-8"
+    )
+    scan = ["scan", "-r", _regex_rule_file(tmp_path), "--path", str(tmp_path / "src"), *mode]
+    saved = tmp_path / "saved.json"
+    writer = option.replace("--", "--write-")
+    extra = ["--justification", "fixture"] if option == "--suppressions" else []
+    written = CliRunner().invoke(app, [*scan, writer, str(saved), *extra])
+    assert written.exit_code == 0, written.output
+    assert "taint" not in written.stderr
+
+    result = CliRunner().invoke(app, [*scan, option, str(saved)])
+
+    assert result.exit_code == 0, result.output
+    assert [line for line in result.stderr.splitlines() if "taint" in line] == [
+        "warning: --suppressions and --baseline do not cover taint results."
+    ]
+    assert "do not cover" not in result.stdout
+
+
+def test_folder_and_outside_file_give_relative_uris_in_both_orders(tmp_path: Path) -> None:
+    for name in ("d/a.py", "e/f.py"):
+        (tmp_path / name).parent.mkdir()
+        (tmp_path / name).write_text("TOKEN\n", encoding="utf-8")
+    rule = _regex_rule_file(tmp_path)
+    for order in (("d", "e/f.py"), ("e/f.py", "d")):
+        run = _cli_sarif("-r", rule, *(str(tmp_path / name) for name in order))
+        assert sorted(
+            result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            for result in run["results"]
+        ) == ["d/a.py", "e/f.py"], order

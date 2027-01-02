@@ -625,6 +625,8 @@ def scan(
         _scan_err("broad_scan_refused", str(exc), 2)
     except (ValueError, RuntimeError) as exc:
         _scan_err("scan_error", str(exc))
+    if (baseline or suppressions) and payload.get("taint_findings"):
+        typer.echo("warning: --suppressions and --baseline do not cover taint results.", err=True)
     if sarif:
         # #310. Rendered from the SAME payload `--json` emits, deliberately: a second extraction
         # path would be a second place for the completeness fields to be forgotten, which is the
