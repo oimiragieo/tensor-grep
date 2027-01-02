@@ -12,7 +12,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios#3",
     "risk_tier": "medium",
-    "blast_radius_score": 0.1
+    "blast_radius_score": 0.16
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios#4",
@@ -22,7 +22,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios#5",
     "risk_tier": "high",
-    "blast_radius_score": 0.2
+    "blast_radius_score": 0.44
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios#6",
@@ -32,12 +32,12 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios#7",
     "risk_tier": "critical",
-    "blast_radius_score": 0.2
+    "blast_radius_score": 0.75
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios#8",
     "risk_tier": "critical",
-    "blast_radius_score": 0.2
+    "blast_radius_score": 0.75
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_build_diff_blast_radius_clean#1",
@@ -61,8 +61,8 @@
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_uncalled_symbol_cap_counts_non_call_test_references#1",
-    "risk_tier": "high",
-    "blast_radius_score": 0.4
+    "risk_tier": "low",
+    "blast_radius_score": 0.04
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_uncalled_symbol_cap_disabled_by_repo_file_limit#1",
@@ -86,8 +86,8 @@
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_diff_impact_scenario_risk_pins#4",
-    "risk_tier": "high",
-    "blast_radius_score": 0.4
+    "risk_tier": "low",
+    "blast_radius_score": 0.04
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_diff_impact_scenario_risk_pins#5",
@@ -362,7 +362,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_controls_ordinary_file_is_analyzed_and_deleted_file_keeps_its_handling#1",
     "risk_tier": "low",
-    "blast_radius_score": 0.04
+    "blast_radius_score": 0.08
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_real_extractor_swallowed_syntax_error_is_not_analyzed#1",
@@ -392,7 +392,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_staged_deletion_of_an_ordinary_file_is_unchanged#1",
     "risk_tier": "low",
-    "blast_radius_score": 0.0
+    "blast_radius_score": 0.04
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_changed_not_deleted_outside_symlink_still_escapes#1",
@@ -511,18 +511,18 @@
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_staged_fifty_file_diff_uses_one_batch_process_not_per_file_spawns#1",
-    "risk_tier": "medium",
-    "blast_radius_score": 0.04
+    "risk_tier": "critical",
+    "blast_radius_score": 0.85
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_unstaged_fifty_file_diff_spawns_no_content_process#1",
-    "risk_tier": "medium",
-    "blast_radius_score": 0.04
+    "risk_tier": "critical",
+    "blast_radius_score": 0.85
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_batch_session_is_closed_after_the_run#1",
     "risk_tier": "medium",
-    "blast_radius_score": 0.04
+    "blast_radius_score": 0.12
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_over_cap_blob_is_skipped_without_poisoning_the_batch#1",

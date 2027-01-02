@@ -168,6 +168,9 @@ def test_calculate_risk_tier() -> None:
     assert _calculate_risk_tier(0.2, 5, 60) == "critical"
 
 
+_ALL_SCORES = ("score_ge_0_15", "score_ge_0_4", "score_ge_0_7")
+
+
 def test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -200,36 +203,21 @@ def test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios(
             1,
             1,
             "critical",
-            ["score_ge_0_15", "score_ge_0_4", "score_ge_0_7"],
+            [*_ALL_SCORES],
         ),
         (
             0.2,
             30,
             2,
             "critical",
-            [
-                "affected_files_ge_10",
-                "affected_files_ge_25",
-                "affected_files_ge_3",
-                "score_ge_0_15",
-                "score_ge_0_4",
-                "score_ge_0_7",
-            ],
+            ["affected_files_ge_10", "affected_files_ge_25", "affected_files_ge_3", *_ALL_SCORES],
         ),
         (
             0.2,
             5,
             60,
             "critical",
-            [
-                "affected_files_ge_3",
-                "callers_ge_20",
-                "callers_ge_5",
-                "callers_ge_50",
-                "score_ge_0_15",
-                "score_ge_0_4",
-                "score_ge_0_7",
-            ],
+            ["affected_files_ge_3", "callers_ge_20", "callers_ge_5", "callers_ge_50", *_ALL_SCORES],
         ),
     ]
     diff = (
