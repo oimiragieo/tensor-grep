@@ -19,6 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from tensor_grep.cli.checkpoint_retention import _created_at_sort_key
+from tensor_grep.io.confined import read_confined
 
 _JUNCTION = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
 
@@ -53,6 +54,15 @@ class SavedCopies:
     files: list[str] = field(default_factory=list)
     # What each file held when it was looked at. ``None``: this undo keeps no copies.
     digests: dict[Path, bytes] | None = None
+
+    def where(self) -> str:
+        """A sentence for the error of a failed undo."""
+        return f" Copies of the current files are in {self.folder}." if self.folder else ""
+
+    def name_in(self, *errors: BaseException | None) -> None:
+        for error in errors:
+            if error is not None and self.folder:
+                error.add_note(self.where().strip())
 
     def check(self, path: Path, current: object) -> None:
         """Refuse to destroy ``current`` unless it is what was looked at."""
@@ -98,21 +108,97 @@ def _keep_git_away(root: Path, folder: Path) -> None:
     checkpoint_undo_io._write_for_this_user(root, marker, b"*\n")
 
 
+def _is_private(folder: Path) -> bool:
+    """Whether only this user can reach the folder, so that its copies can be relied on."""
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _JUNCTION:
+        return False
+    if sys.platform != "win32":
+        return info.st_uid == os.getuid() and not info.st_mode & 0o077
+    from tensor_grep.io import winsec
+
+    handle = winsec.open_no_follow(str(folder), directory=True)
+    if handle is None:
+        return False
+    try:
+        queried = winsec.owner_and_dacl_sids(handle)
+    finally:
+        winsec.close_handle(handle)
+    return queried is not None and set(queried[1]) == {winsec.current_user_sid()}
+
+
+def _holds(root: Path, copy: Path, content: bytes) -> bool:
+    try:
+        return read_confined(root, copy, len(content), require_single_link=False) == content
+    except (OSError, ValueError):
+        return False
+
+
+def _new_folder(root: Path, base: Path) -> Path:
+    name = f"{datetime.now(UTC):%Y%m%d%H%M%S}-{uuid4().hex[:4]}"
+    if found := linked_parent(root, [(base / name / "x").relative_to(root).as_posix()]):
+        raise OSError(f"{found!r} is a link")
+    _private_folder(base / name)
+    return base / name
+
+
+def _keep(root: Path, base: Path, needed: list[tuple[str, bytes]]) -> Path:
+    """The folder that holds every (name, content) of ``needed``.
+
+    A retry of a failed undo finds them in an earlier folder and writes nothing. Otherwise a
+    new folder links to the copies that exist and writes the others. Nothing is ever replaced.
+    """
+    if found := linked_parent(root, [(base / "x").relative_to(root).as_posix()]):
+        raise OSError(f"{found!r} is a link")
+    _private_folder(base)
+    _keep_git_away(root, base)  # before any copy, also where an earlier folder is reused
+    earlier: dict[str, Path] = {}
+    # shortcut: only the three newest folders are searched; more if retries alternate more
+    old = sorted((p for p in base.iterdir() if p.is_dir()), reverse=True)[:3]
+    for folder in old:
+        if linked_parent(root, [(folder / "x").relative_to(root).as_posix()]):
+            continue
+        if not _is_private(folder):
+            continue
+        held = [(name, folder / name) for name, data in needed if _holds(root, folder / name, data)]
+        if len(held) == len(needed):
+            return folder
+        for name, copy in held:
+            earlier.setdefault(name, copy)
+    from tensor_grep.cli import checkpoint_undo_io
+
+    new = _new_folder(root, base)
+    try:
+        for name, content in needed:
+            copy = new / name
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            if name in earlier:
+                try:
+                    os.link(earlier[name], copy)
+                    continue
+                except OSError:
+                    pass  # no hard links on this drive
+            checkpoint_undo_io._write_for_this_user(root, copy, content)
+    except (OSError, ValueError) as exc:
+        exc.add_note(f"Some copies are in {new}.")
+        raise
+    return new
+
+
 def save_current(
     root: Path,
     storage: Path,
     doomed: Iterable[tuple[str, Path, Path | None]],
 ) -> SavedCopies:
-    """Copy what undo is about to destroy into a new folder below ``storage``/saved.
+    """Keep copies of what undo is about to destroy in a folder below ``storage``/saved.
 
     ``doomed`` holds (relative path, file there now, snapshot copy that replaces it or ``None``
     when it is removed). A file that already equals its snapshot copy needs none. Runs before
     any change, so a copy that cannot be made stops the undo. Nothing here is ever deleted.
     """
-    from tensor_grep.cli import checkpoint_undo_io
-
     saved = SavedCopies(digests={})
     assert saved.digests is not None
+    needed: list[tuple[str, bytes]] = []
     for rel, path, snapshot in doomed:
         try:
             info = path.lstat()
@@ -130,19 +216,10 @@ def save_current(
             kept = os.fsencode(os.readlink(snapshot)) if link else snapshot.read_bytes()
             if kept == content:
                 continue
-        if saved.folder is None:
-            base = storage / "saved"
-            name = f"{datetime.now(UTC):%Y%m%d%H%M%S}-{uuid4().hex[:4]}"
-            if found := linked_parent(root, [(base / name / "x").relative_to(root).as_posix()]):
-                raise OSError(f"{found!r} is a link")
-            _private_folder(base)
-            _keep_git_away(root, base)
-            _private_folder(base / name)
-            saved.folder = base / name
-        copy = saved.folder / (f"{rel}.link" if link else rel)
-        copy.parent.mkdir(parents=True, exist_ok=True)
-        checkpoint_undo_io._write_for_this_user(root, copy, content)
+        needed.append((f"{rel}.link" if link else rel, content))
         saved.files.append(rel)
+    if needed:
+        saved.folder = _keep(root, storage / "saved", needed)
     saved.files.sort()
     return saved
 
