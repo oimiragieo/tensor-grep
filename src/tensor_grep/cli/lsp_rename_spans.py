@@ -1309,7 +1309,8 @@ def build_native_rename_plan(
             shown = os.path.relpath(scanned.resolved_path, root_resolved).replace(os.sep, "/")
             if attribute_line is not None:
                 return _refuse(f"{shown}:{attribute_line} names it in an attribute string")
-            if capture_line is not None:
+            # Only a value prints through `{name}`: of the kinds renamed here, a unit struct.
+            if capture_line is not None and def_rec.get("kind") == "struct":
                 return _refuse(f"{shown}:{capture_line} names it in a format string")
             if other_line is not None and mention is None:
                 mention = f"{shown}:{other_line} "

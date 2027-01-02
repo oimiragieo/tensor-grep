@@ -258,3 +258,27 @@ def test_other_attribute_words_are_not_calls(tmp_path, attribute):
     _write(tmp_path, "b.rs", f"#[{attribute}]\nstruct S;\n")
 
     assert _callers(tmp_path, "port") == []
+
+
+@pytest.mark.parametrize("call", ["item_id();", ""], ids=["called", "unused"])
+def test_a_function_is_not_captured_by_a_route_string(tmp_path, call):
+    _write(
+        tmp_path,
+        "lib.rs",
+        f'fn item_id() {{}}\nfn t() {{ {call} route("/users/{{item_id}}"); }}\n',
+    )
+
+    plan, messages = _plan(tmp_path, "item_id")
+
+    assert plan is not None
+    assert messages == []
+
+
+@pytest.mark.parametrize("keyword", ["const", "static"])
+def test_a_captured_constant_is_still_not_renamed(tmp_path, keyword):
+    source = f'{keyword} ITEM: u8 = 1;\nfn t() {{ println!("{{ITEM}}"); }}\n'
+    _write(tmp_path, "lib.rs", source)
+
+    plan, _messages = _plan(tmp_path, "ITEM")
+
+    assert plan is None
