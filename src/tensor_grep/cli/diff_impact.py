@@ -812,7 +812,9 @@ def _symbols_from_bytes(data: bytes, suffix: str) -> list[dict[str, Any]]:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        return merge_constant_symbols(_extract_symbols(tmp_path), data, suffix)
+        symbols = merge_constant_symbols(_extract_symbols(tmp_path), data, suffix)
+        # A `mod` block spans whole files of code; its members are reported themselves.
+        return [symbol for symbol in symbols if symbol.get("kind") != "module"]
     finally:
         tmp_path.unlink(missing_ok=True)
 

@@ -407,7 +407,11 @@ def _exact_query_match_primary_symbol(
         if not isinstance(definition, dict):
             continue
         name = str(definition.get("name", "") or "")
-        if name not in distinctive_tokens or not definition.get("file"):
+        if (
+            name not in distinctive_tokens
+            or not definition.get("file")
+            or definition.get("bodyless")
+        ):
             continue
         candidate = dict(definition)
         candidate["exact_query_match"] = True
