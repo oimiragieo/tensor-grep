@@ -795,7 +795,7 @@ _JS_TS_ONE_LINE_RE = re.compile(
     r"^[ \t]*(?:import|export)\s+(?=\S).*?from\s+[\"'](?P<module>[^\"'\n]+)[\"']", re.MULTILINE
 )
 _JS_TS_CALL_RE = re.compile(r"\b(?:import|require)\s*\(")
-_JS_TS_LITERAL_ARGUMENT_RE = re.compile(r"""\s*["']([^"'\n]+)["']\s*,?\s*\)""")
+_JS_TS_LITERAL_ARGUMENT_RE = re.compile(r"""\s*["']([^"'\n]+)["']\s*(?:,\s*)?\)""")
 _JS_TS_ASSIGNED_REQUIRE_RE = re.compile(
     rf"[ \t]*(?:const|let|var)\s+(?:\{{[^}}]+\}}|{_JS_NAME})\s*=\s*require\s*\("
 )
