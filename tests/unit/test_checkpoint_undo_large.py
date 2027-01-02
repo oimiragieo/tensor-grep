@@ -36,7 +36,7 @@ def _fail_on(monkeypatch: pytest.MonkeyPatch, name: str, before=lambda: None) ->
 
 def _saved_folders(root: Path) -> list[Path]:
     saved = root / ".tensor-grep" / "checkpoints" / "saved"
-    return sorted(saved.iterdir()) if saved.exists() else []
+    return sorted(p for p in saved.iterdir() if p.is_dir()) if saved.exists() else []
 
 
 @requires_checkpoint_creation
