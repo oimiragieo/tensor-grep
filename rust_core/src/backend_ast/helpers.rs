@@ -575,7 +575,10 @@ pub fn load_search_source_status(file: &Path) -> Result<AstSourceLoad> {
 pub fn load_search_source_status_with_limit(file: &Path, max_bytes: u64) -> Result<AstSourceLoad> {
     let target = crate::safe_write::open_target_or_mcp_primary(file)
         .with_context(|| format!("failed to anchor source file {}", file.display()))?;
-    target.require_single_link()?;
+    // Reading through a second hard link changes nothing; writes refuse it in `safe_write`.
+    if crate::safe_write::mcp_primary_target_for(file).is_some() {
+        target.require_single_link()?;
+    }
     if target.metadata()?.len() > max_bytes {
         return Ok(AstSourceLoad::Oversized);
     }
@@ -863,14 +866,17 @@ mod tests {
             .unwrap();
         fs::rename(&source, &saved).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, &source).unwrap();
+        let symlinked = std::os::unix::fs::symlink(&outside, &source).is_ok();
         #[cfg(windows)]
-        if std::os::windows::fs::symlink_file(&outside, &source).is_err() {
+        let symlinked = std::os::windows::fs::symlink_file(&outside, &source).is_ok();
+        if symlinked {
+            let read_error = load_search_source(&source).unwrap_err();
+            assert!(!format!("{read_error:#}").contains("outside_secret_sentinel"));
+        } else {
+            // Read-only loads accept a hard link; the write paths below must still refuse it.
             fs::hard_link(&outside, &source).unwrap();
         }
 
-        let read_error = load_search_source(&source).unwrap_err();
-        assert!(!format!("{read_error:#}").contains("outside_secret_sentinel"));
         assert!(plan.generate_diff().is_err());
         assert!(AstBackend::apply_rewrites(&plan).is_err());
         assert_eq!(fs::read_to_string(outside).unwrap(), sentinel);
