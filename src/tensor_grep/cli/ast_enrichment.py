@@ -50,7 +50,7 @@ def enrich_match_with_container(
     symbols_cache: dict[Any, list[dict[str, Any]]] | None = None,
     *,
     parser_backed_only: bool = False,
-    containers_only: bool = True,
+    skip_kinds: tuple[str, ...] = ("constant", "module"),
 ) -> dict[str, Any] | None:
     """Return the nearest enclosing AST container (function, class, method) for a file and line number.
 
@@ -75,7 +75,7 @@ def enrich_match_with_container(
 
     candidates: list[dict[str, Any]] = []
     for s in symbols:
-        if containers_only and s.get("kind") in {"constant", "module"}:
+        if s.get("kind") in skip_kinds:
             continue
         start_line = s.get("start_line", s.get("line"))
         end_line = s.get("end_line", start_line)
