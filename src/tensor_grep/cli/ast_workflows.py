@@ -93,6 +93,7 @@ from tensor_grep.cli.ast_workflow_rules import (
 )
 from tensor_grep.cli.marked_text import disclose_unsearched_sources
 from tensor_grep.cli.scan_guardrails import BroadScanRefusedError, ensure_scan_not_broad
+from tensor_grep.cli.terminal_output import sanitize_terminal_controls
 
 if TYPE_CHECKING:
     from tensor_grep.core.config import SearchConfig
@@ -463,7 +464,7 @@ def run_command(
 
             _safe_stdout_line(format_rewrite_plan_human(rewrite_json))
             if reason := json.loads(rewrite_json).get("incomplete_reason"):
-                print(reason, file=sys.stderr)
+                print(sanitize_terminal_controls(reason), file=sys.stderr)
         if note and _found_no_edit(rewrite_json):
             print(_ASSUMED_PYTHON_NOTE, file=sys.stderr)
         return exit_code

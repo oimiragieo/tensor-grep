@@ -10,6 +10,7 @@ from tensor_grep.cli.incompleteness import unified_incomplete_envelope
 
 # What `tg run --rewrite` says about UTF-16 files, which it cannot rewrite.
 _UNPARSED_WARNING = re.compile(r"(?m)^tg: (\d+ UTF-16 source file\(s\) are not part of .+?)\r?$")
+_LINE_BREAKS = re.compile("[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _UNPARSED_REFUSAL = "refusing to apply, nothing was changed: "
 _UNPARSED_REFUSAL_LINE = re.compile(rf"(?m)^(?:Error: )?({_UNPARSED_REFUSAL}.+?)\r?$")
 
@@ -27,7 +28,11 @@ def _stamp_unparsed(payload: dict[str, Any]) -> None:
     names = payload.get("unparsed_files")
     if not names:
         return
-    shown = ", ".join(map(str, names[:20]))
+    # One name must not add a line of its own to the reason.
+    shown = ", ".join(
+        _LINE_BREAKS.sub(lambda m: m[0].encode("unicode_escape").decode(), str(name))
+        for name in names[:20]
+    )
     more = f", {len(names) - 20} more" if len(names) > 20 else ""
     _mark_unparsed(
         payload, f"{len(names)} UTF-16 source file(s) are not part of this rewrite: {shown}{more}"
