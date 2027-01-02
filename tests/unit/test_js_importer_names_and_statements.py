@@ -121,6 +121,12 @@ _HOSTILE = {
     "bracket-pairs": "const h = (" + "()" * 50_000,
     "nested-brackets": "const h = " + "(" * 25_000 + ")" * 25_000,
     "typed": "const h: " + "a " * 50_000,
+    "semicolons": ";" * 100_000,
+    "semicolon-spaces": "; " * 50_000,
+    "semicolon-imports": ";import {" * 20_000,
+    "calls-on-one-line": "const {" + "require('a')," * 20_000,
+    "call-comments-open": "import(/*" * 20_000,
+    "call-comments": "import(" + "/* */" * 20_000,
 }
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from functools import lru_cache
 from typing import Any
@@ -90,13 +91,6 @@ def _import_alias_candidates_cached(import_name: str) -> frozenset[str]:
     parts = [part for part in normalized.split(".") if part]
     candidates = {lowered, normalized}
     candidates.update(parts)
-    if "/" in lowered:
-        # A path's last segment as written: file names hold `-`, `.`, `@`, `[id]` and the like.
-        name = lowered.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
-        candidates.add(name)
-        stem, dot, suffix = name.rpartition(".")
-        if dot + suffix in _repo_map._JS_TS_SUFFIXES:
-            candidates.add(stem)
     # 32 names: longer than any real module path; a joined `use` group can hold thousands.
     for start in range(len(parts)):
         for end in range(start + 2, min(len(parts), start + 32) + 1):
@@ -104,8 +98,24 @@ def _import_alias_candidates_cached(import_name: str) -> frozenset[str]:
     return frozenset(candidate for candidate in candidates if candidate)
 
 
-def _import_alias_candidates(import_name: str) -> set[str]:
-    return set(_import_alias_candidates_cached(import_name))
+def _import_alias_candidates(import_name: str, importer: str = "") -> set[str]:
+    """Names `import_name` may stand for; `importer` is the file that writes it."""
+    candidates = set(_import_alias_candidates_cached(import_name))
+    if not ("/" in import_name or import_name.startswith(".")):
+        return candidates
+    if os.path.splitext(importer)[1].lower() not in _repo_map._JS_TS_SUFFIXES:
+        return candidates
+    # A JS/TS path's last segment as written: file names hold `-`, `.`, `@`, `[id]` and the like.
+    path = import_name.strip().split("?", 1)[0]
+    name = path.rstrip("/").rsplit("/", 1)[-1]
+    if name in {".", ".."}:  # a folder import: the folder's own name
+        name = os.path.basename(os.path.normpath(os.path.join(os.path.dirname(importer), path)))
+    name = name.lower()
+    candidates.add(name)
+    stem, dot, suffix = name.rpartition(".")
+    if dot + suffix in _repo_map._JS_TS_SUFFIXES:
+        candidates.add(stem)
+    return candidates
 
 
 def _import_graph_bonus(
@@ -196,7 +206,7 @@ def _reverse_importers(
                     deadline_hit.hit = True
                 return reverse
             for import_name in imports_by_file.get(importer, []):
-                for alias in _repo_map._import_alias_candidates(import_name):
+                for alias in _repo_map._import_alias_candidates(import_name, importer):
                     for current in alias_to_files.get(alias, set()):
                         if current == importer:
                             continue

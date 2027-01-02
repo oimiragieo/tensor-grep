@@ -547,6 +547,13 @@ def build_file_importers_from_map(
     # deadline-aware pipeline. Fold its own trip into the SAME `deadline_hit` local the
     # confirm-edges loop already sets, so `tg importers --deadline` reports one honest signal
     # regardless of which stage actually consumed the budget.
+    # A named file the scan skips (`dist/`, a scan limit) still gets its importers.
+    if (
+        not file_outside_root
+        and target_file not in imports_by_file
+        and target_file not in all_files
+    ):
+        all_files = [*all_files, target_file]
     reverse_importers_deadline_hit = _repo_map._DeadlineBreakFlag()
     reverse_map = _repo_map._reverse_importers(
         all_files,

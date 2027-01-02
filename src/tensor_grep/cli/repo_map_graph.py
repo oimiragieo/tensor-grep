@@ -371,7 +371,7 @@ def test_import_evidence(
         candidate_modules = [
             module
             for module in modules
-            if aliases.intersection(owner._import_alias_candidates(module))
+            if aliases.intersection(owner._import_alias_candidates(module, importer))
         ]
         if not candidate_modules:
             continue
