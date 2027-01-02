@@ -590,7 +590,12 @@ def _best_effort_primary_target_from_map(rm: dict[str, Any], query: str) -> dict
             # Normalize defensively -- `_score_symbol` indexes "name"/"kind"/"file" directly, and
             # this helper must never crash the capsule even if a language-specific extractor ever
             # omits "kind" on some symbol record.
-            scoreable = {"name": name, "kind": symbol.get("kind") or "unknown", "file": file_path}
+            scoreable = {
+                "name": name,
+                "kind": symbol.get("kind") or "unknown",
+                "file": file_path,
+                "bodyless": symbol.get("bodyless"),
+            }
             score = repo_map._score_symbol(
                 scoreable, symbol_terms, non_test_definition_names=non_test_definition_names
             )

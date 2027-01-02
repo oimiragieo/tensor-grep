@@ -859,6 +859,52 @@ def _rust_import_update_target(
     return None
 
 
+_RUST_SYMBOL_KINDS = {
+    "function_item": "function",
+    "struct_item": "struct",
+    "enum_item": "enum",
+    "trait_item": "trait",
+    "const_item": "constant",
+    "static_item": "constant",
+    "type_item": "type",
+    "macro_definition": "macro",
+    "mod_item": "module",
+    "union_item": "union",
+}
+_RUST_MACRO_TOKEN_NODES = frozenset({"token_tree", "token_repetition"})
+
+
+def _rust_symbol_kind(node: Any) -> str | None:
+    # A `const` inside a function body is a local, not a module-level constant.
+    if node.type in {"const_item", "static_item"} and _self._node_has_ancestor_type(
+        node, {"block"}
+    ):
+        return None
+    return _RUST_SYMBOL_KINDS.get(node.type)
+
+
+def _rust_is_macro_name(node: Any) -> bool:
+    """True for the `name` of a `name!(...)` invocation, also one nested in a token_tree."""
+    parent = node.parent
+    if parent is None:
+        return False
+    if parent.type in _RUST_MACRO_TOKEN_NODES:
+        bang = node.next_sibling
+        return bool(
+            bang is not None
+            and bang.type == "!"
+            and bang.next_sibling is not None
+            and bang.next_sibling.type == "token_tree"
+        )
+    if parent.type == "scoped_identifier" and parent.child_by_field_name("name") == node:
+        node, parent = parent, parent.parent
+    return bool(
+        parent is not None
+        and parent.type == "macro_invocation"
+        and parent.child_by_field_name("macro") == node
+    )
+
+
 def _rust_parser_symbols(path: Path) -> list[dict[str, Any]]:
     if path.suffix.lower() not in _self._RUST_SUFFIXES:
         return []
@@ -873,13 +919,8 @@ def _rust_parser_symbols(path: Path) -> list[dict[str, Any]]:
         return _self._tree_sitter_node_text(source_bytes, node)
 
     def _walk(node: Any) -> None:
-        kind_map = {
-            "function_item": "function",
-            "struct_item": "struct",
-            "enum_item": "enum",
-            "trait_item": "trait",
-        }
-        if node.type in kind_map:
+        kind = _rust_symbol_kind(node)
+        if kind is not None:
             name_node = node.child_by_field_name("name")
             if name_node is None:
                 for child in node.children:
@@ -889,15 +930,16 @@ def _rust_parser_symbols(path: Path) -> list[dict[str, Any]]:
             if name_node is not None:
                 name = _node_text(name_node)
                 if _self._is_clean_symbol_name(name):
-                    symbols.append(
-                        _self._symbol_record(
-                            name=name,
-                            kind=kind_map[node.type],
-                            file=path,
-                            start_line=node.start_point[0] + 1,
-                            end_line=node.end_point[0] + 1,
-                        )
+                    record = _self._symbol_record(
+                        name=name,
+                        kind=kind,
+                        file=path,
+                        start_line=node.start_point[0] + 1,
+                        end_line=node.end_point[0] + 1,
                     )
+                    if node.type == "mod_item" and node.child_by_field_name("body") is None:
+                        record["bodyless"] = True  # `mod x;` is never an edit target
+                    symbols.append(record)
 
     pending = [tree.root_node]
     while pending:
@@ -906,9 +948,6 @@ def _rust_parser_symbols(path: Path) -> list[dict[str, Any]]:
         pending.extend(reversed(node.children))
     symbols.sort(key=lambda item: (item["file"], item["line"], item["kind"], item["name"]))
     return symbols
-
-
-_RUST_MACRO_TOKEN_NODES = frozenset({"token_tree", "token_repetition"})
 
 
 def _rust_is_token_tree_call(node: Any) -> bool:
@@ -943,6 +982,15 @@ def _rust_is_token_tree_call(node: Any) -> bool:
         and following.children
         and following.children[0].type == "("
     )
+
+
+def _rust_resolution_fields(resolution: dict[str, Any] | None) -> dict[str, Any]:
+    if not resolution:
+        return {}
+    return {
+        "resolution_provenance": list(resolution.get("provenance", [])),
+        "resolution_confidence": float(resolution.get("confidence", 0.95)),
+    }
 
 
 def _rust_references_and_calls(
@@ -1001,12 +1049,16 @@ def _rust_references_and_calls(
         parent = node.parent
         if parent is None:
             return False
-        return bool(parent.type in {"function_item", "struct_item", "enum_item", "trait_item"})
+        # Only the name: `const A: B = C;` and `fn f() -> B` also mention other symbols.
+        return bool(
+            (parent.type in _RUST_SYMBOL_KINDS or parent.type == "associated_type")
+            and parent.child_by_field_name("name") == node
+        )
 
     def _walk(node: Any) -> None:
         node_type = node.type
         # `default()`/`union()` inside a macro lex as keywords, not identifiers.
-        if node_type == "identifier" or (
+        if node_type in {"identifier", "type_identifier"} or (
             node_type in {"default", "union"} and _rust_is_token_tree_call(node)
         ):
             node_text = _node_text(node)
@@ -1022,45 +1074,35 @@ def _rust_references_and_calls(
                     # F20: a classifier bug must only default THIS row to "value", never drop
                     # every reference in the file.
                     ref_kind = "value"
-                if _rust_is_token_tree_call(node):
+                if node_type == "type_identifier":
+                    ref_kind = "type"
+                is_macro_name = _rust_is_macro_name(node)
+                token_call = _rust_is_token_tree_call(node)
+                if token_call:
                     ref_kind = "call"
+                # A macro row counts as a caller only for a macro_rules! symbol; the caller
+                # scan drops it otherwise (`matches!` does not call `fn matches`).
+                macro_flag = {"macro_invocation": True} if is_macro_name else {}
+                if is_macro_name or token_call:
                     calls.append({
                         "name": symbol,
                         "kind": "call",
                         "ref_kind": "call",
+                        **macro_flag,
                         "file": str(path),
                         "line": node.start_point[0] + 1,
                         "text": _line_text(node),
-                        **(
-                            {
-                                "resolution_provenance": list(
-                                    alias_resolution.get("provenance", [])
-                                ),
-                                "resolution_confidence": float(
-                                    alias_resolution.get("confidence", 0.95)
-                                ),
-                            }
-                            if alias_resolution
-                            else {}
-                        ),
+                        **_rust_resolution_fields(alias_resolution),
                     })
                 references.append({
                     "name": symbol,
                     "kind": "reference",
                     "ref_kind": ref_kind,
+                    **macro_flag,
                     "file": str(path),
                     "line": node.start_point[0] + 1,
                     "text": _line_text(node),
-                    **(
-                        {
-                            "resolution_provenance": list(alias_resolution.get("provenance", [])),
-                            "resolution_confidence": float(
-                                alias_resolution.get("confidence", 0.95)
-                            ),
-                        }
-                        if alias_resolution
-                        else {}
-                    ),
+                    **_rust_resolution_fields(alias_resolution),
                 })
         elif node_type == "call_expression":
             function_node = node.child_by_field_name("function")
@@ -1084,38 +1126,17 @@ def _rust_references_and_calls(
                     name_node = function_node.child_by_field_name("name")
                     matched = bool(name_node is not None and _node_text(name_node) == symbol)
             if matched:
-                references.append({
+                row = {
                     "name": symbol,
                     "kind": "reference",
                     "ref_kind": "call",
                     "file": str(path),
                     "line": at.start_point[0] + 1,
                     "text": _line_text(at),
-                    **(
-                        {
-                            "resolution_provenance": list(call_resolution.get("provenance", [])),
-                            "resolution_confidence": float(call_resolution.get("confidence", 0.95)),
-                        }
-                        if call_resolution
-                        else {}
-                    ),
-                })
-                calls.append({
-                    "name": symbol,
-                    "kind": "call",
-                    "ref_kind": "call",
-                    "file": str(path),
-                    "line": at.start_point[0] + 1,
-                    "text": _line_text(at),
-                    **(
-                        {
-                            "resolution_provenance": list(call_resolution.get("provenance", [])),
-                            "resolution_confidence": float(call_resolution.get("confidence", 0.95)),
-                        }
-                        if call_resolution
-                        else {}
-                    ),
-                })
+                    **_rust_resolution_fields(call_resolution),
+                }
+                references.append(row)
+                calls.append({**row, "kind": "call"})
 
     pending = [tree.root_node]
     while pending:
@@ -1280,18 +1301,13 @@ def _rust_parser_symbol_sources(path: Path, symbol: str) -> list[dict[str, Any]]
     source_bytes = source.encode("utf-8")
     tree = parser.parse(source_bytes)
     sources: list[dict[str, Any]] = []
-    kind_map = {
-        "function_item": "function",
-        "struct_item": "struct",
-        "enum_item": "enum",
-        "trait_item": "trait",
-    }
 
     def _node_text(node: Any) -> str:
         return _self._tree_sitter_node_text(source_bytes, node)
 
     def _walk(node: Any) -> None:
-        if node.type in kind_map:
+        kind = _rust_symbol_kind(node)
+        if kind is not None:
             name_node = node.child_by_field_name("name")
             if name_node is None:
                 for child in node.children:
@@ -1304,7 +1320,7 @@ def _rust_parser_symbol_sources(path: Path, symbol: str) -> list[dict[str, Any]]
                     block = f"{block}\n"
                 sources.append({
                     "name": symbol,
-                    "kind": kind_map[node.type],
+                    "kind": kind,
                     "file": str(path),
                     "start_line": node.start_point[0] + 1,
                     "end_line": node.end_point[0] + 1,

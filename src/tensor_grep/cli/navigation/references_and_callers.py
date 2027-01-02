@@ -145,6 +145,12 @@ def _references_and_calls_when_extractor_found_none(
     )
 
 
+def _is_macro_and_something_else(definitions: list[dict[str, Any]]) -> bool:
+    """Rows then say which of the two same-named symbols they use (`macro_invocation`)."""
+    kinds = {current.get("kind") for current in definitions}
+    return "macro" in kinds and len(kinds) > 1
+
+
 def _classify_string_reference(line_text: str, match_start: int) -> str:
     """Classify a quoted-string occurrence of a symbol.
 
@@ -349,14 +355,20 @@ def build_symbol_refs_from_map(
             # Python (provenance_when_missing="python-ast") likewise keeps its prior
             # no-regex-after-extractor behavior; its provider_alias_calls are applied later
             # via the python_files / external-provider pass, not here.
+            # A file whose only extractor rows are type names still gets the second look:
+            # its `use` line and field mentions are references too.
             if (
-                not current_refs
-                and not current_calls
+                not current_calls
+                and all(row.get("ref_kind") == "type" for row in current_refs)
                 and current_spec.provenance_when_missing == "regex-heuristic"
             ):
-                current_refs, current_calls = _references_and_calls_when_extractor_found_none(
+                more_refs, current_calls = _references_and_calls_when_extractor_found_none(
                     current, symbol, repo_root, current_spec, calls_only=False
                 )
+                listed = {row["line"] for row in current_refs}
+                current_refs = current_refs + [
+                    row for row in more_refs if row["line"] not in listed
+                ]
             # Merge call rows into the reference list for tree-sitter languages
             # (JS/TS/Rust/Go). Python keeps refs-only (the prior call site discarded calls
             # with `current_refs, _ = ...`); its provenance_when_parsed is "python-ast".
@@ -384,6 +396,8 @@ def build_symbol_refs_from_map(
                         ),
                     }
                     for call in current_calls
+                    # The identifier walk already listed the macro name.
+                    if not call.get("macro_invocation")
                 ]
                 current_refs.extend(call_refs)
             else:
@@ -449,7 +463,10 @@ def build_symbol_refs_from_map(
             fallback_used = True
 
     references = _repo_map._dedupe_symbol_references(references)
+    shared_macro_name = _is_macro_and_something_else(payload["definitions"])
     for reference in references:
+        if not shared_macro_name:
+            reference.pop("macro_invocation", None)
         if _repo_map._is_lsp_proof_row(reference):
             reference["lsp_proof"] = True
         # Additive T1 safety net: every code path above (native AST match, JS/TS-or-Rust call
@@ -680,6 +697,8 @@ def build_symbol_callers_from_map(
     )
     calls: list[dict[str, Any]] = []
     python_files: set[str] = set()
+    symbol_is_macro = any(current.get("kind") == "macro" for current in defs_payload["definitions"])
+    shared_macro_name = _is_macro_and_something_else(defs_payload["definitions"])
 
     def _should_scan_for_symbol_callers(current: _repo_map.Path) -> bool:
         if _repo_map._file_may_contain_literal_symbol(current, symbol):
@@ -725,6 +744,16 @@ def build_symbol_callers_from_map(
             _, current_calls = _repo_map._references_and_calls_for_path(
                 current, symbol, repo_root, definition_dirs=go_definition_dirs
             )
+            # Rust `name!(...)` rows count only for a macro symbol.
+            current_calls = [
+                {
+                    key: value
+                    for key, value in call.items()
+                    if shared_macro_name or key != "macro_invocation"
+                }
+                for call in current_calls
+                if symbol_is_macro or not call.get("macro_invocation")
+            ]
             if current_spec is not None and current_spec.references_and_calls is not None:
                 # Secondary degrade for JS/TS/Rust only: provider-alias then regex.
                 # Gated on provenance_when_missing == "regex-heuristic" so:

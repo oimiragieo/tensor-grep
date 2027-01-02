@@ -25,7 +25,7 @@ def _symbol_span_length(symbol: dict[str, Any]) -> int:
     return max(1, end_line - start_line + 1)
 
 
-def _symbol_rank_key(symbol: dict[str, Any]) -> tuple[int, int, int, int, int, str, int, str]:
+def _symbol_rank_key(symbol: dict[str, Any]) -> tuple[int, int, int, int, int, int, str, int, str]:
     if bool(symbol.get("exact_query_match")):
         query_match_rank = 0
     elif bool(symbol.get("bridge_query_match")):
@@ -37,6 +37,7 @@ def _symbol_rank_key(symbol: dict[str, Any]) -> tuple[int, int, int, int, int, s
     return (
         0 if query_match_rank < 2 else (1 if symbol.get("filename_phrase_match") else 2),
         query_match_rank,
+        1 if symbol.get("kind") in {"constant", "module"} else 0,
         -int(symbol.get("score", 0)),
         0 if str(symbol.get("kind")) == "function" else 1,
         -_symbol_span_length(symbol),

@@ -88,3 +88,41 @@ def test_unparseable_file_uses_the_fallback_without_the_parser_label(tmp_path):
     rows = repo_map.build_symbol_callers("ghost", tmp_path)["callers"]
 
     assert [(row["line"], row["provenance"]) for row in rows] == [(2, "regex-heuristic")]
+
+
+@pytest.mark.parametrize(
+    ("symbol", "kind"),
+    [
+        ("MAX", "constant"),
+        ("COUNT", "constant"),
+        ("Alias", "type"),
+        ("mac", "macro"),
+        ("inner", "module"),
+        ("Bits", "union"),
+    ],
+)
+def test_rust_defs_and_source_find_the_kind(tmp_path, symbol, kind):
+    _write(
+        tmp_path,
+        "lib.rs",
+        "pub const MAX: i32 = 1;\nstatic COUNT: i32 = 2;\ntype Alias = i32;\n"
+        "macro_rules! mac { () => {} }\nmod inner {}\nunion Bits { a: i32 }\n",
+    )
+
+    definitions = repo_map.build_symbol_defs(symbol, tmp_path)["definitions"]
+    sources = repo_map.build_symbol_source(symbol, tmp_path)["sources"]
+
+    assert [row["kind"] for row in definitions] == [kind]
+    assert [row["kind"] for row in sources] == [kind]
+
+
+def test_rust_macro_invocations_are_callers_of_a_macro_only(tmp_path):
+    _write(
+        tmp_path,
+        "lib.rs",
+        "macro_rules! mac { () => {} }\nfn t() {\n mac!();\n assert!(mac!());\n}\n"
+        "fn matches() {}\nfn u() {\n matches!(1, 1);\n}\n",
+    )
+
+    assert _caller_lines(tmp_path, "mac") == [3, 4]
+    assert _caller_lines(tmp_path, "matches") == []

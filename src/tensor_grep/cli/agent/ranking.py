@@ -325,6 +325,8 @@ def _score_symbol(
     *,
     non_test_definition_names: frozenset[str] | None = None,
 ) -> int:
+    if symbol.get("bodyless"):  # `mod x;` points at a file, there is nothing to edit here
+        return 0
     symbol_name = str(symbol["name"])
     score = (
         _repo_map._score_text_terms(symbol_name, terms) * 3

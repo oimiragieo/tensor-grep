@@ -242,7 +242,10 @@ def _related_spans_from_blast_radius(
         )
 
     for match in dependent_matches:
-        for symbol in _repo_map._symbols_for_file(repo_map, str(match["path"])):
+        for symbol in sorted(
+            _repo_map._symbols_for_file(repo_map, str(match["path"])),
+            key=lambda current: current.get("kind") in {"constant", "module"},
+        ):
             _add_symbol(
                 symbol,
                 depth=int(match.get("depth", 0)),

@@ -757,7 +757,8 @@ def _file_centrality_scores(rm: dict[str, Any]) -> tuple[list[str], dict[str, fl
     symbol_counts: dict[str, int] = {}
     for symbol in rm.get("symbols", []):
         symbol_file = str(symbol.get("file"))
-        if symbol_file in code_file_set:
+        # Constants and `mod` lines say little about how central a file is.
+        if symbol_file in code_file_set and symbol.get("kind") not in {"constant", "module"}:
             symbol_counts[symbol_file] = symbol_counts.get(symbol_file, 0) + 1
     centrality: dict[str, float] = {}
     for source in code_files:
@@ -774,6 +775,7 @@ def _rank_file_symbols(rm: dict[str, Any], file_path: str) -> list[dict[str, Any
     return sorted(
         matching,
         key=lambda s: (
+            s.get("kind") not in {"constant", "module"},  # code takes the few slots first
             not str(s["name"]).startswith("_"),
             float(s.get("in_degree", s.get("centrality", s.get("score", 0.0))) or 0.0),
             -int(s.get("line", s.get("start_line", 0)) or 0),

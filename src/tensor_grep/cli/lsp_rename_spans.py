@@ -1210,6 +1210,15 @@ def build_native_rename_plan(
     def_rec = non_python_def_records[0] if len(non_python_def_records) == 1 else None
     if def_rec is None or str(def_rec.get("kind", "")).lower() in {"method", "field", "property"}:
         return None
+    # Rust constants, modules, aliases and macros have uses the planner cannot see
+    # (`println!("{MAX}")`, `mod x;` files), so only these kinds are renamed.
+    if str(def_rec.get("file", "")).endswith(".rs") and def_rec.get("kind") not in {
+        "function",
+        "struct",
+        "enum",
+        "trait",
+    }:
+        return None
     def_key = def_rec["resolved_file"]
     if len(entries_by_file) != 1 or next(iter(entries_by_file)) != def_key:
         return None
