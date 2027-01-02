@@ -15,6 +15,7 @@ fn send_worker_request(
 
     let mut payload = serde_json::to_vec(&AuthenticatedSessionRequest {
         token: "worker-secret".to_string(),
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
         request,
     })
     .unwrap();

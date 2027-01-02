@@ -144,9 +144,14 @@ pub enum SessionRequest {
     Stop,
 }
 
+/// A client and a resident worker of different versions do not use each other's answers.
+pub const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AuthenticatedSessionRequest {
     pub token: String,
+    #[serde(default)]
+    pub version: Option<String>,
     pub request: SessionRequest,
 }
 
@@ -170,6 +175,8 @@ pub struct AstScanOutcome {
 #[serde(deny_unknown_fields)]
 pub struct SessionResponse {
     pub success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +191,7 @@ impl SessionResponse {
     fn status(success: bool, error: Option<String>) -> Self {
         Self {
             success,
+            version: Some(WORKER_VERSION.to_string()),
             error,
             body_len: None,
             oversized_files: None,
@@ -1256,6 +1264,16 @@ fn handle_worker_connection(
             return Ok(false);
         }
     };
+    // Stop is honoured for any version; everything else would be answered with other semantics.
+    if !matches!(envelope.request, SessionRequest::Stop)
+        && envelope.version.as_deref() != Some(WORKER_VERSION)
+    {
+        write_worker_response(
+            stream,
+            &SessionResponse::status(false, Some("worker version mismatch".into())),
+        );
+        return Ok(false);
+    }
     let request = match confine_session_request(envelope.request, worker_root) {
         Ok(request) => request,
         Err(err) => {
@@ -1298,6 +1316,7 @@ fn handle_worker_connection(
                 };
 
                 let resp = SessionResponse {
+                    version: Some(WORKER_VERSION.to_string()),
                     success: outcome.success,
                     error: None,
                     body_len: Some(output.len()),
@@ -1336,6 +1355,7 @@ fn handle_worker_connection(
                 };
 
                 let resp = SessionResponse {
+                    version: Some(WORKER_VERSION.to_string()),
                     success,
                     error: None,
                     body_len: Some(output.len()),
@@ -1392,7 +1412,11 @@ fn handle_worker_connection(
             );
         }
         SessionRequest::Stop => {
-            let resp = SessionResponse::status(true, None);
+            // No `version` field: an older client rejects fields it does not know.
+            let resp = SessionResponse {
+                version: None,
+                ..SessionResponse::status(true, None)
+            };
             let _ = serde_json::to_writer(&mut stream, &resp);
             let _ = writeln!(&mut stream);
             let _ = writeln!(&mut stream, "Stopping");

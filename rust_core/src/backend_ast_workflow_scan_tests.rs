@@ -156,6 +156,7 @@ fn worker_scan_deduplicates_oversized_files_across_native_and_wrapper_routes() {
     let (mut server, _) = listener.accept().unwrap();
     let req = serde_json::to_vec(&AuthenticatedSessionRequest {
         token: "worker-secret".to_string(),
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
         request: SessionRequest::Scan {
             config_path: Some(config.to_string_lossy().into_owned()),
         },

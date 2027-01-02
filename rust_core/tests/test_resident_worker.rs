@@ -172,3 +172,83 @@ fn test_resident_worker_duplicate_start() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("A resident AST worker is already running"));
 }
+
+fn endpoint(dir: &Path) -> serde_json::Value {
+    let bytes = fs::read(dir.join(".tg_cache/ast/worker_port.txt")).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn a_reply_from_a_worker_of_another_version_is_not_used() {
+    use std::io::{BufRead, BufReader, Write};
+    for version in ["", r#","version":"0.0.0""#] {
+        for command in ["scan", "test"] {
+            let dir = tempdir().unwrap();
+            setup_mock_project(dir.path());
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let cache = dir.path().join(".tg_cache").join("ast");
+            fs::create_dir_all(&cache).unwrap();
+            let metadata = serde_json::json!({
+                "port": listener.local_addr().unwrap().port(),
+                "token": "t",
+                "pid": std::process::id(),
+                "repo_root": fs::canonicalize(dir.path()).unwrap(),
+            });
+            fs::write(cache.join("worker_port.txt"), metadata.to_string()).unwrap();
+            let fake = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                writeln!(stream, r#"{{"success":true,"body_len":5{version}}}"#).unwrap();
+                writeln!(stream, "FAKE").unwrap();
+            });
+            let output = tg()
+                .current_dir(dir.path())
+                .env("TG_RESIDENT_AST", "1")
+                .arg(command)
+                .output()
+                .unwrap();
+            fake.join().unwrap();
+            let out = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{command} {version}\n{out}");
+            assert!(!out.contains("FAKE"), "{command} {version}\n{out}");
+            assert!(!out.is_empty(), "{command} {version}");
+        }
+    }
+}
+
+#[test]
+fn the_worker_runs_nothing_for_a_client_of_another_version() {
+    use std::io::{Read, Write};
+    let dir = tempdir().unwrap();
+    setup_mock_project(dir.path());
+    let mut worker = start_worker(dir.path(), 0);
+    let metadata = endpoint(dir.path());
+    let token = metadata["token"].as_str().unwrap();
+    let ask = |request: serde_json::Value| {
+        let port = metadata["port"].as_u64().unwrap() as u16;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        writeln!(stream, "{request}").unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    for version in [None, Some("0.0.0")] {
+        for command in ["scan", "test", "context"] {
+            let reply = ask(serde_json::json!({
+                "token": token,
+                "version": version,
+                "request": {"command": command, "args": {"path": ".", "query": "x"}},
+            }));
+            assert!(reply.contains(r#""success":false"#), "{command}\n{reply}");
+            assert_eq!(reply.trim().lines().count(), 1, "{command}\n{reply}");
+        }
+    }
+    // An older client can still stop it, and can still read the answer.
+    let reply = ask(serde_json::json!({"token": token, "request": {"command": "stop"}}));
+    assert!(reply.starts_with("{\"success\":true}\n"), "{reply}");
+    sleep(Duration::from_millis(500));
+    assert!(worker.child.try_wait().unwrap().is_some());
+}

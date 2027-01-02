@@ -216,7 +216,7 @@ pub(crate) fn try_resident_execution(
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
     use tensor_grep_rs::backend_ast_workflow::{
-        AuthenticatedSessionRequest, SessionResponse, WorkerEndpointMetadata,
+        AuthenticatedSessionRequest, SessionResponse, WorkerEndpointMetadata, WORKER_VERSION,
     };
 
     // Check if worker is requested or if we are stopping it
@@ -269,6 +269,7 @@ pub(crate) fn try_resident_execution(
 
     let req_json = serde_json::to_string(&AuthenticatedSessionRequest {
         token: metadata.token,
+        version: Some(WORKER_VERSION.to_string()),
         request: req,
     })?;
     stream.write_all(req_json.as_bytes())?;
@@ -289,6 +290,10 @@ pub(crate) fn try_resident_execution(
         Ok(r) => r,
         Err(_) => return Ok(None), // Protocol mismatch, fallback to cold
     };
+
+    if !is_stop && resp.version.as_deref() != Some(WORKER_VERSION) {
+        return Ok(None); // Another version: do the work here.
+    }
 
     if !resp.success && resp.error.is_some() {
         if let Some(err) = resp.error {
