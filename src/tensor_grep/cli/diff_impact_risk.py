@@ -2,18 +2,30 @@
 
 from __future__ import annotations
 
+_TIERS = ("medium", "high", "critical")
+# The thresholds of medium, high and critical: the one place that holds these numbers.
+_SCORES = (0.15, 0.4, 0.7)
+_FILES = (3, 10, 25)
+_CALLERS = (5, 20, 50)
+
+
+def blast_radius_score(affected_files_count: int, callers_count: int) -> float:
+    """A score in [0, 1) that meets the score thresholds exactly at the count thresholds."""
+    _, high, critical = _SCORES
+    x = max(affected_files_count / _FILES[2], callers_count / _CALLERS[2])
+    if x <= high:
+        score = x
+    elif x <= 1:
+        score = high + (critical - high) * (x - high) / (1 - high)
+    else:
+        score = 1 - (1 - critical) / x
+    return round(score, 3)
+
 
 def _calculate_risk_tier(
     blast_radius_score: float, affected_files_count: int, callers_count: int
 ) -> str:
-    """Calculate risk tier based on blast radius score, affected file count, and callers count.
-
-    Tiers:
-    - critical: score >= 0.7 or affected_files >= 25 or callers >= 50
-    - high: score >= 0.4 or affected_files >= 10 or callers >= 20
-    - medium: score >= 0.15 or affected_files >= 3 or callers >= 5
-    - low: otherwise
-    """
+    """The highest tier whose score, affected-file or caller threshold is reached, else low."""
     return _calculate_risk_tier_with_reasons(
         blast_radius_score, affected_files_count, callers_count
     )[0]
@@ -22,32 +34,26 @@ def _calculate_risk_tier(
 def _calculate_risk_tier_with_reasons(
     blast_radius_score: float, affected_files_count: int, callers_count: int
 ) -> tuple[str, list[str]]:
+    tier = "low"
     reasons: list[str] = []
-    if blast_radius_score >= 0.7:
-        reasons.append("score_ge_0_7")
-    if blast_radius_score >= 0.4:
-        reasons.append("score_ge_0_4")
-    if blast_radius_score >= 0.15:
-        reasons.append("score_ge_0_15")
-    if affected_files_count >= 25:
-        reasons.append("affected_files_ge_25")
-    if affected_files_count >= 10:
-        reasons.append("affected_files_ge_10")
-    if affected_files_count >= 3:
-        reasons.append("affected_files_ge_3")
-    if callers_count >= 50:
-        reasons.append("callers_ge_50")
-    if callers_count >= 20:
-        reasons.append("callers_ge_20")
-    if callers_count >= 5:
-        reasons.append("callers_ge_5")
+    for name, score, files, callers in zip(_TIERS, _SCORES, _FILES, _CALLERS, strict=True):
+        for reached, code in (
+            (blast_radius_score >= score, f"score_ge_{score}".replace(".", "_")),
+            (affected_files_count >= files, f"affected_files_ge_{files}"),
+            (callers_count >= callers, f"callers_ge_{callers}"),
+        ):
+            if reached:
+                reasons.append(code)
+                tier = name
+    return tier, sorted(reasons)
 
-    if blast_radius_score >= 0.7 or affected_files_count >= 25 or callers_count >= 50:
-        tier = "critical"
-    elif blast_radius_score >= 0.4 or affected_files_count >= 10 or callers_count >= 20:
-        tier = "high"
-    elif blast_radius_score >= 0.15 or affected_files_count >= 3 or callers_count >= 5:
-        tier = "medium"
-    else:
-        tier = "low"
-    return tier, sorted(set(reasons))
+
+def apply_incomplete_evidence_floor(
+    risk_tier: str, risk_reasons: list[str], score: float
+) -> tuple[str, list[str], float]:
+    """Small counts reassure only when the evidence is complete: otherwise at least high."""
+    return (
+        risk_tier if risk_tier == "critical" else "high",
+        sorted({*risk_reasons, "incomplete_evidence"}),
+        max(score, _SCORES[1]),
+    )

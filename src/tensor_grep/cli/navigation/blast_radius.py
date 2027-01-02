@@ -6,6 +6,7 @@ from typing import Any
 from tensor_grep.cli import focused_rendering as _focused_rendering
 from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
+from tensor_grep.cli.diff_impact_risk import blast_radius_score
 from tensor_grep.cli.navigation.lsp_hints import attach_missing_lsp_hint
 
 
@@ -517,11 +518,7 @@ def build_symbol_blast_radius_from_map(
     payload["import_graph_consumer_count"] = len(import_graph_consumers)
     payload["files"] = radius_files
     payload["affected_files"] = list(radius_files)
-    # Only counts that grow with the graph: an average of per-file evidence fell with each weak
-    # dependent, so a wider change read as a safer one.
-    dependents = len(direct_callers) + len({*radius_files, *related_tests})
-    # 0.4: a lone definition stays above the 0.7 "critical" line, as before.
-    payload["blast_radius_score"] = round(dependents / (dependents + 0.4), 3)
+    payload["blast_radius_score"] = blast_radius_score(len(radius_files), len(direct_callers))
     payload["file_matches"] = ranked_files
     payload["file_summaries"] = _repo_map._file_summaries(repo_map.get("symbols", []), radius_files)
     payload["tests"] = related_tests

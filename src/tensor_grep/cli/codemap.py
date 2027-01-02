@@ -913,7 +913,8 @@ def _render_folder_page(
         if file_symbols:
             lines.append("| Kind | Name | Line | Description |")
             lines.append("| --- | --- | --- | --- |")
-            shown = file_symbols[:max_symbols_per_file]
+            ranked = sorted(file_symbols, key=lambda item: item.get("kind") == "constant")
+            shown = ranked[:max_symbols_per_file]  # constants last, so the cut keeps the code
             for symbol in shown:
                 start_line = int(symbol.get("start_line", symbol.get("line", 0)) or 0)
                 info = enrichment.get(start_line, {})

@@ -95,3 +95,14 @@ def test_package_files_are_not_read_after_the_deadline(
     )
     assert read == []
     assert result["deadline_limit"]["deadline_exceeded"] is True
+
+
+def test_package_wins_over_a_module_of_the_same_name(tmp_path: Path) -> None:
+    (tmp_path / "both").mkdir()
+    (tmp_path / "both" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "both.py").write_text("", encoding="utf-8")
+    (tmp_path / "main.py").write_text("import both\n", encoding="utf-8")
+
+    imports = repo_map.build_file_imports(tmp_path / "main.py")["imports"]
+
+    assert Path(imports[0]["resolved"]).parent.name == "both"

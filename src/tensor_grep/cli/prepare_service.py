@@ -638,16 +638,16 @@ def _build_prepare_blast_radius_floor(
             "source": source,
             "graph_trust_summary": graph_trust_summary,
             "resolution_gaps": resolution_gaps,
-            # A scan that RAISED did not complete, so "0 callers" is unknown, not a finding. It is
-            # reported here (wider than `deadline_partial`, which stays deadline-only and so leaves
-            # exit codes alone) instead of reading as "no callers, complete" with only an `error`
-            # string to notice.
+            # A scan that RAISED did not complete, so "0 callers" is unknown, not a finding. Wider
+            # than `deadline_partial` (deadline-only, so exit codes stay), so it never reads as
+            # "no callers, complete" with only an `error` string to notice.
             "possibly_incomplete": bool(deadline_partial or omitted or error is not None),
         }
         if error is not None:
             floor["error"] = error
         elif not top_callers and target.get("kind") == "constant":  # 0 would read as unused
-            floor["callers_count_note"] = f"constant, not called: see `tg refs . {symbol}`"
+            state = "scan cut short" if floor["possibly_incomplete"] else "not called"
+            floor["callers_count_note"] = f'constant, {state}: see `tg refs "{path}" {symbol}`'
             floor["callers_count"] = None
         return floor, bool(deadline_partial)
 

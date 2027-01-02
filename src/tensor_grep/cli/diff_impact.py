@@ -20,8 +20,10 @@ from tensor_grep.cli import diff_impact_git as _dig
 from tensor_grep.cli import diff_impact_risk as _risk
 from tensor_grep.cli import lang_registry, repo_map
 from tensor_grep.cli.diff_impact_cap import (
+    apply_evidence_floor,
     apply_uncalled_symbol_cap,
     collect_test_reference_evidence,
+    radius_is_doubtful,
     risk_cap_evidence_status,
 )
 from tensor_grep.cli.diff_impact_constants import (
@@ -1210,9 +1212,9 @@ def build_diff_blast_radius(
         deadline_monotonic,
     )
     scanned_map = repo_m
-    to_look_up = changed_symbols
+    removed_in_use = used_elsewhere(removed, repo_m, deadline_monotonic) if removed else []
+    to_look_up = changed_symbols + removed_in_use
     if removed:
-        to_look_up = changed_symbols + used_elsewhere(removed, repo_m, deadline_monotonic)
         changed_symbols = changed_symbols + removed
         repo_m = with_old_definitions(repo_m, removed, root)
     symlinks: set[Path] = getattr(changed_files_with_lines, "symlink_paths", set())
@@ -1286,12 +1288,7 @@ def build_diff_blast_radius(
             )
 
             symbol_callers = sym_radius.get("callers")
-            if (
-                sym_radius.get("no_match")
-                or sym_radius.get("partial")
-                or sym_radius.get("result_incomplete")
-                or not isinstance(symbol_callers, list)
-            ):
+            if radius_is_doubtful(sym_radius):
                 symbol_evidence_complete = False
                 all_changed_symbols_uncalled = False
             elif symbol_callers:
@@ -1350,7 +1347,7 @@ def build_diff_blast_radius(
         overall_score = round(max(per_symbol_scores), 3)
     else:
         # If files changed without recognized symbols (e.g. config or docs), estimate from files
-        overall_score = round(min(1.0, len(changed_files) * 0.05), 3)
+        overall_score = _risk.blast_radius_score(len(changed_files), 0)
 
     risk_tier, risk_reasons = _calculate_risk_tier_with_reasons(
         overall_score, len(sorted_affected_files), len(union_callers)
@@ -1382,8 +1379,11 @@ def build_diff_blast_radius(
 
     if partial:
         reference_lookup_complete = False
+    # The map lists only upper-case constants, so a lookup of any other one always "finds nothing";
+    # the constant resolver above already says whether those were resolved.
+    mapped = {str(s.get("name")) for s in repo_m.get("symbols", [])}
     reference_lookup_complete, has_test_reference = collect_test_reference_evidence(
-        to_look_up,
+        [s for s in to_look_up if s.get("kind") != "constant" or s.get("name") in mapped],
         repo_m,
         _test_reference_evidence,
         deadline_monotonic=deadline_monotonic,
@@ -1403,6 +1403,14 @@ def build_diff_blast_radius(
         not_analyzed_paths=not_analyzed_paths,
         repo_map_payload=repo_m,
         deadline_monotonic=deadline_monotonic,
+    )
+    risk_tier, risk_reasons = apply_evidence_floor(
+        payload,
+        risk_tier,
+        risk_reasons,
+        doubt=bool(old_side_problem or removed_in_use or _scan_did_not_finish(repo_m)),
+        resolved=symbol_evidence_complete and reference_lookup_complete,
+        referenced=has_test_reference,
     )
     payload["risk_tier"] = risk_tier
     payload["risk_reasons"] = risk_reasons
