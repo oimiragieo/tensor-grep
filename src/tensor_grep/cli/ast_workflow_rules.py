@@ -1239,6 +1239,8 @@ def _build_ast_run_search_payload(
         _emit_ast_run_remediation(pattern, lang, json_payload=payload)
     if advisory_hints:
         payload["advisory_hints"] = list(advisory_hints)
+    if result.skipped_files_note:
+        payload["skipped_files_note"] = result.skipped_files_note
     return payload
 
 

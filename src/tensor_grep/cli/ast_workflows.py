@@ -565,7 +565,7 @@ def run_command(
     try:
         if backend_name == "AstGrepWrapperBackend" and hasattr(backend, "search_many"):
             search_paths = [] if stdin else [search_path]
-            cast(Any, backend).scanned_files = []
+            cast(Any, backend).collect_scan = True
             result = cast(Any, backend).search_many(search_paths, pattern, config=cfg)
             all_results.matches.extend(result.matches)
             all_results.matched_file_paths.extend(result.matched_file_paths)
@@ -608,7 +608,7 @@ def run_command(
 
     from tensor_grep.cli.marked_text import disclose_unsearched_sources
 
-    missed = disclose_unsearched_sources(all_results, backend, search_path, candidate_files, cfg)
+    missed = disclose_unsearched_sources(all_results, backend, [search_path], candidate_files, cfg)
 
     # Filter matches
     if compiled_filter is not None:

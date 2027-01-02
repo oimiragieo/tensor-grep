@@ -70,8 +70,10 @@ def _native(monkeypatch):
     monkeypatch.setattr(ast_workflows, "_select_ast_backend_for_pattern", lambda *_: AstBackend())
 
 
-def _ast_grep(monkeypatch, scanned, *, knows_inspect=True, matches=()):
-    """The real wrapper class over a fake ast-grep that says it scanned `scanned`."""
+def _ast_grep(
+    monkeypatch, listed, *, skipped=0, unlisted=0, knows_inspect=True, matches=(), trace=None
+):
+    """The real wrapper class over a fake ast-grep that reports `listed` and `skipped`."""
     calls = []
 
     def run(self, cmd, *, input_text=None):
@@ -80,9 +82,11 @@ def _ast_grep(monkeypatch, scanned, *, knows_inspect=True, matches=()):
             return CompletedProcess(cmd, 0 if matches else 1, json.dumps(list(matches)), "")
         if not knows_inspect:
             return CompletedProcess(cmd, 2, "", "error: unexpected argument '--inspect' found\n")
-        lines = "".join(f"sg: entity|file|{name}: language=Python\n" for name in scanned)
-        trace = f"sg: summary|project: isProject=false\n{lines}sg: summary|file: x=1\n"
-        return CompletedProcess(cmd, 0 if matches else 1, json.dumps(list(matches)), trace)
+        lines = "".join(f"sg: entity|file|{name}: language=Python\n" for name in listed)
+        counts = f"scannedFileCount={len(listed) + unlisted},skippedFileCount={skipped}"
+        report = f"sg: summary|project: isProject=false\n{lines}sg: summary|file: {counts}\n"
+        stderr = report if trace is None else trace
+        return CompletedProcess(cmd, 0 if matches else 1, json.dumps(list(matches)), stderr)
 
     backend = AstGrepWrapperBackend()
     monkeypatch.setattr(AstGrepWrapperBackend, "_run_ast_grep_command", run)
@@ -136,9 +140,8 @@ def test_run_names_what_ast_grep_scanned_but_could_not_read(tmp_path, capsys, mo
     bom32 = "x".encode("utf-32")
     _files(tmp_path, wide=_U16, latin=_LATIN1, wider=bom32, fine=b"\xef\xbb\xbfx = 1\n")
     _files(tmp_path, blob=b"\x00\xe9\x00", bare=b"\xff\xfe", skipped=_U16)
-    calls = _ast_grep(
-        monkeypatch, ["wide.py", "latin.py", "wider.py", "fine.py", "blob.py", "bare.py"]
-    )
+    listed = ["wide.py", "latin.py", "wider.py", "fine.py", "blob.py", "bare.py"]
+    calls = _ast_grep(monkeypatch, listed, skipped=5)
 
     code, payload = _run(capsys, monkeypatch, tmp_path)
 
@@ -174,6 +177,8 @@ def test_an_ast_grep_without_inspect_still_searches(tmp_path, capsys, monkeypatc
     assert code == 0
     assert json.loads(out)["total_matches"] == 1
     assert "cannot list the files it scanned" in err
+    assert "not checked" in json.loads(out)["skipped_files_note"]
+    assert not json.loads(out).get("result_incomplete")
     assert "--inspect" not in calls[-1]
 
 
@@ -182,7 +187,7 @@ def test_file_names_cannot_write_terminal_controls(tmp_path, capsys, monkeypatch
     control = "\x7f\x9b" if os.name == "nt" else "\x1b]0;x\x07\n\x1b[2J"
     name = f"a{control}b.py"
     (tmp_path / name).write_bytes(_U16)
-    _ast_grep(monkeypatch, [name])
+    _ast_grep(monkeypatch, [name], skipped=1)
     monkeypatch.chdir(tmp_path)
 
     assert ast_workflows.run_command("hidden_fn", ".", lang="python") == 2
@@ -204,7 +209,7 @@ def test_the_incomplete_message_is_cleaned(capsys):
 def test_interactive_warns_then_applies_the_rest(tmp_path, capsys, monkeypatch):
     _files(tmp_path, good=b"hidden_fn()\n", wide=_U16)
     match = {"file": "good.py", "text": "hidden_fn()", "range": {"start": {"line": 0}}}
-    _ast_grep(monkeypatch, ["good.py", "wide.py"], matches=[match])
+    _ast_grep(monkeypatch, ["good.py", "wide.py"], skipped=1, matches=[match])
     applied = []
     monkeypatch.setattr(
         ast_workflows,
@@ -262,3 +267,205 @@ def test_real_ast_grep_multiline_pattern_names_the_file(tmp_path, capsys, monkey
 
     assert code == 2
     assert "a.py" in json.loads(capsys.readouterr().out)["incomplete_reason"]
+
+
+def _reads(monkeypatch) -> list[str]:
+    """Record every file that is reopened to see whether ast-grep could read it."""
+    from tensor_grep.cli import ast_scan
+
+    read: list[str] = []
+    real = ast_scan._undecodable_ast_scope_files
+
+    def recording(files, languages, unreadable):
+        read.extend(files)
+        return real(files, languages, unreadable)
+
+    monkeypatch.setattr(ast_scan, "_undecodable_ast_scope_files", recording)
+    return read
+
+
+@pytest.mark.parametrize(
+    ("skipped", "listed", "expected_reads"),
+    [
+        (0, ["a.py", "wide.py", "z.py"], []),
+        (1, ["wide.py", "a.py", "z.py"], ["wide.py"]),  # stops once all are explained
+        (1, ["a.py", "empty.py", "z.py"], []),  # an empty file is the skipped one
+    ],
+)
+def test_only_as_many_files_are_reopened_as_ast_grep_skipped(
+    tmp_path, capsys, monkeypatch, skipped, listed, expected_reads
+):
+    _files(tmp_path, a=b"x = 1\n", z=b"x = 1\n", wide=_U16, empty=b"")
+    _ast_grep(monkeypatch, listed, skipped=skipped)
+    read = _reads(monkeypatch)
+
+    _run(capsys, monkeypatch, tmp_path)
+
+    assert read == expected_reads
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"listed": ["gone.py"], "skipped": 1}, "1 file(s) could not be checked (e.g. gone.py)"),
+        ({"listed": ["a.py"], "skipped": 2}, "skipped 2 file(s) for a reason tg could not find"),
+        ({"listed": ["a.py"], "unlisted": 2}, "scanned 2 file(s) that it did not name"),
+        ({"listed": [], "trace": "sg: summary|file: 1 scanned\n"}, "did not say how many"),
+        (
+            {
+                "listed": [],
+                "trace": "sg: file a.py\nsg: summary|file: scannedFileCount=1,skippedFileCount=0\n",
+            },
+            "scanned 1 file(s) that it did not name",
+        ),
+    ],
+    ids=["gone", "unexplained", "unnamed", "no-counts", "new-format"],
+)
+def test_a_skipped_file_that_cannot_be_accounted_for_is_incomplete(
+    tmp_path, capsys, monkeypatch, options, message
+):
+    _files(tmp_path, a=b"x = 1\n")
+    _ast_grep(monkeypatch, options.pop("listed"), **options)
+
+    code, payload = _run(capsys, monkeypatch, tmp_path)
+
+    assert code == 2
+    assert payload["incomplete_reason_class"] == "unreadable_path"
+    assert message in payload["incomplete_reason"]
+
+
+def test_a_named_file_of_another_kind_is_counted_but_not_missing(tmp_path, capsys, monkeypatch):
+    (tmp_path / "notes.txt").write_bytes(b"x = 1\n")
+    _ast_grep(monkeypatch, [], unlisted=1)
+
+    _, payload = _run(capsys, monkeypatch, tmp_path, "notes.txt")
+
+    assert not payload.get("result_incomplete")
+
+
+def test_a_file_name_may_contain_the_trace_separator():
+    from tensor_grep.backends.ast_wrapper_backend import ScanReport, _read_trace
+
+    report = ScanReport()
+    rest = _read_trace(
+        "sg: entity|file|a: language=b.py: language=Python\n"
+        "warning: kept\n"
+        "sg: entity|file|two\nlines.py: language=Python\n"
+        "sg: summary|file: scannedFileCount=2,skippedFileCount=0\n",
+        report,
+    )
+
+    assert report.files == ["a: language=b.py", "two\nlines.py"]
+    assert (report.skipped, report.missing, report.uncounted) == (0, 0, False)
+    assert rest == "warning: kept\n"
+
+
+def test_a_second_cause_is_appended(tmp_path):
+    from tensor_grep.cli.marked_text import disclose_unsearched_sources
+    from tensor_grep.core.config import SearchConfig
+
+    _files(tmp_path, wide=_U16)
+    result = SearchResult(result_incomplete=True, incomplete_reason="first cause")
+
+    ours = disclose_unsearched_sources(
+        result, AstBackend(), [], [str(tmp_path / "wide.py")], SearchConfig(ast=True, lang="python")
+    )
+
+    assert ours is False
+    assert result.incomplete_reason.startswith("first cause; 1 file(s) are UTF-16")
+
+
+@pytest.mark.parametrize("output", ["--json", "--ndjson"])
+def test_search_ast_names_the_files_ast_grep_skipped(tmp_path, monkeypatch, output):
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    _files(tmp_path, wide=_U16)
+    _ast_grep(monkeypatch, [str(tmp_path / "wide.py")], skipped=1)
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+
+    result = CliRunner().invoke(
+        app, ["search", "--ast", "--lang", "python", output, "hidden_fn($A)", str(tmp_path)]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "are UTF-16 and were not searched" in result.output
+
+
+def test_utf32_big_endian_in_a_skipped_folder_is_not_silent(tmp_path):
+    source = b"\x00\x00\xfe\xff" + _SOURCES["python"][1].encode("utf-32-be")
+    _project(tmp_path, "python", "build", source)
+
+    assert build_symbol_defs("hidden_fn", tmp_path)["result_incomplete"] is True
+
+
+@_NO_AST_GREP
+@pytest.mark.parametrize("command", ["run", "search"])
+def test_real_ast_grep_accounts_for_every_kind_of_file(tmp_path, monkeypatch, command):
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    _files(tmp_path, wide=_U16, latin=_LATIN1, empty=b"", bare=b"\xff\xfe", fine=b"x = 1\n")
+    (tmp_path / "notes.txt").write_bytes(b"x\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    args = (
+        ["run", "--lang", "python", "--json", "--strictness", "smart", "f($A)", "."]
+        if command == "run"
+        else ["search", "--ast", "--lang", "python", "--json", "f($A)", "."]
+    )
+
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 2, result.output
+    reason = json.loads(result.stdout)["incomplete_reason"]
+    assert "1 file(s) are UTF-16" in reason and "1 file(s) are not valid UTF-8" in reason
+    assert "did not name" not in reason and "could not find" not in reason
+
+
+@_NO_AST_GREP
+@pytest.mark.skipif(os.name != "nt", reason="needs a Windows share lock")
+def test_real_ast_grep_locked_file_could_not_be_checked(tmp_path, capsys, monkeypatch):
+    import ctypes
+
+    _files(tmp_path, held=b"x = 1\n", fine=b"x = 1\n")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel.CreateFileW(str(tmp_path / "held.py"), 0x80000000, 0, None, 3, 0, None)
+    try:
+        code, payload = _run(capsys, monkeypatch, tmp_path, strictness="smart")
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+    assert code == 2
+    assert "1 file(s) could not be checked (e.g. " in payload["incomplete_reason"]
+    assert "held.py" in payload["incomplete_reason"]
+
+
+def test_newer_ast_grep_names_the_skipped_files_itself(tmp_path, capsys, monkeypatch):
+    _files(tmp_path, wide=_U16, fine=b"x = 1\n")
+    reasons = {
+        "wide.py": "invalidUtf8",
+        "none.py": "emptyFile",
+        "big.py": "fileTooLarge",
+        "held.py": "ioError",
+        "shut.py": "permissionDenied",
+        "odd.py": "somethingNew",
+    }
+    lines = "".join(f"sg: entity|file|{name}: skipped={why}\n" for name, why in reasons.items())
+    counts = "sg: summary|file: scannedFileCount=7,skippedFileCount=6\n"
+    _ast_grep(monkeypatch, [], trace=f"{lines}sg: entity|file|fine.py: language=Python\n{counts}")
+    read = _reads(monkeypatch)
+
+    code, payload = _run(capsys, monkeypatch, tmp_path)
+
+    reason = payload["incomplete_reason"]
+    assert code == 2
+    assert "1 file(s) are UTF-16 and were not searched (e.g. wide.py)" in reason
+    assert "1 file(s) are too large and were not searched (e.g. big.py)" in reason
+    assert "2 file(s) could not be checked (e.g. held.py, shut.py)" in reason
+    assert "marked somethingNew by ast-grep" in reason
+    assert "none.py" not in reason and "did not name" not in reason
+    assert read == ["wide.py"]
