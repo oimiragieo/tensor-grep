@@ -1772,3 +1772,25 @@ def test_commit_rebuilt_index_returns_none_when_all_records_tombstoned_under_loc
     assert not worker_errors
     assert rebuilt_paths == [None]
     assert not checkpoint_store._index_path(root).exists()
+
+
+@requires_checkpoint_creation
+def test_create_warns_about_each_path_that_matches_nothing(tmp_path: Path) -> None:
+    project = tmp_path / "repo"
+    (project / "ignored").mkdir(parents=True)
+    (project / "ignored" / "x").write_text("x\n", encoding="utf-8")
+    (project / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+    (project / "a.py").write_text("a\n", encoding="utf-8")
+    _init_git_repo(project)
+    args = ["checkpoint", "create", str(project), "--paths", "a.py", "--paths", "typo"]
+    args += ["--paths", "ignored"]
+
+    as_json = CliRunner().invoke(app, [*args, "--json"])
+    as_text = CliRunner().invoke(app, args)
+
+    assert as_json.exit_code == 0 and as_text.exit_code == 0, as_json.output
+    assert json.loads(as_json.stdout)["unmatched_paths"] == ["ignored", "typo"]
+    for result in (as_json, as_text):
+        assert "--paths 'typo' matched no file" in result.stderr
+        assert "--paths 'ignored' matched no file" in result.stderr
+        assert "'a.py'" not in result.stderr

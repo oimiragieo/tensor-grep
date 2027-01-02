@@ -295,6 +295,7 @@ class CheckpointCreateResult:
     skipped_nested_repos: list[str] = field(default_factory=list)
     scoped_paths: list[str] | None = None
     label: str | None = None
+    unmatched_paths: list[str] = field(default_factory=list)
 
 
 @dataclass

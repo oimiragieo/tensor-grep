@@ -1068,6 +1068,12 @@ def checkpoint_create(
             typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
 
+    for unmatched in payload.unmatched_paths:
+        typer.echo(
+            f"Warning: --paths {unmatched!r} matched no file that this checkpoint can save "
+            "(mistyped, ignored or empty).",
+            err=True,
+        )
     if json_output:
         typer.echo(json.dumps(_with_schema_version(payload.__dict__, version=1), indent=2))
         return

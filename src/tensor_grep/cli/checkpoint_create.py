@@ -173,6 +173,12 @@ def create_checkpoint_with_owner(
             if store.matches_scoped_paths(key, scoped_paths)
         }
 
+    unmatched_paths = [
+        scoped
+        for scoped in scoped_paths or []
+        if not any(store.matches_scoped_paths(key, [scoped]) for key in entries)
+    ]
+
     # Check links and budgets before creating any snapshot directories.
     refuse_links_undo_cannot_restore(root, entries)
     store._check_checkpoint_disk_budget(root, entries)
@@ -214,6 +220,7 @@ def create_checkpoint_with_owner(
             skipped_nested_repos=skipped_nested_repos,
             scoped_paths=scoped_paths,
             label=normalized_label,
+            unmatched_paths=unmatched_paths,
         )
         store._write_checkpoint_metadata(
             root,
