@@ -34,6 +34,7 @@ from tensor_grep.cli.lsp_rename_python import (
     _utf8_byte_col_to_cp,
     plan_python_workspace_rename,
 )
+from tensor_grep.cli.repo_map_rust_modules import _rust_capture_pattern
 from tensor_grep.core.lang_suffixes import JS_TS_SUFFIXES, TS_SUFFIXES
 from tensor_grep.io.confined import read_confined, validate_confined_path
 
@@ -1119,15 +1120,18 @@ def show_rename_refusal(ls: Any, message: str) -> None:
     ls.window_show_message(ShowMessageParams(type=MessageType.Warning, message=message))
 
 
-def _rust_mentions(text: str, symbol: str) -> tuple[int | None, int | None]:
-    """1-based lines of the first attribute string naming *symbol*, and of the first other mention.
+def _rust_mentions(text: str, symbol: str) -> tuple[int | None, int | None, int | None]:
+    """1-based lines of the first attribute string naming *symbol*, the first format-string
+    capture of it, and the first other mention.
 
-    Ordinary string literals and definitions' own names count as neither.
+    Other ordinary strings and definitions' own names count as none of these.
     """
     spec = _spec_for_path_ensured("lib.rs")
     parser = spec.parser_for_path(Path("lib.rs")) if spec and spec.parser_for_path else None
     if parser is None:
-        return None, None
+        return None, None, None
+    capture = _rust_capture_pattern(symbol)
+    captured: list[int] = []
     source = text.encode("utf-8", "replace")
     word = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
     named: list[int] = []
@@ -1139,7 +1143,10 @@ def _rust_mentions(text: str, symbol: str) -> tuple[int | None, int | None]:
         is_string = kind in {"string_literal", "raw_string_literal"}
         children = [] if is_string or kind.endswith("_comment") else node.children
         if not children:
-            if word.search(source[node.start_byte : node.end_byte].decode("utf-8", "replace")):
+            token = source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+            if is_string and (found := capture.search(token)):
+                captured.append(node.start_point[0] + 1 + token[: found.start()].count("\n"))
+            if word.search(token):
                 if not is_string:
                     mentioned.append(node.start_point[0] + 1)
                 elif in_attribute:
@@ -1155,7 +1162,7 @@ def _rust_mentions(text: str, symbol: str) -> tuple[int | None, int | None]:
             tokens = previous == "#" and child.type == "token_tree"
             pending.append((child, in_attribute or tokens))
             previous = child.type
-    return min(named, default=None), min(mentioned, default=None)
+    return min(named, default=None), min(captured, default=None), min(mentioned, default=None)
 
 
 def build_native_rename_plan(
@@ -1289,13 +1296,21 @@ def build_native_rename_plan(
                 remaining_bytes=scan_budget,
             )
             if failed:
+                path = Path(other)
+                if path.is_file() and path.stat().st_size > min(file_limit, scan_budget[0]):
+                    return _refuse(
+                        f"{other} is over the rename size limit ({file_limit} bytes per file, "
+                        f"{total_limit} in total), so it was not checked for other mentions"
+                    )
                 return _refuse(f"{other} could not be read to check for other mentions")
             if scanned is None or symbol not in scanned.text:
                 continue
-            attribute_line, other_line = _rust_mentions(scanned.text, symbol)
+            attribute_line, capture_line, other_line = _rust_mentions(scanned.text, symbol)
             shown = os.path.relpath(scanned.resolved_path, root_resolved).replace(os.sep, "/")
             if attribute_line is not None:
                 return _refuse(f"{shown}:{attribute_line} names it in an attribute string")
+            if capture_line is not None:
+                return _refuse(f"{shown}:{capture_line} names it in a format string")
             if other_line is not None and mention is None:
                 mention = f"{shown}:{other_line} "
     def_key = def_rec["resolved_file"]

@@ -527,8 +527,8 @@ def _symbol_not_found_claim(payload: dict[str, Any], result_key: str) -> bool:
 _ZERO_CALLERS_CAVEAT = (
     "0 callers in the static call graph does not mean this symbol is dead code. Dynamic "
     "dispatch (getattr / decorators / string-keyed registries), test files, re-exports, and "
-    "cross-repo callers can be invisible to the graph. Cross-check with `tg refs` or grep "
-    "before treating it as unused."
+    "cross-repo callers can be invisible to the graph. Cross-check with `tg refs`, and with "
+    "`tg search` for comments and strings, before treating it as unused."
 )
 
 
