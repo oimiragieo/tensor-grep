@@ -1031,7 +1031,7 @@ def _run_ast_scan_payload(
                 source_path_map=source_path_map,
             ),
             "_raw_occurrences": _ast_scan_paths.group_occurrences(
-                rule_occurrences, include_sarif_matches=include_sarif_matches
+                rule_occurrences, sarif_root=root_dir if include_sarif_matches else None
             ),
         })
 
@@ -1317,8 +1317,7 @@ def _run_ast_scan_payload(
                     regex_match_counts_by_file.get(current_file, 0) + match_count
                 )
                 regex_rule_occurrences.extend(
-                    _ast_scan_paths.occurrence(current_file, line_number, m, m.start() + 1)
-                    | {"text": line_text}
+                    _ast_scan_paths.regex_occurrence(current_file, line_number, line_text, m)
                     for m in line_matches
                 )
                 if include_evidence_snippets:
@@ -1450,6 +1449,7 @@ def _run_ast_scan_payload(
         candidate_resolver=_candidate_files_for_filtered_scan,
         scanner_getter=lambda: scanner,
         fast_path_rules_present=bool(project_scan_fast_path and rules),
+        sarif_inline_check=_occurrence_has_inline_suppression if include_sarif_matches else None,
     )
     _apply_ruleset_baseline(
         payload,

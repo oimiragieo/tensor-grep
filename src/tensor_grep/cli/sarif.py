@@ -41,10 +41,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from typing import Any
 from urllib.parse import quote
-
-from tensor_grep.cli._ast_scan_paths import text_hash
 
 SARIF_VERSION = "2.1.0"
 SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -119,7 +118,21 @@ def _normalize_uri(path: str, base_path: str | None = None) -> str:
             path = str(relative)
     path = path.replace("\\", "/")
     # A URI reference: spaces, `#`, `?` and `%` in a file name must be percent-encoded.
-    return quote(path, safe="/:@!$&'()*+,;=")
+    # Encode the bytes: a file name need not be valid UTF-8.
+    return quote(os.fsencode(path), safe="/:@!$&'()*+,;=")
+
+
+def sarif_base_path(root_dir: str, scan_paths: list[str]) -> str:
+    """The directory URIs are relative to; a file argument is not one."""
+    if not os.path.isfile(root_dir):
+        return root_dir
+    paths = [os.path.abspath(path) for path in (root_dir, *scan_paths)]
+    try:
+        return os.path.commonpath([
+            path if os.path.isdir(path) else os.path.dirname(path) for path in paths
+        ])
+    except ValueError:  # different drives
+        return os.path.dirname(paths[0])
 
 
 def _sarif_level(severity: Any) -> tuple[str, str | None]:
@@ -204,35 +217,30 @@ def _finding_locations(
 
 def _occurrence_results(
     finding: dict[str, Any], base_path: str | None
-) -> list[tuple[dict[str, Any] | None, str | None, str]]:
-    """``(location, matched-text hash, suppression status)``: one per match.
+) -> list[tuple[dict[str, Any] | None, str]]:
+    """``(location, suppression status)``: one per match.
 
     Files with no line-level occurrence keep a file-level location, so nothing is dropped.
     """
-    entries: list[tuple[dict[str, Any] | None, str | None, str]] = []
+    entries: list[tuple[dict[str, Any] | None, str]] = []
     covered: set[str] = set()
     for row in finding.get("occurrences") or []:
         if not row.get("sarif_matches"):
             continue
         uri = _normalize_uri(row["file"], base_path)
         covered.add(uri)
-        for column, digest in row["sarif_matches"]:
-            region: dict[str, int] = {}
-            if row["line"] >= 1:
-                region["startLine"] = row["line"]
-                if column:
-                    region["startColumn"] = column
+        for match_region in row["sarif_matches"]:
             physical: dict[str, Any] = {"artifactLocation": {"uri": uri}}
-            if region:
-                physical["region"] = region
-            entries.append(({"physicalLocation": physical}, digest, row["status"]))
+            if row["line"] >= 1:
+                physical["region"] = {"startLine": row["line"], **match_region}
+            entries.append(({"physicalLocation": physical}, row["status"]))
     status = str(finding.get("status"))
     entries.extend(
-        (location, None, status)
+        (location, status)
         for location in _finding_locations(finding, base_path)
         if location["physicalLocation"]["artifactLocation"]["uri"] not in covered
     )
-    return entries or [(None, None, status)]
+    return entries or [(None, status)]
 
 
 def _taint_findings(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -246,8 +254,8 @@ def _taint_findings(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 {
                     "file": flow["file"],
                     "line": flow["sink_line"],
-                    "status": "new",
-                    "sarif_matches": [[None, text_hash(str(flow.get("snippet") or ""))]],
+                    "status": flow.get("sarif_status", "new"),
+                    "sarif_matches": [flow.get("sarif_region") or {}],
                 }
             ],
         }
@@ -390,7 +398,7 @@ def scan_payload_to_sarif(
         if fingerprint and fingerprint != "taint":
             properties["tensorGrepFingerprint"] = fingerprint
 
-        for location, digest, status in _occurrence_results(finding, base_path):
+        for location, status in _occurrence_results(finding, base_path):
             result: dict[str, Any] = {
                 "ruleId": rule_id,
                 "ruleIndex": rule_index_by_id[rule_id],
@@ -401,14 +409,13 @@ def scan_payload_to_sarif(
                 result["locations"] = [location]
 
             if fingerprint:
-                # Rule, file and matched text, then the ordinal among identical ones: stable
-                # when lines move or other files gain matches, distinct for every result.
+                # Rule, language, file and position among that rule's results there. Nothing
+                # from the matched text: a hash of a secret can be guessed from the report.
                 physical = (location or {}).get("physicalLocation", {})
                 identity = json.dumps([
                     rule_id,
                     finding.get("language"),
                     physical.get("artifactLocation", {}).get("uri"),
-                    digest or physical.get("region", {}).get("startLine"),
                 ])
                 ordinal = seen_identities.get(identity, 0)
                 seen_identities[identity] = ordinal + 1
@@ -437,7 +444,7 @@ def scan_payload_to_sarif(
         "tool": {"driver": driver},
         "invocations": [_invocation(payload)],
         "results": results,
-        "columnKind": "unicodeCodePoints",
+        "columnKind": "utf16CodeUnits",
     }
 
     run_properties: dict[str, Any] = {}

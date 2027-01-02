@@ -635,7 +635,7 @@ def scan(
         # partial today (#299), and flipping that is a contract change with its own consumers --
         # exactly the six-consumer surprise that #276 slice C0 had to clear first. SARIF carries
         # the signal in-band instead.
-        from tensor_grep.cli.sarif import scan_payload_to_sarif
+        from tensor_grep.cli.sarif import sarif_base_path, scan_payload_to_sarif
 
         # `base_path` is what makes the output usable by the consumer that matters: the payload
         # carries absolute paths, and GitHub code scanning resolves URIs against the repo root.
@@ -645,7 +645,9 @@ def scan(
                 scan_payload_to_sarif(
                     payload,
                     tool_version=tool_version,
-                    base_path=str(project_cfg.get("root_dir") or ""),
+                    base_path=sarif_base_path(
+                        str(project_cfg.get("root_dir") or ""), effective_scan_paths
+                    ),
                     version_unavailable=tool_version == _VERSION_UNAVAILABLE_SENTINEL,
                 ),
                 indent=2,

@@ -108,6 +108,8 @@ class TaintFlow:
     snippet: str
     def_use_edges: tuple[DefUseEdge, ...]
     path_nodes: tuple[str, ...]
+    # Byte span of the sink node. SARIF only, so not part of `to_dict`.
+    sink_span: tuple[int, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -150,6 +152,7 @@ class _HelperSinkRef:
     sink: Any
     sink_line: int
     snippet: str
+    sink_span: tuple[int, int] | None = None
 
 
 @dataclass
@@ -710,6 +713,7 @@ def _check_dom_xss_assignment(
         snippet=_line_snippet(lines, sink_line),
         def_use_edges=(*state.edges, sink_edge),
         path_nodes=(*state.path_nodes, f"{prop_name}@L{sink_line}"),
+        sink_span=(expr.start_byte, expr.end_byte),
     )
 
 
@@ -939,6 +943,7 @@ def _build_helper_summary(
                             sink=sink,
                             sink_line=sink_line,
                             snippet=_node_text(source_bytes, call).splitlines()[0].strip(),
+                            sink_span=(call.start_byte, call.end_byte),
                         )
                     )
         return cur
@@ -1000,6 +1005,7 @@ def _record_call_sinks(
                     snippet=_line_snippet(lines, sink_line),
                     def_use_edges=(*state.edges, sink_edge),
                     path_nodes=(*state.path_nodes, f"{sink.sink_name}@L{sink_line}"),
+                    sink_span=(call.start_byte, call.end_byte),
                 )
             )
             break
@@ -1068,6 +1074,7 @@ def _record_call_sinks(
                             f"{helper.name}@L{call_line}",
                             f"{ref.sink.sink_name}@L{ref.sink_line}",
                         ),
+                        sink_span=ref.sink_span,
                     )
                 )
                 break
