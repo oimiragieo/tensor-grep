@@ -122,6 +122,11 @@ def _batch_file_paths(
     return batches
 
 
+# `--inspect entity` lines on stderr. A file name may itself hold a newline.
+_SCANNED_FILE = re.compile(r"^sg: entity\|file\|(.*?): language=[^\r\n:]+\r?\n?", re.M | re.S)
+_INSPECT_LINE = re.compile(r"^sg: (?:entity|summary)\|[^\n]*\n?", re.M)
+
+
 def _is_ast_grep_sg_binary(binary: str) -> bool:
     try:
         result = subprocess.run(
@@ -166,6 +171,9 @@ class AstGrepWrapperBackend(ComputeBackend):
     when installed on the system, specifically for one-off CLI AST queries.
     This bypasses the heavy PyTorch Geometric setup for simple, fast structural searches.
     """
+
+    # Set to a list to collect the files ast-grep itself says it scanned.
+    scanned_files: list[str] | None = None
 
     def __init__(self) -> None:
         self._resolved_binary_name: str | None = None
@@ -617,6 +625,31 @@ class AstGrepWrapperBackend(ComputeBackend):
         except OSError as exc:
             raise BackendExecutionError(f"ast-grep command failed to run: {exc}") from exc
 
+    def _run_listing_files(self, cmd: list[str], lang: str) -> subprocess.CompletedProcess[str]:
+        """Run a path search; when asked, collect ast-grep's file list and hide its trace."""
+        if self.scanned_files is None:
+            return self._run_ast_grep_command(cmd, input_text=None)
+        # `scan` traces only the files it could read, so a multiline pattern lists through `run`.
+        listing = cmd
+        if cmd[1] == "scan":
+            paths = cmd[cmd.index("--") :]
+            listing = [cmd[0], "run", "--json", "-p", "tg_list_files", "--lang", lang, *paths]
+        traced = [*listing[:2], "--inspect", "entity", *listing[2:]]
+        result = self._run_ast_grep_command(traced, input_text=None)
+        if result.returncode == 2 and "'--inspect'" in result.stderr:
+            print(
+                "tg: warning: this ast-grep cannot list the files it scanned, so files it could "
+                "not decode are not reported; upgrade to ast-grep 0.39 or newer.",
+                file=sys.stderr,
+            )
+            self.scanned_files = None
+            return self._run_ast_grep_command(cmd, input_text=None)
+        self.scanned_files.extend(_SCANNED_FILE.findall(result.stderr))
+        if listing is not cmd:
+            return self._run_ast_grep_command(cmd, input_text=None)
+        stderr = _INSPECT_LINE.sub("", _SCANNED_FILE.sub("", result.stderr))
+        return subprocess.CompletedProcess(result.args, result.returncode, result.stdout, stderr)
+
     def search_project(self, root_path: str, config_path: str) -> dict[str, SearchResult]:
         if not self.is_available():
             raise BackendExecutionError(self._unavailable_message())
@@ -867,7 +900,9 @@ class AstGrepWrapperBackend(ComputeBackend):
                 base_cmd, context = self._build_command(pattern, [], config=run_config)
                 with context:
                     for batch in _batch_file_paths(base_cmd, files):
-                        result = self._run_ast_grep_command([*base_cmd, *batch], input_text=None)
+                        result = self._run_listing_files(
+                            [*base_cmd, *batch], self._effective_lang(run_config) or "python"
+                        )
                         if run_config is tsx_config and self._only_tsx_rejects(
                             result, pattern, config
                         ):
@@ -878,6 +913,8 @@ class AstGrepWrapperBackend(ComputeBackend):
                         partial = self._raise_for_nonzero(result)
                         batch_results.append(self._parse_result(result.stdout, partial=partial))
             batch_results += [self._search_piped(path, pattern, config) for path in piped]
+            if self.scanned_files is not None:
+                self.scanned_files.extend(piped)
             if len(batch_results) == 1 and not piped:
                 return self._cap_to_max_count(batch_results[0], config)
             return self._cap_to_max_count(self._merge_results(batch_results), config)

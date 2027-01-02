@@ -789,7 +789,7 @@ def _ast_grep_language_applies(languages: set[str], path: str) -> bool:
 
 
 def _undecodable_ast_scope_files(
-    files: list[str], ast_languages: set[str], unreadable: Any
+    files: list[str], ast_languages: set[str] | None, unreadable: Any
 ) -> list[str]:
     """Files an AST rule would scan that are not valid UTF-8 (ast-grep skips them silently).
 
@@ -802,11 +802,11 @@ def _undecodable_ast_scope_files(
     from tensor_grep.cli.repo_map import _target_language_for_path
 
     unlisted = {
-        language for language in ast_languages if language not in _AST_GREP_LANGUAGE_SUFFIXES
+        language for language in ast_languages or () if language not in _AST_GREP_LANGUAGE_SUFFIXES
     }
     bad: list[str] = []
     for current_file in files:
-        applies = _ast_grep_language_applies(ast_languages, current_file)
+        applies = ast_languages is None or _ast_grep_language_applies(ast_languages, current_file)
         if not applies and unlisted:
             # Languages outside ast-grep's table: native classification only.
             applies = _target_language_for_path(current_file) in unlisted

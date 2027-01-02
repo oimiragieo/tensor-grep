@@ -565,6 +565,7 @@ def run_command(
     try:
         if backend_name == "AstGrepWrapperBackend" and hasattr(backend, "search_many"):
             search_paths = [] if stdin else [search_path]
+            cast(Any, backend).scanned_files = []
             result = cast(Any, backend).search_many(search_paths, pattern, config=cfg)
             all_results.matches.extend(result.matches)
             all_results.matched_file_paths.extend(result.matched_file_paths)
@@ -605,10 +606,9 @@ def run_command(
             str(exc), pattern, search_path, json_mode=json_mode, backend_name=backend_name
         )
 
-    if not stdin:
-        from tensor_grep.cli.marked_text import disclose_unsearched_utf16
+    from tensor_grep.cli.marked_text import disclose_unsearched_sources
 
-        disclose_unsearched_utf16(all_results, search_path, candidate_files, cfg)
+    missed = disclose_unsearched_sources(all_results, backend, search_path, candidate_files, cfg)
 
     # Filter matches
     if compiled_filter is not None:
@@ -626,10 +626,12 @@ def run_command(
         # Perform interactive rewrites
         if all_results.result_incomplete:
             _emit_ast_run_incomplete(all_results.incomplete_reason)
-            return 2
+            if not missed:  # files no engine can read do not stop the edit of the others
+                return 2
+        done = 2 if missed else 0
         if not all_results.matches:
             print("No matches found to rewrite.", file=sys.stderr)
-            return 0
+            return done
 
         # Group matches by file for more natural interactive flow
         matches_by_file: dict[str, list[MatchLine]] = {}
@@ -673,7 +675,7 @@ def run_command(
 
         if not applied_files:
             print("No changes applied.")
-            return 0
+            return done
 
         total_applied = 0
         failed = 0
@@ -709,7 +711,7 @@ def run_command(
             )
             return 1
         print(f"Successfully applied rewrites to {total_applied} files.")
-        return 0
+        return done
 
     return _emit_ast_run_search_results(
         json_mode=json_mode,
