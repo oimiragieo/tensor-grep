@@ -644,7 +644,7 @@ def test_only_matching_outputs_token_not_whole_line(monkeypatch):
     result = runner.invoke(app, ["search", "ERROR", ".", "-o"])
 
     assert result.exit_code == 0
-    assert result.stdout.strip() == "ERROR"
+    assert result.stdout.strip() == "a.py:ERROR"
 
 
 def test_tg_run_uses_typer_help():
@@ -882,7 +882,7 @@ def test_cli_replaces_rg_capture_groups_in_output(monkeypatch):
     )
 
     assert result.exit_code == 0
-    assert result.stdout.strip() == "123-abc-abc-123-$-abc123-abca-"
+    assert result.stdout.strip() == "a.log:123-abc-abc-123-$-abc123-abca-"
 
 
 def test_cli_replaces_rg_capture_groups_for_fixed_strings(monkeypatch):
@@ -913,7 +913,7 @@ def test_cli_replaces_rg_capture_groups_for_fixed_strings(monkeypatch):
     )
 
     assert result.exit_code == 0
-    assert result.stdout.strip() == "hello-a--$ world"
+    assert result.stdout.strip() == "a.log:hello-a--$ world"
 
 
 def test_cli_keeps_non_ascii_replacement_tokens_literal(monkeypatch):
@@ -951,7 +951,7 @@ def test_cli_keeps_non_ascii_replacement_tokens_literal(monkeypatch):
     )
 
     assert result.exit_code == 0
-    assert result.stdout.strip() == f"123-$ébar-${arabic_digit_one}-$"
+    assert result.stdout.strip() == f"a.log:123-$ébar-${arabic_digit_one}-$"
 
 
 def test_upgrade_uses_verified_python_pip_without_path_uv(monkeypatch):
