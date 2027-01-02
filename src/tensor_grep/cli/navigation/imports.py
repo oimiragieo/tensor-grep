@@ -8,6 +8,7 @@ from tensor_grep.cli import repo_map as _repo_map
 from tensor_grep.cli import repo_map_fast_cache as _fast_cache
 from tensor_grep.cli import repo_map_graph as _repo_map_graph
 from tensor_grep.cli.repo_map_cache import request_graph_memo
+from tensor_grep.cli.repo_map_lang_js import _js_ts_has_unresolved_relative_import
 from tensor_grep.cli.symbols_cache import collect_content_receipts
 
 
@@ -590,6 +591,7 @@ def build_file_importers_from_map(
 
     edges: list[dict[str, Any]] = []
     unresolved_rust: list[str] = []
+    unresolved_js_ts: list[str] = []
     deadline_hit = reverse_importers_deadline_hit.hit
     scanned_count = 0
     for candidate in bounded_candidates:
@@ -602,6 +604,8 @@ def build_file_importers_from_map(
         )
         if _repo_map._rust_has_unresolved_local_use(_repo_map.Path(candidate), repo_root):
             unresolved_rust.append(candidate)
+        if _js_ts_has_unresolved_relative_import(_repo_map.Path(candidate)):
+            unresolved_js_ts.append(candidate)
     edges.sort(key=lambda item: (str(item["file"]), int(item.get("line", 0) or 0)))
 
     _fast_cache.finalize_importers_payload(payload, edges, _repo_map._is_test_file)
@@ -664,6 +668,7 @@ def build_file_importers_from_map(
         resolved_file,
         answer_empty=_repo_map.answer_empty(payload, "importers"),
         unresolved_rust=sorted(unresolved_rust),
+        unresolved_js_ts=sorted(unresolved_js_ts),
     )
     return payload
 

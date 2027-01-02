@@ -162,6 +162,16 @@ def _js_ts_repo_context(repo_root: Path | str | None) -> dict[str, Any]:
     return _self._prime_js_ts_repo_context(normalized_root)
 
 
+# TypeScript lets an import name the file the compiler will emit.
+# (written, source), in tsc's order.
+_JS_TS_OUTPUT_AND_SOURCE_SUFFIXES = (
+    (".js", ".ts"),
+    (".js", ".tsx"),
+    (".mjs", ".mts"),
+    (".cjs", ".cts"),
+)
+
+
 def _js_ts_candidate_files(base: Path) -> list[Path]:
     # Fix B: called once per (importer, module) candidate lookup, and the same `base` string
     # recurs across many definition_file iterations in caller_scan -- route every resolve()
@@ -170,6 +180,15 @@ def _js_ts_candidate_files(base: Path) -> list[Path]:
     candidates: list[Path] = []
     if normalized_base.suffix.lower() in _self._JS_TS_SUFFIXES:
         candidates.append(normalized_base)
+        # A file with the written name wins; else tsc's first existing source.
+        if not _self._is_file_with_receipt(normalized_base):
+            for written, suffix in _JS_TS_OUTPUT_AND_SOURCE_SUFFIXES:
+                if normalized_base.suffix.lower() != written:
+                    continue
+                source = normalized_base.with_suffix(suffix)
+                if _self._is_file_with_receipt(source):
+                    candidates.append(Path(_resolved_path_str(str(source))))
+                    break
     else:
         candidates.extend(
             Path(_resolved_path_str(str(normalized_base.with_suffix(suffix))))
@@ -239,6 +258,19 @@ def _js_ts_module_candidates(
         }
 
     return {"paths": [], "provenance": [], "confidence": 0.0}
+
+
+def _js_ts_has_unresolved_relative_import(path: Path) -> bool:
+    for entry in _js_ts_imports_with_lines(path):
+        module = str(entry.get("module", ""))
+        if not module.startswith("."):
+            continue
+        written = join_project_path(path.parent, module)
+        candidates = [Path(written)] if written else []
+        candidates += _js_ts_module_candidates(path, module)["paths"]
+        if not any(_self._is_file_with_receipt(candidate) for candidate in candidates):
+            return True
+    return False
 
 
 def _js_ts_module_match_details(
