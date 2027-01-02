@@ -307,7 +307,7 @@ def test_only_as_many_files_are_reopened_as_ast_grep_skipped(
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"listed": ["gone.py"], "skipped": 1}, "skipped files could not be checked"),
+        ({"listed": ["gone.py"], "skipped": 1}, "1 file(s) could not be checked (e.g. gone.py)"),
         ({"listed": ["a.py"], "skipped": 1}, "skipped 1 file(s) for a reason tg could not find"),
         ({"listed": ["a.py"], "unlisted": 2}, "scanned 2 file(s) that it did not name"),
         (
@@ -390,6 +390,14 @@ def test_any_unexplained_line_makes_the_trace_untrusted(tmp_path, capsys, monkey
     )
 
     _assert_not_trusted(*_run(capsys, monkeypatch, tmp_path))
+
+
+def test_with_a_file_passed_by_name_each_record_must_exist(tmp_path, capsys, monkeypatch):
+    # notes.txt is counted but gets no line, which leaves room for one invented record.
+    (tmp_path / "notes.txt").write_bytes(b"x = 1\n")
+    _ast_grep(monkeypatch, ["ghost.py"])
+
+    _assert_not_trusted(*_run(capsys, monkeypatch, tmp_path, "notes.txt"))
 
 
 def test_a_second_cause_is_appended(tmp_path):
