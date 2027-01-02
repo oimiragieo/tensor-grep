@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -188,6 +189,9 @@ def _is_source_for(path: Path, rules: list[dict[str, str]]) -> bool:
     if not any(_rule_applies(rule, str(path)) for rule in rules):
         return False
     try:
+        # Opening a named pipe waits for a writer.
+        if not stat.S_ISREG(path.stat().st_mode):
+            return False
         with path.open("rb") as handle:
             head = handle.read(8192)
     except OSError:
