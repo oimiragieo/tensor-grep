@@ -456,6 +456,20 @@ const CODE_CHARACTERS: &[char] = &[
     '$', '`', '"', '\'', ';', '&', '|', '<', '>', '(', ')', '\r', '\n',
 ];
 
+/// Whether a space in the name would split it: the placeholder stands outside quotes in an
+/// argument of several words, as in `sh -c "eslint $file"`.
+fn stands_bare_in_code(argument: &str) -> bool {
+    argument.contains(char::is_whitespace)
+        && ["$file", "{file}"].iter().any(|placeholder| {
+            argument.match_indices(placeholder).any(|(at, _)| {
+                let before = &argument[..at];
+                ['"', '\'']
+                    .iter()
+                    .all(|quote| before.matches(*quote).count() % 2 == 0)
+            })
+        })
+}
+
 /// Why the edited file `inserted` must not go into the command split as `template`, or `None`.
 /// The name is judged below the outermost folder above. Above it, a program that only takes the
 /// name gets the user's own folders as they are, short of what would be read as syntax. The
@@ -491,6 +505,10 @@ pub fn inserted_name_refusal(
         ["$(", "${", "`"].iter().any(|mark| inserted.contains(mark))
     } else {
         inserted.contains(CODE_CHARACTERS)
+            || (inserted.contains(char::is_whitespace)
+                && template
+                    .iter()
+                    .any(|argument| stands_bare_in_code(argument)))
     };
     let name = if refused { inserted } else { below };
     (needs_plain_name(template) && (refused || !is_plain_name(name))).then(|| {

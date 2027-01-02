@@ -587,6 +587,17 @@ def _reading_module(argv: list[str]) -> str | None:
     return None
 
 
+def _runs_a_checking_module(template: list[str]) -> bool:
+    """Whether ``-m`` with a listed module other than pytest stands anywhere, as in ``-B -m mypy``."""
+    for argument, following in zip(template, [*template[1:], ""], strict=True):
+        flags, has_m, attached = argument.partition("m")
+        if has_m and flags.startswith("-") and not flags.startswith("--"):
+            module = attached or following
+            if module != "pytest" and module in _READING_MODULES:
+                return True
+    return False
+
+
 def _needs_plain_name(argv: list[str]) -> bool:
     """For this split command, may the file name be anything (False) or only plain (True)?
 
@@ -1000,7 +1011,7 @@ def _run_policy_command(
     # A wrapper the command starts must not take its helpers from the project folder.
     env = {**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"}
     # Nor may `python -m` import a checker from it (3.11+). pytest needs the project importable.
-    if _reading_module(template) not in (None, "pytest"):
+    if _runs_a_checking_module(template):
         env["PYTHONSAFEPATH"] = "1"
 
     # The runner takes its cleanup slice, min(2s, budget / 5), out of the budget it is given;
