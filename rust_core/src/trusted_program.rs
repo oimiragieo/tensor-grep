@@ -111,30 +111,32 @@ fn is_inside(untrusted: &[PathBuf], candidate: &Path, os_root: &str) -> bool {
     })
 }
 
-/// The program of a `--lint-cmd` or `--test-cmd` the user typed. A full path runs as typed. A
-/// relative path is read from the current folder, and neither it nor a bare name comes from below
-/// that folder or the target. A bare name comes from the activated environment (`VIRTUAL_ENV`),
-/// or else from `PATH`. Commands from policy files or MCP never reach native `tg`.
+/// `path` made absolute from the current folder, without `..`. Windows has resolved that already;
+/// elsewhere it is resolved on disk, as the system would.
+fn from_current_folder(path: &Path) -> std::io::Result<PathBuf> {
+    let full = std::path::absolute(path)?;
+    let parts: Vec<_> = full.components().collect();
+    let parent = std::path::Component::ParentDir;
+    let Some(last) = parts.iter().rposition(|part| *part == parent) else {
+        return Ok(full);
+    };
+    let head: PathBuf = parts[..=last].iter().collect();
+    let tail: PathBuf = parts[last + 1..].iter().collect();
+    Ok(head.canonicalize()?.join(tail))
+}
+
+/// The program of a `--lint-cmd` or `--test-cmd` the user typed. A path runs as typed, a relative
+/// one read from the current folder. A bare name comes from the activated environment
+/// (`VIRTUAL_ENV`), or else from a `PATH` entry outside the current folder and the target.
+/// Commands from policy files or MCP never reach native `tg`.
 pub fn resolve_validation_program(program: &str, working_dir: &Path) -> Result<PathBuf, String> {
-    let cwd = env::current_dir().ok();
-    let mut targets = vec![working_dir];
-    targets.extend(cwd.as_deref());
     let typed = Path::new(program);
     if typed.parent() != Some(Path::new("")) {
         if typed.is_absolute() {
             return Ok(typed.into());
         }
-        let full = std::path::absolute(typed).map_err(|error| error.to_string())?;
-        let spelled: Vec<PathBuf> = targets.iter().flat_map(|t| spellings(t)).collect();
-        let os_root = os_root();
-        return if is_inside(&untrusted_directories(&spelled, &os_root), &full, &os_root) {
-            Err(format!(
-                "ignored {program}: a relative path into the current folder or the target; give \
-                 the full path of a program you trust"
-            ))
-        } else {
-            Ok(full)
-        };
+        // A path the user typed names its program: it is read once, from the current folder.
+        return from_current_folder(typed).map_err(|error| format!("{program}: {error}"));
     }
     let mut names = vec![program.to_string()];
     if cfg!(windows) {
@@ -145,6 +147,9 @@ pub fn resolve_validation_program(program: &str, working_dir: &Path) -> Result<P
             names = vec![with_exe];
         }
     }
+    let cwd = env::current_dir().ok();
+    let mut targets = vec![working_dir];
+    targets.extend(cwd.as_deref());
     if let Some(found) = activated_program(&names) {
         return Ok(found);
     }

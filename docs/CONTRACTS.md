@@ -560,9 +560,9 @@ checkout's `src` to `PYTHONPATH`. For `python`, every argument that exists count
 search pattern included, so a pattern such as `/usr/bin/env` can make `tg` ignore the `python` in
 that folder (it names what it ignored). On Windows, arguments that name a network or device path
 are not looked at, so they do not count as searched. `--lint-cmd` and `--test-cmd` typed on the command line run a
-full path as typed. A relative path is read from the current folder; neither it nor a bare name is
-taken from below that folder or the target. A bare name comes from the activated environment, else
-from PATH under the rule above. On Windows the command runs with
+typed path as it is, a relative one read from the current folder. A bare name comes from the
+activated environment, else from PATH under the rule above, and never from below the current folder
+or the target. On Windows the command runs with
 `NoDefaultCurrentDirectoryInExePath=1`, and `python -m MODULE` for a checking module other than
 `pytest`, wherever the `-m` stands, with `PYTHONSAFEPATH=1` on every system (Python 3.11 or newer reads it).
 A file name put in for `$file`/`{file}` can hold any characters only where the placeholder is a
