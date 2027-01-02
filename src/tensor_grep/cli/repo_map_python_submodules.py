@@ -45,6 +45,7 @@ def _python_package_binds(init_file: Path, name: str) -> bool:
         tree = _repo_map._cached_ast_parse(lang_registry.read_source_text(init_file))
     except (OSError, SyntaxError, UnicodeError):
         return False
+    found = False
     statements: list[ast.AST] = list(tree.body)
     while statements:
         node = statements.pop()
@@ -66,20 +67,24 @@ def _python_package_binds(init_file: Path, name: str) -> bool:
             own = (node.level == 1 and not node.module) or (
                 not node.level and (node.module or "").split(".")[-1] == init_file.parent.name
             )
+            if own and any(a.name == name and a.asname in {None, name} for a in node.names):
+                return False  # also as the fallback of a `try`
             bound = [
                 alias.asname or alias.name
                 for alias in node.names
                 if not own or alias.asname not in {None, alias.name}
             ]
         elif isinstance(node, ast.Import):
+            itself = f"{init_file.parent.name}.{name}"  # `import app.x as x`
+            if any(a.asname == name and f".{a.name}".endswith(f".{itself}") for a in node.names):
+                return False
             bound = [alias.asname or alias.name.split(".")[0] for alias in node.names]
         elif isinstance(node, (ast.If, ast.Try)):
             statements.extend(ast.iter_child_nodes(node))
         elif isinstance(node, ast.ExceptHandler):
             statements.extend(node.body)
-        if name in bound:
-            return True
-    return False
+        found = found or name in bound
+    return found
 
 
 def _python_submodule(

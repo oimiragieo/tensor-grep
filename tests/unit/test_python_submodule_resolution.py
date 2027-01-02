@@ -52,7 +52,16 @@ def test_an_import_in_the_package_wins_over_a_submodule(tmp_path: Path, init: st
     assert _importers(root, "app/dup.py") == []
 
 
-@pytest.mark.parametrize("init", ["from . import dup\n", "from . import dup as dup\n"])
+@pytest.mark.parametrize(
+    "init",
+    [
+        "from . import dup\n",
+        "from . import dup as dup\n",
+        "import app.dup as dup\n",
+        "try:\n    import fast as dup\nexcept ImportError:\n    from . import dup\n",
+        "try:\n    from . import _c as dup\nexcept ImportError:\n    from . import dup\n",
+    ],
+)
 def test_a_package_that_imports_its_submodule_keeps_it(tmp_path: Path, init: str) -> None:
     root = _project(tmp_path, init, "from app import dup", "dup.py")
     assert _resolved(root) == ["dup.py"]
