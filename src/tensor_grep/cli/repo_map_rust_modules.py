@@ -9,9 +9,11 @@ import importlib
 import os
 import re
 import sys
+import time
 import tomllib
 from bisect import bisect_right
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -466,3 +468,16 @@ def _rust_workspace_dependencies(manifest: Path) -> tuple[Path, dict[str, Any]]:
             shared = _toml_table(workspace["workspace"]).get("dependencies")
             return base, _toml_table(shared)
     return manifest.parent, {}
+
+
+# (monotonic deadline, flag) for the file being scanned; set by the refs/callers loops.
+_SCAN_DEADLINE: ContextVar[tuple[float, Any] | None] = ContextVar("tg_rust_scan", default=None)
+_monotonic = time.monotonic
+
+
+def _rust_scan_expired() -> bool:
+    limit = _SCAN_DEADLINE.get()
+    if limit is None or _monotonic() < limit[0]:
+        return False
+    limit[1].hit = True
+    return True
