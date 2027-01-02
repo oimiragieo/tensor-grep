@@ -94,7 +94,7 @@ def _handle_console_close() -> None:
     def closing(event: int) -> int:
         if event not in (2, 5, 6):
             return 0  # Ctrl+C and Ctrl+Break arrive as signals
-        _thread.interrupt_main(signal.SIGBREAK)
+        _thread.interrupt_main(signal.SIGBREAK)  # type: ignore[attr-defined]
         time.sleep(30)  # Windows ends the process when this returns, or after about 5 seconds
         return 1
 

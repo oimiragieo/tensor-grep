@@ -21,14 +21,14 @@ FORWARDER_ALLOWLIST: dict[tuple[str, str, str, str, str], str] = {
         "run_subprocess",
         "shim_kwargs",
         "b437e4570d25707596480c6cbc9c39d66191d5d1a3596ce6f0aa090291c210f1",
-        "3890e2a9e09942d4c1f65eb02dae37e4485ca6c0b2f62ebe5a54702fa6b04286",
+        "681dc93f59abf1120220ea92937f1020530c5381470dcf19a556b0f5d16148bc",
     ): "legacy subprocess compatibility call forwards only its constructed shim options",
     (
         "cli/bootstrap.py:_streaming_passthrough_returncode:run_subprocess:5cde2066bd09cb67c745c60f118a265f64eb474bf7fd5a4dc1ef1a0cf83fd330:0",
         "run_subprocess",
         "shim_kwargs",
         "5cde2066bd09cb67c745c60f118a265f64eb474bf7fd5a4dc1ef1a0cf83fd330",
-        "3890e2a9e09942d4c1f65eb02dae37e4485ca6c0b2f62ebe5a54702fa6b04286",
+        "681dc93f59abf1120220ea92937f1020530c5381470dcf19a556b0f5d16148bc",
     ): "legacy subprocess compatibility call forwards only its constructed shim options",
     (
         "cli/process_containment.py:_spawn_posix:subprocess.Popen:e7084bed0981858e86d020949edb2393d9499e99e8a8678ee5c0dc35d3315292:0",

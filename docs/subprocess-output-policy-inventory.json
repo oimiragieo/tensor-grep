@@ -279,7 +279,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "b437e4570d25707596480c6cbc9c39d66191d5d1a3596ce6f0aa090291c210f1",
-    "producer_fingerprint": "3890e2a9e09942d4c1f65eb02dae37e4485ca6c0b2f62ebe5a54702fa6b04286"
+    "producer_fingerprint": "681dc93f59abf1120220ea92937f1020530c5381470dcf19a556b0f5d16148bc"
   },
   {
     "identity": "cli/bootstrap.py:_streaming_passthrough_returncode:run_subprocess:5cde2066bd09cb67c745c60f118a265f64eb474bf7fd5a4dc1ef1a0cf83fd330:0",
@@ -301,7 +301,7 @@
     "positional_options": false,
     "generated_from": null,
     "call_fingerprint": "5cde2066bd09cb67c745c60f118a265f64eb474bf7fd5a4dc1ef1a0cf83fd330",
-    "producer_fingerprint": "3890e2a9e09942d4c1f65eb02dae37e4485ca6c0b2f62ebe5a54702fa6b04286"
+    "producer_fingerprint": "681dc93f59abf1120220ea92937f1020530c5381470dcf19a556b0f5d16148bc"
   },
   {
     "identity": "cli/checkpoint_store.py:_detect_checkpoint_scope:run_subprocess:706a9425d38ab5a788ac8289189bfb3dca755a51645555f822c1dfb5b9453dea:0",
