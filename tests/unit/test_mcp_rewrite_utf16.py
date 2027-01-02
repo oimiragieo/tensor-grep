@@ -150,3 +150,21 @@ def test_the_reason_reaches_the_terminal_without_controls(
     assert ast_workflows.run_command("foo($A)", ".", rewrite="bar($A)", lang="python") == 2
 
     assert capsys.readouterr().err == "ab.py\n"
+
+
+def test_warning_text_in_the_middle_of_an_error_is_not_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.py").write_text("foo(1)\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    warning = "tg: 1 UTF-16 source file(s) are not part of this rewrite: y.py"
+    completed = subprocess.CompletedProcess([], 2, stdout="", stderr=f"Error: x\n{warning}\n")
+    monkeypatch.setattr(mcp_server, "_run_rewrite_subprocess", lambda *_a, **_k: completed)
+    monkeypatch.setattr(mcp_server, "_resolve_native_tg_binary_for_mcp", lambda: ("tg", None))
+    request = _REWRITE | {"path": "a.py"}
+
+    assert "error" in json.loads(mcp_server.tg_rewrite_diff(**request))
+
+    # After the counts that a preview prints first, it is the warning.
+    completed.stderr = f"[rewrite] 1 overlapping edit(s) rejected\n{warning}\n"
+    assert json.loads(mcp_server.tg_rewrite_diff(**request))["result_incomplete"] is True
