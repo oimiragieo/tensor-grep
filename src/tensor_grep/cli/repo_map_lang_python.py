@@ -1062,8 +1062,15 @@ def _python_module_candidates(
 
     memo = get_request_graph_memo()
     if memo is not None:
+        # The answer depends on the importer's folder and its `sys.path` edits, not on the file,
+        # so its neighbours share it.
+        hacks = memo["sys_path_hacks"].get((str(importer_path), str(repo_root)))
+        if hacks is None:
+            hacks = _python_sys_path_hack_roots(importer_path, repo_root)
+            memo["sys_path_hacks"][str(importer_path), str(repo_root)] = hacks
         key = (
-            str(importer_path),
+            str(importer_path.parent),
+            hacks,
             str(repo_root) if repo_root is not None else None,
             module_name,
             level,

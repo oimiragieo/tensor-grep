@@ -3141,7 +3141,7 @@
   },
   {
     "module": "cli/repo_map_graph.py",
-    "lineno": 308,
+    "lineno": 346,
     "enclosing_symbol": "_compute_candidate_evidence",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",
