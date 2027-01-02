@@ -38,6 +38,89 @@ pub(super) fn ensure_rewrite_files_within_size_limit(files: &[PathBuf]) -> Resul
     Ok(())
 }
 
+/// A file that was not planned because it cannot be parsed.
+#[derive(Debug)]
+struct Utf16Source(PathBuf);
+
+impl std::fmt::Display for Utf16Source {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "UTF-16 source file {}", self.0.display())
+    }
+}
+
+impl std::error::Error for Utf16Source {}
+
+/// Set on a plan that left files out, so that it is not taken for the whole answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UnparsedFiles {
+    pub result_incomplete: bool,
+    pub incomplete_reason_class: &'static str,
+    pub unparsed_files: Vec<PathBuf>,
+}
+
+impl UnparsedFiles {
+    /// Take the UTF-16 files out of the planning results; any other error still stops the run.
+    pub(super) fn split<T>(
+        results: Vec<Result<Option<T>>>,
+        unparsed: &mut Vec<PathBuf>,
+    ) -> Result<Vec<T>> {
+        let mut planned = Vec::new();
+        for result in results {
+            match result {
+                Ok(file) => planned.extend(file),
+                Err(err) => unparsed.push(err.downcast::<Utf16Source>()?.0),
+            }
+        }
+        Ok(planned)
+    }
+
+    pub(super) fn from_paths(mut unparsed_files: Vec<PathBuf>) -> Option<Self> {
+        unparsed_files.sort();
+        unparsed_files.dedup();
+        (!unparsed_files.is_empty()).then_some(Self {
+            result_incomplete: true,
+            incomplete_reason_class: "unreadable_path",
+            unparsed_files,
+        })
+    }
+
+    fn names(&self) -> String {
+        const SHOWN: usize = 20;
+        let mut names: Vec<String> = self
+            .unparsed_files
+            .iter()
+            .take(SHOWN)
+            .map(|path| path.display().to_string())
+            .collect();
+        if self.unparsed_files.len() > SHOWN {
+            names.push(format!("{} more", self.unparsed_files.len() - SHOWN));
+        }
+        names.join(", ")
+    }
+
+    pub fn warning(&self) -> String {
+        format!(
+            "tg: {} UTF-16 source file(s) are not part of this rewrite: {}",
+            self.unparsed_files.len(),
+            self.names()
+        )
+    }
+
+    /// An apply changes every file or none.
+    pub fn refuse_apply(unparsed: &Option<Self>) -> Result<()> {
+        match unparsed {
+            None => Ok(()),
+            Some(files) => anyhow::bail!(
+                "refusing to apply, nothing was changed: {} UTF-16 source file(s) cannot be \
+                 rewritten: {}. Re-encode them as UTF-8, or exclude them by listing them in a \
+                 .ignore file in the searched folder",
+                files.unparsed_files.len(),
+                files.names()
+            ),
+        }
+    }
+}
+
 pub(super) fn load_rewrite_source(
     file: &Path,
     target: &crate::safe_write::AnchoredTarget,
@@ -56,6 +139,10 @@ pub(super) fn load_rewrite_source(
     let bytes = target
         .read_bounded(MAX_REWRITE_FILE_BYTES)
         .with_context(|| format!("failed to read source file {}", file.display()))?;
+    // Before the binary test: UTF-16 text is full of NUL bytes.
+    if super::has_utf16_bom(&bytes) {
+        return Err(Utf16Source(file.to_path_buf()).into());
+    }
     if has_binary_bytes(&bytes) {
         return Ok(None);
     }

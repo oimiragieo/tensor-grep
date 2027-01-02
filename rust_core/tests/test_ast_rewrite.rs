@@ -1278,6 +1278,7 @@ fn test_c5_f12_generate_diff_preserves_crlf_and_zero_length_hunk_ranges() {
             metavar_env: HashMap::new(),
         }],
         rejected_overlaps: Vec::new(),
+        unparsed: None,
     };
     let diff1 = plan1.generate_diff().unwrap();
     assert!(
@@ -1321,6 +1322,7 @@ fn test_c5_f12_generate_diff_preserves_crlf_and_zero_length_hunk_ranges() {
             metavar_env: HashMap::new(),
         }],
         rejected_overlaps: Vec::new(),
+        unparsed: None,
     };
     let diff3 = plan3.generate_diff().unwrap();
     assert!(
@@ -1353,6 +1355,7 @@ fn test_c5_f12_generate_diff_preserves_crlf_and_zero_length_hunk_ranges() {
             metavar_env: HashMap::new(),
         }],
         rejected_overlaps: Vec::new(),
+        unparsed: None,
     };
     let diff4 = plan4.generate_diff().unwrap();
     assert!(
