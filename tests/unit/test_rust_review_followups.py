@@ -154,3 +154,16 @@ def test_rename_over_the_size_limit_says_so(tmp_path):
 
 def test_zero_callers_note_does_not_promise_comments_from_refs():
     assert "comments" in output_envelope._ZERO_CALLERS_CAVEAT
+
+
+def test_diff_impact_counts_a_constant_used_only_in_a_format_string(tmp_path):
+    from test_rust_navigation_review import _diff_after
+
+    files = {
+        "src/lib.rs": "pub const LIMIT: usize = 1;\n",
+        "src/user.rs": 'pub fn show() {\n    println!("{LIMIT}");\n}\n',
+    }
+
+    payload = _diff_after(tmp_path, files, "= 1", "= 2")
+
+    assert [caller["file"].replace("\\", "/") for caller in payload["callers"]] == ["src/user.rs"]
