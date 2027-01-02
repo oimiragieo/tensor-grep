@@ -140,6 +140,7 @@ def test_removed_file_rollback_preserves_changed_destination(tmp_path, monkeypat
     target = root / "value.py"
     target.write_bytes(b"snapshot")
     checkpoint = checkpoint_store.create_checkpoint(str(root))
+    target.write_bytes(b"edited")
     extra = root / "extra/extra.py"
     extra.parent.mkdir()
     extra.write_bytes(b"before owner bytes here")

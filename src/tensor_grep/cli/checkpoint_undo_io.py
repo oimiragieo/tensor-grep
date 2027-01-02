@@ -1107,6 +1107,7 @@ def is_unchanged(saved: Path, target: Path) -> bool:
             return stat.S_ISLNK(now.st_mode) and os.readlink(saved) == os.readlink(target)
         return (
             stat.S_ISREG(now.st_mode)
+            and before.st_size == now.st_size
             and stat.S_IMODE(before.st_mode) == stat.S_IMODE(now.st_mode)
             and saved.read_bytes() == target.read_bytes()
         )
@@ -1117,19 +1118,24 @@ def is_unchanged(saved: Path, target: Path) -> bool:
 def drop_unchanged(
     staged: list[tuple[Path, Path, bool]], only: bool | dict[str, bytes]
 ) -> list[tuple[Path, Path, bool]]:
-    """Leave alone what already matches, so that a file nobody changed cannot fail an undo.
+    """Leave alone what already matches: nothing is written to it.
 
-    ``False`` keeps everything. A mapping names the targets (``os.path.normcase``) to restore;
-    every other file is left alone. A named target that the checkpoint does not hold is REMOVED
-    from the mapping, which tells the caller; ``still_ours`` removes the ones that changed.
+    A mapping names the targets (``os.path.normcase``) to restore; every other file is left
+    alone. A named target that the checkpoint does not hold is REMOVED from the mapping, which
+    tells the caller; ``still_ours`` removes the ones that changed.
     """
-    if only is False:
-        return staged
     if isinstance(only, dict):
         staged = [pair for pair in staged if os.path.normcase(str(pair[1])) in only]
         for key in set(only) - {os.path.normcase(str(pair[1])) for pair in staged}:
             del only[key]
-    return [pair for pair in staged if not is_unchanged(pair[0], pair[1])]
+    listed: dict[Path, set[str]] = {}
+
+    def same_name(target: Path) -> bool:  # a rename that changed only the case is a change
+        if target.parent not in listed:
+            listed[target.parent] = set(os.listdir(target.parent))
+        return target.name in listed[target.parent]
+
+    return [pair for pair in staged if not (is_unchanged(pair[0], pair[1]) and same_name(pair[1]))]
 
 
 def still_ours(only: bool | dict[str, bytes], target: Path, prior: PriorContent | None) -> bool:

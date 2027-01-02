@@ -1263,6 +1263,7 @@ def undo_checkpoint(
         removals = [] if only_rewritten is not False else removals
         writes = [(s.relative_to(staging_root).as_posix(), t, s) for s, t, _ in staging_pairs]
         touched = [rel for rel, *_ in writes] + [rel for rel, _ in removals]
+        diverged_paths = sorted(set(diverged_paths).intersection(touched))
         if folder := linked_parent(root, touched):
             raise CheckpointUndoUnsafeError(
                 f"Undo was refused: {folder!r} is now a symlink or junction, so restoring would "

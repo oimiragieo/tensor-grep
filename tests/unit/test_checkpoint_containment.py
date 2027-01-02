@@ -270,7 +270,7 @@ def test_rust_created_in_root_dangling_symlink_checkpoint_restores_on_undo(tmp_p
 
     result = checkpoint_store.undo_checkpoint(checkpoint_id, str(repo))
     restored_link = repo / "link.txt"
-    assert result.restored_files == 2
+    assert result.restored_files == 1  # keep.py is unchanged
     assert restored_link.is_symlink()
     assert os.readlink(restored_link) == "missing_sibling"
     assert not restored_link.exists()

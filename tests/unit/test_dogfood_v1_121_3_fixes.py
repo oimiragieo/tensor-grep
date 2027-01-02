@@ -510,6 +510,8 @@ def test_checkpoint_paths_dot_scope(tmp_path: Path) -> None:
     res = create_checkpoint(path=str(root), paths=["."])
     assert res.file_count == 2
     assert res.scoped_paths == ["."]
+    (root / "file1.txt").write_text("edited", encoding="utf-8")
+    (sub / "file2.txt").write_text("edited", encoding="utf-8")
 
     undo_res = undo_checkpoint(res.checkpoint_id, path=str(root))
     assert undo_res.restored_files == 2
