@@ -110,12 +110,15 @@ def _keep_git_away(root: Path, folder: Path) -> None:
 
 
 def _is_private(folder: Path) -> bool:
-    """Whether only this user can reach the folder, so that its copies can be relied on."""
+    """Whether the folder is this user's alone, so that its copies can be relied on."""
     info = folder.lstat()
     if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _JUNCTION:
         return False
     if sys.platform != "win32":
-        return info.st_uid == os.getuid() and not info.st_mode & 0o077
+        if info.st_uid != os.getuid():
+            return False
+        folder.chmod(0o700)  # a Windows drive under WSL shows 0777 whatever is set
+        return True
     from tensor_grep.io import winsec
 
     handle = winsec.open_no_follow(str(folder), directory=True)
