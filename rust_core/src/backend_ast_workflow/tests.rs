@@ -807,6 +807,7 @@ mod tests {
             .map(ToString::to_string);
         let response = SessionResponse {
             success,
+            version: None,
             error,
             body_len: None,
             oversized_files: None,
@@ -826,6 +827,7 @@ mod tests {
     fn authenticated_request(token: &str, request: SessionRequest) -> Vec<u8> {
         let mut bytes = serde_json::to_vec(&AuthenticatedSessionRequest {
             token: token.to_string(),
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             request,
         })
         .unwrap();
