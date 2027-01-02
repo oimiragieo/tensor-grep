@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import tensor_grep
-from tensor_grep.cli import mcp_server
+from tensor_grep.cli import ast_workflows, mcp_server
 from tensor_grep.cli.runtime_paths import resolve_native_tg_binary
 
 _REWRITE = {"pattern": "foo($A)", "replacement": "bar($A)", "lang": "python", "path": "."}
@@ -126,3 +126,27 @@ def test_the_embedded_engine_refusal_keeps_its_reason(monkeypatch: pytest.Monkey
 
     message = payload["error"]["message"]
     assert "wide.py" in message and "may already have been modified" not in message, message
+
+
+def test_a_name_cannot_add_a_line_to_the_reason() -> None:
+    breaks = ["\n", "\r", "\v", "\f", "\x1c", "\x85", "\u2028", "\u2029"]
+    names = [f"a{mark}forged.py" for mark in breaks]
+    plan = {"total_edits": 0, "edits": [], "unparsed_files": names}
+
+    payload = json.loads(mcp_server._normalize_rewrite_json_payload(plan))
+
+    assert len(payload["incomplete_reason"].splitlines()) == 1, payload["incomplete_reason"]
+    assert payload["unparsed_files"] == names  # the field keeps the real names
+
+
+def test_the_reason_reaches_the_terminal_without_controls(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = {"total_edits": 0, "edits": [], "incomplete_reason": "a\x1b]0;title\x07\x1b[2Jb.py"}
+    monkeypatch.setattr(
+        ast_workflows, "execute_rewrite_plan_json", lambda **_kwargs: (json.dumps(plan), 2)
+    )
+
+    assert ast_workflows.run_command("foo($A)", ".", rewrite="bar($A)", lang="python") == 2
+
+    assert capsys.readouterr().err == "ab.py\n"
