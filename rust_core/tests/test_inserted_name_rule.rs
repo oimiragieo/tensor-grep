@@ -423,3 +423,36 @@ fn a_git_folder_inside_a_crafted_folder_does_not_hide_its_name() {
         template
     ));
 }
+
+#[test]
+fn a_space_above_the_project_must_not_split_a_name_inside_code() {
+    let projects = tempfile::tempdir().unwrap();
+    let project = projects.path().join("p --config=x ").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let file = project.join("a.py");
+    let refused = |template: &str| {
+        inserted_name_refusal(
+            &split_validation_command_argv(template),
+            Path::new("tool"),
+            file.to_str().unwrap(),
+            &project,
+        )
+        .is_some()
+    };
+    for template in [
+        r##"sh -c "eslint $file""##,
+        r##"env sh -c "x '' {file}""##,
+        r##"sh -c "eslint '$file' $file""##,
+    ] {
+        assert!(refused(template), "{template}");
+    }
+    for template in [
+        r##"sh -c "eslint '$file'""##,
+        "eslint --config c.js $file",
+        "eslint --stdin-filename=$file",
+        "eslint --fix $file",
+        "eslint $file",
+    ] {
+        assert!(!refused(template), "{template}");
+    }
+}

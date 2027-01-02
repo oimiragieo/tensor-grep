@@ -581,7 +581,8 @@ and on Windows for a character the code page turns into a quote, backslash, `$`,
 `&`, `|`, `<`, `>`, `^`, a control character or a space (U+3000 excepted: the argument is quoted).
 Every other command, wrappers such as `npx` and `uv run` included, and a batch file for the code
 page, has the whole path checked: none of ``$ ` " ' ; & | < > ( )`` or a line break where only a
-plain name is accepted. Put `$file` directly after the program, or rename the folder.
+plain name is accepted, and no space either where the placeholder stands outside quotes in an
+argument of several words (`sh -c "eslint $file"`). Put `$file` directly after the program, or rename the folder.
 Folder names inside the project count: `app/(group)/page.tsx` needs `$file` first
 (`eslint $file --fix`). The command receives the absolute path, so a name cannot
 start like an option. On Windows a name that is not plain stands in double quotes, and a name is

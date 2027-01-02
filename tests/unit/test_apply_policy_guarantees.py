@@ -147,6 +147,9 @@ def test_a_command_runs_without_a_home_directory(
         ("-m py_compile x.py", None),
         ("-m py_compile $file", "x.py"),
         ("-m compileall -q $file", "x.py"),
+        ("-B -m py_compile $file", "x.py"),
+        ("-Bm py_compile $file", "x.py"),
+        ("-W ignore -m py_compile $file", "x.py"),
     ],
 )
 def test_a_listed_module_is_not_imported_from_the_project(
@@ -173,7 +176,9 @@ def test_a_listed_module_is_not_imported_from_the_project(
         ("python -m mypy .", "1"),
         ("python -m pytest -q", None),
         ("python run.py", None),
-        ("lint -m mypy", None),
+        ("uv run python -B -m mypy .", "1"),
+        ("python -Bm pytest -q", None),
+        ("python --matching mypy", None),
     ],
 )
 def test_only_listed_modules_other_than_pytest_get_the_safe_path(
