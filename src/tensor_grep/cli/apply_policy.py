@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -483,6 +484,24 @@ def _file_placeholder_present(command: str) -> bool:
     return "$file" in command or "{file}" in command
 
 
+def _fill_file_placeholders(command: str, file_arg: str) -> str:
+    """Replace every ``$file``/``{file}`` with the quoted name, in one pass."""
+    # A placeholder the operator quoted as a whole argument gives up those quotes to ours.
+    quotes = '"' if os.name == "nt" else "\"'"
+
+    def fill(match: re.Match[str]) -> str:
+        # list2cmdline adds quotes only around spaces; no Windows file name holds a `"`.
+        if match[1] and os.name == "nt":
+            return f'"{file_arg}"'
+        return _policy_quote_arg(file_arg)
+
+    return re.sub(
+        rf"(?<![^\s=])([{quotes}])(?:\$file|\{{file\}})\1(?!\S)|\$file|\{{file\}}",
+        fill,
+        command,
+    )
+
+
 def _path_is_under(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -522,13 +541,8 @@ def _edited_file_args(
     target_path: Path,
     working_root: Path,
 ) -> list[str]:
-    candidates: list[object] = []
-    edits = rewrite_payload.get("edits")
-    if isinstance(edits, list):
-        for edit in edits:
-            if not isinstance(edit, dict):
-                continue
-            candidates.append(edit.get("file") or edit.get("path"))
+    applied = _applied_files(rewrite_payload, target_path) or {}
+    candidates: list[object] = [name for name, _digest_ in applied.values()]
     if not candidates and target_path.is_file() and _path_is_under(target_path, working_root):
         candidates.append(target_path)
 
@@ -567,11 +581,7 @@ def _policy_command_instances(
 
     instances: list[tuple[str | None, str]] = []
     for file_arg in edited_files:
-        quoted_file = _policy_quote_arg(file_arg)
-        instances.append((
-            file_arg,
-            command.replace("$file", quoted_file).replace("{file}", quoted_file),
-        ))
+        instances.append((file_arg, _fill_file_placeholders(command, file_arg)))
     return instances, None
 
 
