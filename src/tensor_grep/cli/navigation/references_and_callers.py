@@ -60,6 +60,32 @@ def _is_parsed_callee(node: Any) -> bool:
     return field is not None and parent.child_by_field_name(field) == node
 
 
+_SERDE_PATH_KEYS = {
+    "default",
+    "with",
+    "serialize_with",
+    "deserialize_with",
+    "skip_serializing_if",
+}
+
+
+def _is_serde_path_string(source_bytes: bytes, node: Any, symbol: str) -> bool:
+    """`#[serde(default = "a::symbol")]` names code: a rename that skipped it would not build."""
+    literal = node.parent
+    if node.type != "string_content" or literal is None or literal.prev_sibling is None:
+        return False
+    key = literal.prev_sibling.prev_sibling
+    if (
+        key is None
+        or _repo_map._tree_sitter_node_text(source_bytes, key) not in _SERDE_PATH_KEYS
+        or _repo_map._tree_sitter_node_text(source_bytes, node).split("::")[-1] != symbol
+    ):
+        return False
+    while literal is not None and literal.type != "attribute_item":
+        literal = literal.parent
+    return literal is not None
+
+
 def _parsed_tree_mentions(
     path: _repo_map.Path,
     symbol: str,
@@ -77,9 +103,12 @@ def _parsed_tree_mentions(
     while pending:
         node = pending.pop()
         pending.extend(reversed(node.children))
-        if not node.type.endswith(("identifier", "identifier_pattern")):
+        if _is_serde_path_string(source_bytes, node, symbol):
+            text = symbol
+        elif node.type.endswith(("identifier", "identifier_pattern")):
+            text = _repo_map._tree_sitter_node_text(source_bytes, node)
+        else:
             continue
-        text = _repo_map._tree_sitter_node_text(source_bytes, node)
         if text != symbol and text not in aliases:
             continue
         parent = node.parent
