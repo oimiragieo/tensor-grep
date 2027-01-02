@@ -207,6 +207,9 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
 
       - name: Setup Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -980,6 +983,9 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
 
       - name: Setup Python for PyO3 Linker
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -1061,6 +1067,9 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
 
       - name: Setup Python for PyO3 Linker
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -1112,6 +1121,9 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
 
       - name: Setup Python for PyO3 Linker
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -1974,6 +1986,9 @@ jobs:
       - name: Setup Rust stable
         if: matrix.acceleration == 'cpu' || env.RELEASE_NATIVE_ASSET_PROFILE == 'native-frontdoor-gpu'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
 
       - name: Setup Python for PyO3 Linker
         if: matrix.acceleration == 'cpu' || env.RELEASE_NATIVE_ASSET_PROFILE == 'native-frontdoor-gpu'
