@@ -122,14 +122,24 @@ def _publish_windows(
             os.close(descriptor)
 
 
-def _verify_published(parent_fd: int, name: str, descriptor: int, data: bytes) -> None:
+def _verify_published(
+    parent_fd: int, name: str, descriptor: int, identity: tuple[int, int], data: bytes
+) -> None:
     """POSIX has no portable source-handle rename; never report raced publication as success."""
-    opened = os.fstat(descriptor)
-    current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    if not stat.S_ISREG(current.st_mode) or (opened.st_dev, opened.st_ino) != (
-        current.st_dev,
-        current.st_ino,
-    ):
+    try:
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        unchanged = stat.S_ISREG(current.st_mode) and (current.st_dev, current.st_ino) == identity
+    except FileNotFoundError:
+        # Windows drives under WSL hide a renamed file while it is open, but still list it.
+        os.lseek(parent_fd, 0, os.SEEK_SET)  # a borrowed descriptor can be partly read
+        with os.scandir(parent_fd) as entries:
+            unchanged = any(
+                entry.name == name
+                and entry.inode() == identity[1]
+                and entry.is_file(follow_symlinks=False)
+                for entry in entries
+            )
+    if not unchanged:
         raise OSError("confined publication source identity changed; cache is untrusted")
     os.lseek(descriptor, 0, os.SEEK_SET)
     digest = hashlib.sha256()
@@ -731,7 +741,7 @@ def publish_confined(
                     )
                 if on_published is not None:
                     on_published()
-                _verify_published(opened_parent, path.name, descriptor, data)
+                _verify_published(opened_parent, path.name, descriptor, owned_identity, data)
                 os.fsync(opened_parent)
             finally:
                 try:
