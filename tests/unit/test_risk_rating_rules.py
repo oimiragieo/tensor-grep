@@ -90,3 +90,26 @@ def test_a_known_use_is_not_missing_evidence(tmp_path: Path) -> None:
     assert payload["risk_cap_evidence"] == "complete"
     assert payload["risk_tier"] == "low"
     assert "incomplete_evidence" not in payload["risk_reasons"]
+
+
+_UNSEEN_USE = {
+    "import_module": "import importlib\nm = importlib.import_module(input())\ngetattr(m, input())()\n",
+    "from_import_module": "from importlib import import_module\ngetattr(import_module(input()), input())\n",
+    "module_passed_on": "import core\n\ndef call(m, n):\n    return getattr(m, n)()\n\ncall(core, input())\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_UNSEEN_USE))
+def test_getattr_that_may_reach_the_changed_module_is_incomplete(name: str, tmp_path: Path) -> None:
+    payload = _impact(tmp_path, {"core.py": _CORE, "use.py": _UNSEEN_USE[name]}, {"core.py": 2})
+
+    assert payload["risk_cap_evidence"] == "incomplete"
+    assert _RANK[payload["risk_tier"]] >= _RANK["high"]
+
+
+def test_getattr_in_a_file_that_cannot_reach_the_module_stays_complete(tmp_path: Path) -> None:
+    use = "def read(obj, field):\n    return getattr(obj, field)\n"
+    payload = _impact(tmp_path, {"core.py": _CORE, "use.py": use}, {"core.py": 2})
+
+    assert payload["risk_cap_evidence"] == "complete"
+    assert payload["risk_tier"] == "low"
