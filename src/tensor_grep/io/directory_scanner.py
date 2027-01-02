@@ -462,7 +462,7 @@ def is_cache_folder(folder: Path) -> bool:
     """A CACHEDIR.TAG with its signature; the file name alone says nothing."""
     tag = folder / "CACHEDIR.TAG"
     try:
-        if not tag.is_file():
+        if _is_link_or_junction(tag) or not tag.is_file():
             return False
         with tag.open("rb") as handle:
             return handle.read(len(CACHEDIR_TAG_SIGNATURE)) == CACHEDIR_TAG_SIGNATURE
@@ -490,7 +490,7 @@ def _any_pattern(spec: "GitIgnoreSpec") -> re.Pattern[str]:
         regexes = [r for pat in spec.patterns if (r := getattr(pat, "regex", None)) is not None]
         anywhere, anchored = [], []
         for regex in regexes:
-            body = re.sub(r"[(][?]P<[a-z_]+>", "(?:", regex.pattern)
+            body = regex.pattern.replace("(?P<ps_d>", "(?:")
             body = body[1:] if body.startswith("^") else f".*?{body}"
             if body.startswith("(?:.+/)?"):
                 anywhere.append(body[len("(?:.+/)?") :])

@@ -118,7 +118,7 @@ def _prepare_builtin_ruleset_scan(
         ],
         filter_regex,
     )
-    skipped = _skipped_folder_names(scanner, roots, reachable)
+    skipped = _skipped_folder_names(scanner, roots, candidates, reachable)
     applicable: list[dict[str, str]] = []
     applicable_paths: set[str] = set()
     for rule in selected:
@@ -200,7 +200,10 @@ def _is_source_for(path: Path, rules: list[dict[str, str]]) -> bool:
 
 
 def _skipped_folder_names(
-    scanner: DirectoryScanner, roots: list[str], rules: list[dict[str, str]]
+    scanner: DirectoryScanner,
+    roots: list[str],
+    candidates: list[str],
+    rules: list[dict[str, str]],
 ) -> list[str]:
     from tensor_grep.cli.navigation.constants import (
         _DISCLOSED_SKIP_DIR_NAMES,
@@ -212,7 +215,13 @@ def _skipped_folder_names(
     look = getattr(scanner, "skipped_folders_with_files", None)
     names = _DISCLOSED_SKIP_DIR_NAMES - _THIRD_PARTY_DIR_NAMES
     folders = look(names, lambda path: _is_source_for(path, rules)) if look else []
-    scanned = {Path(root) for root in roots}
+    # A folder passed as a path counts as scanned only if the selection took files from it.
+    passed = {Path(root) for root in roots}
+    scanned = {
+        folder
+        for folder in folders
+        if folder in passed and any(Path(path).is_relative_to(folder) for path in candidates)
+    }
     shown = [
         _sample_name(folder, Path(roots[0]) if len(roots) == 1 else None)
         for folder in folders

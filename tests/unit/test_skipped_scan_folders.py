@@ -412,3 +412,34 @@ def test_a_named_pipe_in_a_skipped_folder_does_not_hang_the_scan(tmp_path):
     )
 
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_a_passed_folder_is_reported_when_none_of_its_files_were_scanned(tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    _write(proj, "ok.py", "build/k.py", text=SOURCE)
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(tmp_path / "other")
+
+    code, output = _scan_paths(proj, proj / "build", "--glob", "build/**", "--glob", "ok.py")
+
+    assert code == 2 and "skips these folders by name" in output, output
+
+
+def test_a_character_class_that_looks_like_a_group_keeps_its_meaning(tmp_path):
+    _write(tmp_path, "ab", "k.py")
+    (tmp_path / ".gitignore").write_text("[(?P<a>]b\n", encoding="utf-8")
+
+    assert [n for n in _walk(tmp_path) if not n.startswith(".")] == ["k.py"]
+
+
+def test_a_cache_tag_that_is_a_link_does_not_count(tmp_path):
+    _write(tmp_path, "proj/ok.py", "proj/build/k.py", text=SOURCE)
+    _write(tmp_path, "real.tag", text=CACHE_TAG)
+    try:
+        (tmp_path / "proj" / "build" / "CACHEDIR.TAG").symlink_to(tmp_path / "real.tag")
+    except OSError:
+        pytest.skip("creating a file link is not permitted here")
+
+    code, output = _scan_paths("--path", tmp_path / "proj")
+
+    assert code == 2, output
