@@ -230,3 +230,40 @@ fn single_characters_of_the_code_page_rule() {
         assert!(!refused("tool", "tool $file", name), "{name}");
     }
 }
+
+#[test]
+fn the_rows_for_characters_outside_ascii() {
+    // Windows: a code page reads these as punctuation or a space.
+    for name in [
+        "a\u{ff02}b.py",
+        "a\u{2ba}b.py",
+        "a\u{ff3c}b.py",
+        "a\u{3000}b.py",
+        "a\u{2003}b.py",
+        "a\u{ff0a}b.py",
+        "a\u{ff0d}b.py",
+    ] {
+        for template in DATA_TEMPLATES {
+            assert_eq!(refused("tool", template, name), cfg!(windows), "{name:?}");
+        }
+    }
+    for name in [
+        "\u{e9}.py",
+        "\u{65e5}\u{672c}.py",
+        "\u{100}.py",
+        "\u{416}.py",
+        "a\u{2013}b.py",
+        "a\u{201c}b\u{201d}.py",
+        "a\u{2018}b\u{2019}.py",
+    ] {
+        for template in DATA_TEMPLATES {
+            assert!(!refused("tool", template, name), "{name:?} {template}");
+        }
+        // Not plain on Windows, where only ASCII is.
+        if cfg!(windows) {
+            for template in CODE_TEMPLATES {
+                assert!(refused("tool", template, name), "{name:?} {template}");
+            }
+        }
+    }
+}

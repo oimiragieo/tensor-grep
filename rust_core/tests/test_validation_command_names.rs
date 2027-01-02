@@ -194,7 +194,7 @@ fn a_name_must_keep_its_meaning_in_the_ansi_code_page() {
 
 #[test]
 fn a_name_that_starts_with_a_symbol_arrives_as_a_full_path() {
-    for name in ["-x.py", "@x.py"] {
+    for name in ["-x.py", "@x.py", "\u{e9}.py"] {
         let f = Fixture::new(name);
         let program = f.program(&f.tools, "lint", "ran");
         let result = f.lint(&format!("\"{}\" $file", program.display()), &[]);
