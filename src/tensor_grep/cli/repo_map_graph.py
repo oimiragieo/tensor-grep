@@ -105,6 +105,42 @@ def _expired(owner: ModuleType, deadline: float | None, hit: Any) -> bool:
     return True
 
 
+def _python_edge_details(
+    owner: ModuleType,
+    importer: Path,
+    entry: dict[str, Any],
+    target_file: str,
+    repo_root: Path | str | None,
+) -> dict[str, Any]:
+    """Whether one Python import statement loads `target_file`."""
+    from tensor_grep.cli.repo_map_python_submodules import _python_submodule
+
+    module, level = str(entry.get("module", "")), int(entry.get("level", 0) or 0)
+
+    def match(name: str) -> dict[str, Any]:
+        details: dict[str, Any] = owner._python_module_match_details(
+            importer, name, target_file, repo_root, level=level
+        )
+        return details
+
+    def loads_target(package: str, name: str) -> bool:
+        found = _python_submodule(importer, package, name, repo_root, level)
+        return found is not None and str(owner._resolved_input_path(found)) == target_file
+
+    if entry.get("from_package"):  # `from . import name`
+        package = owner._python_relative_base_dir(importer, level) / "__init__.py"
+        if str(owner._resolved_input_path(package)) == target_file:
+            return {"matched": True, "provenance": ["relative"], "confidence": 1.0}
+        return match(module) if loads_target("", module) else {}
+    details = match(module)
+    # `from app import core` also loads app/core.py; only a name that can be the target is asked.
+    target = Path(target_file)
+    wanted = target.parent.name if target.name == "__init__.py" else target.stem
+    if details.get("matched") or wanted not in (entry.get("names") or ()):
+        return details
+    return match(f"{module}.{wanted}") if loads_target(module, wanted) else details
+
+
 def confirm_edges(
     owner: ModuleType,
     candidate_importer: Path,
@@ -189,22 +225,9 @@ def confirm_edges(
                         path_provenance = list(found["provenance"])
                         confidence = float(found["confidence"])
         else:
-            level = int(raw_entry.get("level", 0) or 0)
-            details = owner._python_module_match_details(
-                candidate_importer, module, target_file, repo_root, level=level
+            details = _python_edge_details(
+                owner, candidate_importer, raw_entry, target_file, repo_root
             )
-            # `from app import core` also imports app/core.py; only a name that can be the
-            # target file is worth resolving.
-            target = Path(target_file)
-            wanted = target.parent.name if target.name == "__init__.py" else target.stem
-            if not details.get("matched") and wanted in (raw_entry.get("names") or ()):
-                details = owner._python_module_match_details(
-                    candidate_importer, f"{module}.{wanted}", target_file, repo_root, level=level
-                )
-            if not details.get("matched") and raw_entry.get("from_package"):
-                package = owner._python_relative_base_dir(candidate_importer, level)
-                if str(owner._resolved_input_path(package / "__init__.py")) == target_file:
-                    details = {"matched": True, "provenance": ["relative"], "confidence": 1.0}
             matched = bool(details.get("matched"))
             path_provenance = list(details.get("provenance", []))
             confidence = float(details.get("confidence", 0.0))
@@ -334,7 +357,9 @@ def _compute_candidate_evidence(
         if bool(raw_entry.get("dynamic_unresolved", False)):
             uncertain_reason = "dynamic-unresolved"
             continue
-        resolved = owner._resolve_raw_import_entry(path, raw_entry, repo_root, language_id)
+        # Only "does the module resolve" is asked here, so the names are not probed.
+        module_entry = {key: value for key, value in raw_entry.items() if key != "names"}
+        resolved = owner._resolve_raw_import_entry(path, module_entry, repo_root, language_id)
         if not resolved.get("resolved") and not resolved.get("external"):
             uncertain_reason = "unresolved-import"
     return {

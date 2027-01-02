@@ -153,15 +153,12 @@ def _resolve_raw_import_entry(
                 level=level,
                 imported_names=entry.get("names") or (),
             )
-            if (
-                target is not None
-                and str(target) != resolved  # the package itself: keep how it was found
-                and _repo_map._is_file_with_receipt(target)
-            ):
+            if target is not None and _repo_map._is_file_with_receipt(target):
                 resolved = str(target)
                 provenance = ["relative"] if level > 0 else ["package-relative"]
-        if resolved is None and entry.get("from_package"):
+        if entry.get("from_package"):  # a name of the package itself, not a module
             package = _repo_map._python_relative_base_dir(importer_path, level) / "__init__.py"
+            resolved, provenance = None, ["relative"]
             if _repo_map._is_file_with_receipt(package):
                 resolved = str(_repo_map._resolved_input_path(package))
         external = resolved is None
@@ -246,6 +243,8 @@ def build_file_imports(
     workspace lookups) -- no repo scan, no scan cap, no ``--deadline``. See ``build_file_importers``
     for the reverse (who imports this file) primitive, which does need a bounded repo scan.
     """
+    from tensor_grep.cli.repo_map_python_submodules import _python_expand_submodules
+
     if not _resolve_import_targets and _source_bytes is None:
         raise ValueError("target resolution can only be disabled for a bound source payload")
     if _source_bytes is None:
@@ -345,8 +344,10 @@ def build_file_imports(
                     current["dynamic_unresolved"] = bool(raw_entry.get("dynamic_unresolved", False))
                 imports.append(current)
         else:
-            for raw_entry in _repo_map._rust_expand_local_uses(
-                resolved_file, raw_entries, repo_root
+            for raw_entry in _python_expand_submodules(
+                resolved_file,
+                _repo_map._rust_expand_local_uses(resolved_file, raw_entries, repo_root),
+                repo_root,
             ):
                 imports.append(
                     _repo_map._resolve_raw_import_entry(
@@ -615,15 +616,20 @@ def build_file_importers_from_map(
 
     if resolved_file.name == "__init__.py":
         # `from . import name` does not spell the package, so the prefilter cannot see it.
-        prefiltered += sorted(
-            current
-            for current in all_files
-            if current.endswith(".py")
-            and current != target_file
-            and current not in prefiltered
-            and _repo_map.Path(current).is_relative_to(resolved_file.parent)
-            and _may_import_its_own_package(current)
-        )
+        own: list[str] = []
+        for current in all_files:
+            if deadline_monotonic is not None and _repo_map.time.monotonic() >= deadline_monotonic:
+                reverse_importers_deadline_hit.hit = True
+                break
+            if (
+                current.endswith(".py")
+                and current != target_file
+                and current not in prefiltered
+                and _repo_map.Path(current).is_relative_to(resolved_file.parent)
+                and _may_import_its_own_package(current)
+            ):
+                own.append(current)
+        prefiltered += sorted(own)
 
     ceiling_hit = len(prefiltered) > _repo_map.CALLER_SCAN_FILE_CEILING
     bounded_candidates = prefiltered[: _repo_map.CALLER_SCAN_FILE_CEILING]

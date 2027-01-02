@@ -55,7 +55,7 @@ def test_sql_imports_join_symbols(tmp_path: Path) -> None:
     assert payload["result_incomplete"] is False
     assert payload["count"] == 1
     assert payload["rows"][0]["symbol"] == "entrypoint"
-    assert payload["rows"][0]["module"] == "pkg"
+    assert payload["rows"][0]["module"] == "pkg.util"
 
 
 def test_sql_imports_unresolved_row_kept_with_null(tmp_path: Path) -> None:

@@ -148,6 +148,8 @@ def request_graph_memo() -> Iterator[dict[str, dict[Any, Any]] | None]:
         "vendored_subtrees": {},
         "resolved_raw_imports": {},
         "resolved_paths": {},
+        "dir_listings": {},
+        "sys_path_hacks": {},
     }
     token = _REQUEST_GRAPH_MEMO.set((owner, memo))
     try:
