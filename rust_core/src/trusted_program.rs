@@ -293,6 +293,92 @@ fn runs_its_arguments(argument: &str) -> bool {
         || name.ends_with("make")
 }
 
+/// Programs that read an argument as code or as a command, beside those of `runs_its_arguments`.
+/// `apply_policy.py` holds the same list.
+const CODE_RUNNERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "python",
+    "pythonw",
+    "py",
+    "node",
+    "perl",
+    "ruby",
+    "php",
+    "deno",
+    "bun",
+    "lua",
+    "rscript",
+    "awk",
+    "gawk",
+    "sed",
+    "env",
+    "xargs",
+    "find",
+    "nohup",
+    "timeout",
+    "time",
+    "sudo",
+    "make",
+    "ssh",
+    "eval",
+];
+
+/// Whether the name reaches the program only as an argument of its own: every placeholder is a
+/// complete argument, and no argument names a program that runs code or commands. The arguments
+/// of `python -m MODULE`, for a checking module, are the module's.
+fn takes_it_as_an_argument(template: &[String]) -> bool {
+    let placed_alone = template.iter().enumerate().all(|(index, argument)| {
+        !(argument.contains("$file") || argument.contains("{file}"))
+            || (index > 0 && (argument == "$file" || argument == "{file}"))
+    });
+    if !placed_alone {
+        return false;
+    }
+    for (index, argument) in template.iter().enumerate() {
+        let name = base_name(argument);
+        let name = [".exe", ".com", ".cmd", ".bat"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+            .unwrap_or(&name);
+        let unversioned = name.trim_end_matches(|c: char| c.is_ascii_digit() || ".-".contains(c));
+        if runs_its_arguments(argument) || CODE_RUNNERS.contains(&unversioned) {
+            return is_python(argument) && hands_over_to_a_module(&template[index + 1..]);
+        }
+    }
+    true
+}
+
+/// Whether Python's arguments start with its own options and then `-m` with a checking module.
+fn hands_over_to_a_module(arguments: &[String]) -> bool {
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let Some(flags) = argument.strip_prefix('-').filter(|f| !f.starts_with('-')) else {
+            return false;
+        };
+        if flags.starts_with(['W', 'X']) {
+            if flags.len() == 1 {
+                arguments.next();
+            }
+        } else if let Some((before, attached)) = flags.split_once('m') {
+            let module = match attached {
+                "" => arguments.next().map(String::as_str),
+                attached => Some(attached),
+            };
+            return !before.contains('c')
+                && module.is_some_and(|module| READING_MODULES.contains(&module));
+        } else if flags.contains('c') {
+            return false;
+        }
+    }
+    false
+}
+
 /// A file name made of these means the same inside code as outside it. ASCII on Windows, where a
 /// program may read its arguments in the ANSI code page.
 fn is_plain_name(name: &str) -> bool {
@@ -304,11 +390,10 @@ fn is_plain_name(name: &str) -> bool {
     regex::Regex::new(plain).is_ok_and(|plain| plain.is_match(name))
 }
 
-/// Whether a code page reads some non-ASCII character of `text`, taken by itself, as ASCII
-/// punctuation or a space: a program that receives its arguments in that page then sees another.
-/// The system's ANSI code page and 1252 are both asked.
+/// Whether a code page reads some non-ASCII character of `text`, taken by itself, as an ASCII
+/// mark or space that `counts` accepts. The system's ANSI code page and 1252 are both asked.
 #[cfg(windows)]
-fn changes_in_ansi(text: &str) -> bool {
+fn turns_into(text: &str, counts: impl Fn(char, u8) -> bool) -> bool {
     use windows_sys::Win32::Globalization::{WideCharToMultiByte, CP_ACP};
     text.chars().filter(|c| !c.is_ascii()).any(|character| {
         let mut units = [0u16; 2];
@@ -331,20 +416,39 @@ fn changes_in_ansi(text: &str) -> bool {
             let byte = bytes[0];
             // A failed conversion cannot show the character to be harmless.
             length == 0
-                || (length == 1 && byte.is_ascii() && !byte.is_ascii_alphanumeric() && byte != b'?')
+                || (length == 1
+                    && byte.is_ascii()
+                    && !byte.is_ascii_alphanumeric()
+                    && byte != b'?'
+                    && counts(character, byte))
         })
     })
 }
 
 #[cfg(not(windows))]
-fn changes_in_ansi(_text: &str) -> bool {
+fn turns_into(_text: &str, _counts: impl Fn(char, u8) -> bool) -> bool {
     false
 }
 
-/// The outermost of the working and current folder that holds `file`: every folder name below it
-/// belongs to what is being worked on. Empty when neither holds it.
+/// What can end an argument or be read as syntax. The wide space (U+3000) only becomes a space,
+/// and an argument that holds it is always quoted.
+fn breaks_out(character: char, byte: u8) -> bool {
+    br#""\$`%&|<>^"#.contains(&byte)
+        || byte.is_ascii_control()
+        || (byte == b' ' && character != '\u{3000}')
+}
+
+/// The outermost of the repository root, the working folder and the current folder that holds
+/// `file`. Every folder name below it belongs to what is being worked on; a `.git` does not show
+/// that the folders above it are the user's own, so it only adds to what is judged. Empty when
+/// none holds the file.
 fn outermost_folder(file: &Path, working_dir: &Path) -> PathBuf {
+    let repository = file
+        .ancestors()
+        .filter(|folder| folder.join(".git").exists() || folder.join(".jj").exists())
+        .last();
     [
+        repository.map(Path::to_path_buf),
         std::path::absolute(working_dir).ok(),
         env::current_dir().ok(),
     ]
@@ -355,21 +459,15 @@ fn outermost_folder(file: &Path, working_dir: &Path) -> PathBuf {
     .unwrap_or_default()
 }
 
-fn outermost_repository(file: &Path) -> Option<&Path> {
-    file.ancestors()
-        .filter(|folder| folder.join(".git").exists() || folder.join(".jj").exists())
-        .last()
-}
-
 /// Characters a shell or an interpreter reads as its own.
 const CODE_CHARACTERS: &[char] = &[
     '$', '`', '"', '\'', ';', '&', '|', '<', '>', '(', ')', '\r', '\n',
 ];
 
 /// Why the edited file `inserted` must not go into the command split as `template`, or `None`.
-/// In a repository the name is judged below its outermost root: the folders above are the user's
-/// own. Elsewhere the whole path is. The command receives the whole path either way, which
-/// therefore never starts like an option or a file of options.
+/// The name is judged below the outermost folder above. Above it, a program that only takes the
+/// name gets the user's own folders as they are, short of what would be read as syntax. The
+/// command receives the whole path, which therefore never starts like an option.
 pub fn inserted_name_refusal(
     template: &[String],
     program: &Path,
@@ -377,24 +475,30 @@ pub fn inserted_name_refusal(
     working_dir: &Path,
 ) -> Option<String> {
     let file = Path::new(inserted);
-    let repository = outermost_repository(file);
-    let folder = repository.map_or_else(|| outermost_folder(file, working_dir), Path::to_path_buf);
+    let folder = outermost_folder(file, working_dir);
     if let Some(reason) = batch_argument_refusal(program, inserted, &folder) {
         return Some(reason);
     }
     let below = file.strip_prefix(&folder).ok().and_then(Path::to_str);
     let below = below.unwrap_or(inserted);
-    let judged = repository.map_or(inserted, |_| below);
-    if changes_in_ansi(judged) {
+    let above = inserted.strip_suffix(below).unwrap_or_default();
+    let takes_it = takes_it_as_an_argument(template);
+    let (cmd_exe, batch) = runs_through_cmd(program);
+    let misread = if takes_it && !cmd_exe && !batch {
+        turns_into(below, |_, _| true) || turns_into(above, breaks_out)
+    } else {
+        turns_into(inserted, |_, _| true)
+    };
+    if misread {
         return Some(format!(
             "a Windows ANSI code page reads a character of the file name '{inserted}' as \
              punctuation or a space; rename it"
         ));
     }
-    // A folder unpacked below a folder named like an expansion may bring its own `.git`.
-    let refused = match repository {
-        Some(_) => ["$(", "${", "`"].iter().any(|mark| inserted.contains(mark)),
-        None => inserted.contains(CODE_CHARACTERS),
+    let refused = if takes_it {
+        ["$(", "${", "`"].iter().any(|mark| inserted.contains(mark))
+    } else {
+        inserted.contains(CODE_CHARACTERS)
     };
     let name = if refused { inserted } else { below };
     (needs_plain_name(template) && (refused || !is_plain_name(name))).then(|| {
@@ -423,17 +527,22 @@ pub fn prepare_validation_command(
     if runs_a_checking_module(template) {
         command.env("PYTHONSAFEPATH", "1");
     }
+    let (_, batch) = runs_through_cmd(Path::new(command.get_program()));
     for argument in args {
-        // `%` is left to the standard library, which knows how a batch file reads it.
+        // `%` in a batch file's argument is left to the standard library, which knows how it
+        // is read there.
         #[cfg(windows)]
-        if inserted == Some(argument) && !is_plain_name(argument) && !argument.contains('%') {
+        if inserted == Some(argument)
+            && !is_plain_name(argument)
+            && !(batch && argument.contains('%'))
+        {
             use std::os::windows::process::CommandExt;
             // Backslashes before the closing quote are doubled; a name cannot hold a quote.
             let trailing = argument.len() - argument.trim_end_matches('\\').len();
             command.raw_arg(format!("\"{argument}{}\"", "\\".repeat(trailing)));
             continue;
         }
-        let _ = inserted;
+        let _ = (inserted, batch);
         command.arg(argument);
     }
 }
@@ -449,17 +558,8 @@ pub fn batch_argument_refusal(
     if !cfg!(windows) {
         return None;
     }
-    // The name as given and the one it leads to: either may be what makes it a batch file.
-    let names: Vec<String> = [Some(program.to_path_buf()), program.canonicalize().ok()]
-        .iter()
-        .flatten()
-        .filter_map(|path| path.file_name())
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .map(|name| name.trim_end_matches(['.', ' ']).to_string())
-        .collect();
-    let cmd_exe = names.iter().any(|name| name == "cmd" || name == "cmd.exe");
-    let batch = |name: &String| name.ends_with(".cmd") || name.ends_with(".bat");
-    if !cmd_exe && !names.iter().any(batch) {
+    let (cmd_exe, batch) = runs_through_cmd(program);
+    if !cmd_exe && !batch {
         return None;
     }
     let root = std::path::absolute(working_dir).ok().filter(|_| !cmd_exe);
@@ -474,6 +574,23 @@ pub fn batch_argument_refusal(
             program.display()
         )
     })
+}
+
+/// Whether `program` is `cmd.exe`, and whether it is a batch file.
+fn runs_through_cmd(program: &Path) -> (bool, bool) {
+    // The name as given and the one it leads to: either may be what makes it a batch file.
+    let names: Vec<String> = [Some(program.to_path_buf()), program.canonicalize().ok()]
+        .iter()
+        .flatten()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .map(|name| name.trim_end_matches(['.', ' ']).to_string())
+        .collect();
+    let cmd_exe = names.iter().any(|name| name == "cmd" || name == "cmd.exe");
+    let batch = names
+        .iter()
+        .any(|name| name.ends_with(".cmd") || name.ends_with(".bat"));
+    (cmd_exe, batch)
 }
 
 fn is_executable(path: &Path) -> bool {
