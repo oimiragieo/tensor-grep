@@ -151,11 +151,15 @@ class ScanReport:
     unsupported: bool = False
 
 
-def _read_trace(stderr: str, report: ScanReport, *, failed: bool = False) -> str:
+def _read_trace(
+    stderr: str, report: ScanReport, *, failed: bool = False, by_name: bool = False
+) -> str:
     """Add the trace in ``stderr`` to ``report``; return the rest of ``stderr``.
 
     A file name can spell out trace lines, so a trace is used only if every line is explained:
-    a record of an existing file, one file summary, or a known message; and the counts add up.
+    a record, one file summary, or a known message; and the counts add up. With a file passed
+    ``by_name`` they can have slack (it may be counted and not listed), so each record must then
+    be a file; only then, because 20,000 lookups cost seconds.
     """
     rest: list[str] = []
     files: list[str] = []
@@ -171,7 +175,8 @@ def _read_trace(stderr: str, report: ScanReport, *, failed: bool = False) -> str
             else:
                 files.append(record[1])
             # A name that is not UTF-8 is printed with U+FFFD, so it cannot be looked up.
-            trusted = trusted and ("\ufffd" in record[1] or os.path.isfile(record[1]))
+            if by_name:
+                trusted = trusted and ("\ufffd" in record[1] or os.path.isfile(record[1]))
         elif counts := _FILE_COUNTS.fullmatch(line):
             summaries.append((int(counts[1]), int(counts[2])))
         else:
@@ -726,7 +731,8 @@ class AstGrepWrapperBackend(ComputeBackend):
         target = ScanReport() if failed else report
         files_before, reasons_before = len(target.files), len(target.reasons)
         missing_before = target.missing
-        stderr = _read_trace(result.stderr, target, failed=failed)
+        by_name = any(os.path.isfile(path) for path in paths)
+        stderr = _read_trace(result.stderr, target, failed=failed, by_name=by_name)
         if target.missing > missing_before:
             named = target.files[files_before:]
             named += [path for path, _ in target.reasons[reasons_before:]]
