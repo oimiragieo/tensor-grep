@@ -22,6 +22,7 @@ from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_ca
 from tensor_grep.cli.repo_map_rust_modules import (
     _remembered,
     _rust_binds_name,
+    _rust_capture_pattern,
     _rust_case_matches_disk,
     _rust_code_only,
     _rust_declared_names,
@@ -30,6 +31,7 @@ from tensor_grep.cli.repo_map_rust_modules import (
     _rust_is_crate_root,
     _rust_is_external_crate,
     _rust_is_file,
+    _rust_mark_token_tree,
     _rust_module_files,
     _rust_own_library_entry,
     _rust_path_from_file_module,
@@ -884,34 +886,6 @@ def _rust_symbol_kind(node: Any) -> str | None:
     return _RUST_SYMBOL_KINDS.get(node.type)
 
 
-def _rust_mark_token_tree(
-    children: list[Any], live: bool, call_ids: set[int], macro_name_ids: set[int]
-) -> None:
-    """Mark call and macro names in one pass: a sibling lookup per token is cubic."""
-    kinds = [child.type for child in children]
-    opened: list[int] = []
-    closed: dict[int, int] = {}
-    for index, kind in enumerate(kinds):
-        if kind in {"<", "<<"}:
-            opened.extend([index] * len(kind))
-        elif kind in {">", ">>"}:
-            for _ in kind:
-                if opened:
-                    closed[opened.pop()] = index
-    for index, child in enumerate(children):
-        after = index + 1
-        if kinds[after : after + 2] == ["!", "token_tree"]:
-            macro_name_ids.add(child.id)
-        if not live or (index and kinds[index - 1] in {"fn", "struct", "enum"}):
-            continue
-        if kinds[after : after + 2] == ["::", "<"]:
-            after = closed.get(after + 1, len(kinds)) + 1
-        if after < len(kinds) and kinds[after] == "token_tree":
-            opening = children[after].child(0)
-            if opening is not None and opening.type == "(":
-                call_ids.add(child.id)
-
-
 def _rust_parser_symbols(path: Path) -> list[dict[str, Any]]:
     if path.suffix.lower() not in _self._RUST_SUFFIXES:
         return []
@@ -1114,15 +1088,29 @@ def _rust_references_and_calls(
                 references.append(row)
                 calls.append({**row, "kind": "call"})
 
-    # `live`: inside a macro call or macro_rules! arm. Attribute token trees call nothing.
-    pending = [(tree.root_node, False)]
+    # `live`: tokens are code here (a macro, or an attribute's value after `=`).
+    capture = _rust_capture_pattern(symbol, *local_names)
+    pending = [(tree.root_node, False, False)]
     visited = 0
     while pending:
-        node, live = pending.pop()
+        node, live, in_attribute = pending.pop()
         visited += 1
         if not visited % 64 and _rust_scan_expired():
             return [], []
         _walk(node)
+        if live and not in_attribute and node.type in {"string_literal", "raw_string_literal"}:
+            text = _node_text(node)
+            for found in capture.finditer(text):  # `{MAX}` names a constant
+                row_index = node.start_point[0] + text[: found.start()].count("\n")
+                references.append({
+                    "name": symbol,
+                    "kind": "reference",
+                    "ref_kind": "value",
+                    "format_capture": True,
+                    "file": str(path),
+                    "line": row_index + 1,
+                    "text": lines[row_index] if row_index < len(lines) else "",
+                })
         children = node.children
         if node.type == "macro_invocation":
             name = node.child_by_field_name("macro")
@@ -1130,11 +1118,21 @@ def _rust_references_and_calls(
                 name = name.child_by_field_name("name")
             if name is not None:
                 macro_name_ids.add(name.id)
-        in_tokens = node.type in _RUST_MACRO_TOKEN_NODES
-        if in_tokens:
-            _rust_mark_token_tree(children, live, call_ids, macro_name_ids)
-        live = node.type in {"macro_invocation", "macro_rule"} or (in_tokens and live)
-        pending.extend((child, live) for child in reversed(children))
+        if node.type in _RUST_MACRO_TOKEN_NODES:
+            lives = _rust_mark_token_tree(children, live, in_attribute, call_ids, macro_name_ids)
+        elif node.type == "attribute" and children:
+            # `#[test_case(f(1) => 2)]` and rstest's `#[case(f(1))]` take expressions.
+            segments = _node_text(children[0]).split("::")
+            lives = [segments[-1] == "test_case" or segments[0] == "case"] * len(children)
+            in_attribute = True
+        else:
+            live = node.type in {"macro_invocation", "macro_rule"}
+            in_attribute = in_attribute and not live
+            lives = [live] * len(children)
+        pending.extend(
+            (child, child_live, in_attribute)
+            for child, child_live in zip(reversed(children), reversed(lives), strict=True)
+        )
     references.sort(key=lambda item: (item["file"], item["line"], item["text"]))
     calls.sort(key=lambda item: (item["file"], item["line"], item["text"]))
     return references, calls

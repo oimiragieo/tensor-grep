@@ -481,3 +481,51 @@ def _rust_scan_expired() -> bool:
         return False
     limit[1].hit = True
     return True
+
+
+def _rust_capture_pattern(*names: str) -> re.Pattern[str]:
+    """`{name}` or `{name:...}` in a format string; `{{name}}` is an escaped brace."""
+    joined = "|".join(re.escape(name) for name in sorted(names))
+    return re.compile(rf"(?<!\{{)(?:\{{\{{)*\{{(?:{joined})[:}}]")
+
+
+def _rust_mark_token_tree(
+    children: list[Any],
+    live: bool,
+    in_attribute: bool,
+    call_ids: set[int],
+    macro_name_ids: set[int],
+) -> list[bool]:
+    """Mark call and macro names in one pass: a sibling lookup per token is cubic.
+
+    Returns, per child, whether its tokens are code: always inside a macro, and in an attribute
+    only after `=` (`default_value_t = f()`, not `cfg(all(unix))`).
+    """
+    kinds = [child.type for child in children]
+    opened: list[int] = []
+    closed: dict[int, int] = {}
+    for index, kind in enumerate(kinds):
+        if kind in {"<", "<<"}:
+            opened.extend([index] * len(kind))
+        elif kind in {">", ">>"}:
+            for _ in kind:
+                if opened:
+                    closed[opened.pop()] = index
+    lives: list[bool] = []
+    assigned = False
+    for index, child in enumerate(children):
+        if in_attribute and kinds[index] in {"=", ","}:
+            assigned = kinds[index] == "="
+        lives.append(live or assigned)
+        after = index + 1
+        if kinds[after : after + 2] == ["!", "token_tree"]:
+            macro_name_ids.add(child.id)
+        if not lives[index] or (index and kinds[index - 1] in {"fn", "struct", "enum"}):
+            continue
+        if kinds[after : after + 2] == ["::", "<"]:
+            after = closed.get(after + 1, len(kinds)) + 1
+        if after < len(kinds) and kinds[after] == "token_tree":
+            opening = children[after].child(0)
+            if opening is not None and opening.type == "(":
+                call_ids.add(child.id)
+    return lives
