@@ -13,6 +13,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -144,6 +145,7 @@ def _printable(name: str) -> str:
 _UNCHECKED = "could not be checked"
 _AST_GREP_SIZE_LIMIT = 3_000_000  # ast-grep never calls a smaller file too large
 _ENCODINGS = {"UTF-16", "UTF-32", "not valid UTF-8"}
+_READ_SECONDS = 2.0  # then stop looking for skipped files ast-grep only counted
 
 
 def _why_skipped(file_path: str) -> tuple[bool, str | None]:
@@ -166,9 +168,9 @@ def _why_skipped(file_path: str) -> tuple[bool, str | None]:
 
 def _read_order(file_path: str) -> int:
     try:
-        return 2 if os.stat(file_path).st_size else 1
+        return 2 if os.stat(file_path).st_size else 0
     except OSError:
-        return 0
+        return 1
 
 
 def _parses(file_path: str, languages: set[str]) -> bool:
@@ -176,7 +178,9 @@ def _parses(file_path: str, languages: set[str]) -> bool:
     from tensor_grep.cli.ast_scan import _AST_GREP_LANGUAGE_SUFFIXES
 
     suffix = Path(file_path).suffix
-    return any(suffix in _AST_GREP_LANGUAGE_SUFFIXES.get(name, ()) for name in languages)
+    return any(
+        suffix in _AST_GREP_LANGUAGE_SUFFIXES.get(name, ()) for name in languages - {"markdown"}
+    )
 
 
 def disclose_unsearched_sources(
@@ -206,10 +210,17 @@ def disclose_unsearched_sources(
     roots = [os.path.normcase(os.path.abspath(path)) for path in named_paths]
     counted: Counter[str] = Counter()
 
+    asked_for = {os.path.abspath(path) for path in named_paths if os.path.isfile(path)}
+
+    def report_file(kind: str, path: str) -> None:
+        # Another language's file was never going to be searched, unless the user named it.
+        if os.path.abspath(path) in asked_for or _ast_grep_language_applies(languages, path):
+            found.setdefault(kind, set()).add(path)
+
     def check(path: str) -> tuple[bool, str | None]:
         explained, kind = _why_skipped(path) if wrapper else (False, _wide_encoding(path))
         if kind:
-            found.setdefault(kind, set()).add(path)
+            report_file(kind, path)
         return explained, kind
 
     def explains(path: str, why: str | None) -> bool:
@@ -222,14 +233,16 @@ def disclose_unsearched_sources(
         try:
             size = os.stat(path).st_size
         except OSError:
-            found.setdefault(_UNCHECKED, set()).add(path)
+            report_file(_UNCHECKED, path)
             return False
+        if why == "error":  # the pattern does not parse in this file's language
+            return True
         if size == 0 or why == "emptyFile":
             return size == 0 and why in (None, "emptyFile")
         if why == "fileTooLarge":
             if size <= _AST_GREP_SIZE_LIMIT:
                 return False
-            found.setdefault("too large", set()).add(path)
+            report_file("too large", path)
             return True
         if why not in (None, "invalidUtf8", "ioError", "permissionDenied"):
             return False
@@ -257,21 +270,33 @@ def disclose_unsearched_sources(
         remaining = report.skipped
         for path, why in report.reasons:
             remaining -= explains(path, why)
+        stopped = False
         if remaining > 0 and not report.reasons:  # a named skip leaves nothing to look for
-            # Names that are gone first, then empty files: neither costs a read.
-            for path in sorted(report.files, key=_read_order):
-                if remaining <= 0:
+            # Empty files first, then names that are gone: neither costs a read.
+            ordered = sorted(report.files, key=_read_order)
+            deadline = time.monotonic() + _READ_SECONDS
+            for path in ordered:
+                stopped = time.monotonic() > deadline
+                if remaining <= 0 or stopped:
                     break
                 remaining -= explains(path, None)
         if remaining > 0:
-            notes.append(
-                f"ast-grep skipped {remaining} file(s) for a reason tg could not find "
+            unexplained = (
+                f"{remaining} skipped file(s), not all named: tg stopped looking for them"
+                if stopped
+                else f"ast-grep skipped {remaining} file(s) for a reason tg could not find "
                 "(for example, too large)"
             )
+            # Without a language ast-grep also counts files the pattern simply does not fit.
+            if config.lang:
+                notes.append(unexplained)
+            else:
+                result.skipped_files_note = unexplained
         missing = report.missing - sum(
             os.path.isfile(path) and not _parses(path, languages) for path in report.unlisted
         )
-        if missing > 0:
+        # Without a language, ast-grep counts files it has no parser for and does not name them.
+        if config.lang and missing > 0:
             notes.append(
                 f"ast-grep scanned {missing} file(s) that it did not name, so they were not checked"
             )

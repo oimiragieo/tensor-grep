@@ -637,3 +637,155 @@ def test_real_ast_grep_any_name_with_a_line_break_is_reported(tmp_path, capsys, 
     monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
 
     _assert_not_trusted(*_run(capsys, monkeypatch, tmp_path, strictness="smart"))
+
+
+def _complete(payload: dict) -> None:
+    assert not payload.get("result_incomplete"), payload.get("incomplete_reason")
+
+
+def test_without_a_language_unnamed_files_are_not_missing(tmp_path, capsys, monkeypatch):
+    _files(tmp_path, app=b"x = 1\n")
+    _ast_grep(monkeypatch, ["app.py"], unlisted=3)
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, lang=None)
+
+    assert code == 1
+    _complete(payload)
+
+
+def test_without_a_language_an_unexplained_skip_is_only_a_note(tmp_path, capsys, monkeypatch):
+    _files(tmp_path, app=b"x = 1\n")
+    _ast_grep(monkeypatch, ["app.py"], skipped=1)
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, lang=None)
+
+    assert code == 1
+    _complete(payload)
+    assert "skipped 1 file(s) for a reason tg could not find" in payload["skipped_files_note"]
+
+
+def test_a_pattern_that_does_not_parse_explains_the_skip(tmp_path, capsys, monkeypatch):
+    (tmp_path / "web.js").write_bytes(b"function a() {}\n")
+    counts = "sg: summary|file: scannedFileCount=1,skippedFileCount=1\n"
+    _ast_grep(monkeypatch, [], trace=f"sg: entity|file|web.js: skipped=error\n{counts}")
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, lang=None)
+
+    assert code == 1
+    _complete(payload)
+    assert "skipped_files_note" not in payload
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["in-a-folder", "named"])
+def test_another_language_is_reported_only_when_named(tmp_path, capsys, monkeypatch, named):
+    (tmp_path / "wide.js").write_bytes(_U16)
+    counts = "sg: summary|file: scannedFileCount=1,skippedFileCount=1\n"
+    _ast_grep(monkeypatch, [], trace=f"sg: entity|file|wide.js: skipped=invalidUtf8\n{counts}")
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, "wide.js" if named else ".")
+
+    assert code == (2 if named else 1)
+    assert ("wide.js" in json.dumps(payload)) is named
+    assert "skipped_files_note" not in payload
+
+
+@pytest.mark.parametrize("lang", ["python", None])
+def test_reading_stops_after_the_time_limit(tmp_path, capsys, monkeypatch, lang):
+    from tensor_grep.cli import marked_text
+
+    _files(tmp_path, wide=_U16)
+    _ast_grep(monkeypatch, ["wide.py"], skipped=1)
+    monkeypatch.setattr(marked_text, "_READ_SECONDS", -1.0)
+    read = _reads(monkeypatch)
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, lang=lang)
+
+    assert read == []
+    said = payload["incomplete_reason"] if lang else payload["skipped_files_note"]
+    assert "1 skipped file(s), not all named" in said
+    assert code == (2 if lang else 1)
+
+
+def test_empty_files_are_read_before_missing_ones(tmp_path):
+    from tensor_grep.cli.marked_text import _read_order
+
+    _files(tmp_path, empty=b"", full=b"x")
+    names = [str(tmp_path / name) for name in ("full.py", "gone.py", "empty.py")]
+
+    assert [Path(name).name for name in sorted(names, key=_read_order)] == [
+        "empty.py",
+        "gone.py",
+        "full.py",
+    ]
+
+
+def test_markdown_is_never_a_missing_file():
+    from tensor_grep.cli.marked_text import _parses
+
+    assert not _parses("README.md", {"python", "markdown"})
+
+
+_MIXED = {
+    "app.py": b"def hidden_fn():\n    return 1\n",
+    "web.js": b"function a() { return 1 }\n",
+    "web.ts": b"export function b(): number { return 1 }\n",
+    "README.md": b"# Title\n",
+    "Makefile": b"all:\n\techo\n",
+    "LICENSE": b"text\n",
+    "empty.py": b"",
+    "empty.txt": b"",
+}
+
+
+@_NO_AST_GREP
+@pytest.mark.parametrize("command", [["run"], ["search", "--ast"]], ids=["run", "search"])
+@pytest.mark.parametrize("pattern", ["def hidden_fn(): $$$B", "hashlib.md5($A)"])
+@pytest.mark.parametrize("project", ["mixed", "docs"])
+def test_real_ast_grep_ordinary_project_without_a_language_has_no_warning(
+    tmp_path, monkeypatch, project, pattern, command
+):
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    if project == "mixed":
+        for name, data in _MIXED.items():
+            (tmp_path / name).write_bytes(data)
+        root = tmp_path
+    else:
+        root = Path(__file__).resolve().parents[2] / "docs"
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+
+    result = CliRunner().invoke(app, [*command, "--json", pattern, "."])
+
+    assert result.exit_code in (0, 1), result.output
+    _complete(json.loads(result.stdout))
+    assert "incomplete" not in result.stderr  # the matches themselves may say it
+
+
+@_NO_AST_GREP
+@pytest.mark.parametrize("command", [["run"], ["search", "--ast"]], ids=["run", "search"])
+@pytest.mark.parametrize(("lang", "wide"), [((), "wide.py"), (("--lang", "python"), "wide.js")])
+def test_real_ast_grep_reports_only_files_it_would_have_searched(
+    tmp_path, monkeypatch, command, lang, wide
+):
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    for name, data in _MIXED.items():
+        (tmp_path / name).write_bytes(data)
+    (tmp_path / wide).write_bytes(_U16)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+
+    result = CliRunner().invoke(app, [*command, *lang, "--json", "hashlib.md5($A)", "."])
+
+    payload = json.loads(result.stdout)
+    if wide == "wide.py":
+        assert result.exit_code == 2, result.output
+        assert "wide.py" in payload["incomplete_reason"]
+    else:
+        assert result.exit_code == 1, result.output
+        _complete(payload)
