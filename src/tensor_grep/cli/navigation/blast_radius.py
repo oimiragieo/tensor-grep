@@ -517,12 +517,11 @@ def build_symbol_blast_radius_from_map(
     payload["import_graph_consumer_count"] = len(import_graph_consumers)
     payload["files"] = radius_files
     payload["affected_files"] = list(radius_files)
-    evidence_score = sum(min(10, max(0, int(item.get("score", 0)))) for item in ranked_files)
-    evidence_score += len(direct_callers) + len(related_tests)
-    evidence_denominator = max(
-        1, (10 * len(ranked_files)) + len(direct_callers) + len(related_tests)
-    )
-    payload["blast_radius_score"] = round(min(1.0, evidence_score / evidence_denominator), 3)
+    # Only counts that grow with the graph: an average of per-file evidence fell with each weak
+    # dependent, so a wider change read as a safer one.
+    dependents = len(direct_callers) + len({*radius_files, *related_tests})
+    # 0.4: a lone definition stays above the 0.7 "critical" line, as before.
+    payload["blast_radius_score"] = round(dependents / (dependents + 0.4), 3)
     payload["file_matches"] = ranked_files
     payload["file_summaries"] = _repo_map._file_summaries(repo_map.get("symbols", []), radius_files)
     payload["tests"] = related_tests
