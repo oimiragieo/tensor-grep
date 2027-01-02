@@ -804,18 +804,18 @@ impl AstBackend {
             })
             .collect();
         let mut unparsed = Vec::new();
-        let prepared_files = UnparsedFiles::split(planned_results, &mut unparsed)?
-            .into_iter()
-            .map(Some)
-            .collect();
+        let planned = UnparsedFiles::split(planned_results, &mut unparsed)?;
         UnparsedFiles::refuse_apply(&UnparsedFiles::from_paths(unparsed))?;
+        // One entry per result below: files without a match are no longer among them.
+        let planned_files: Vec<PathBuf> = planned.iter().map(|item| item.file.clone()).collect();
+        let prepared_files = planned.into_iter().map(Some).collect();
 
         #[cfg(test)]
         invoke_before_rewrite_apply_hook();
         let validated_files = validate_prepared_rewrite_files(prepared_files)?;
         let file_results = write_prepared_rewrite_files(validated_files);
         let (mut valid_edits, mut rejected_overlaps) =
-            collect_per_file_rewrite_outcomes(&files, file_results, &mut Vec::new())?;
+            collect_per_file_rewrite_outcomes(&planned_files, file_results, &mut Vec::new())?;
         sort_rewrite_edits(&mut valid_edits);
         sort_overlap_rejections(&mut rejected_overlaps);
         assign_edit_ids(&mut valid_edits);

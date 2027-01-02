@@ -200,6 +200,40 @@ fn a_rollback_policy_restores_the_files_of_an_apply_that_fails_part_way() {
     assert!(message.contains("Rolled back"), "{payload}");
 }
 
+/// The report names the file that was written, not a neighbour the pattern does not match.
+#[test]
+fn an_apply_that_fails_part_way_names_the_files_it_wrote() {
+    let dir = tempdir().unwrap();
+    let locked = dir.path().join("locked").join("b.py");
+    fs::create_dir(locked.parent().unwrap()).unwrap();
+    fs::write(dir.path().join("0.py"), "other(0)\n").unwrap();
+    fs::write(dir.path().join("a.py"), "foo(1)\n").unwrap();
+    fs::write(&locked, "foo(2)\n").unwrap();
+    let held = refuse_writes(&locked);
+    let args = [
+        "run", "--lang", "python", "--apply", "-p", "foo($A)", "-r", "bar($A)", ".",
+    ];
+    let (code, stdout, stderr) = tg(false, dir.path(), &args);
+    drop(held);
+
+    let report = format!("{stdout}{stderr}");
+    let (written, failed) = report
+        .split_once("files_written:")
+        .and_then(|(_, rest)| rest.split_once("files_failed:"))
+        .unwrap_or_else(|| panic!("{code:?}: {report}"));
+    assert_ne!(code, Some(0), "{report}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.py")).unwrap(),
+        "bar(1)\n"
+    );
+    assert!(written.contains("a.py"), "{report}");
+    assert!(!written.contains("0.py"), "{report}");
+    assert!(
+        failed.contains("b.py") && !failed.contains("a.py"),
+        "{report}"
+    );
+}
+
 /// Without `--lang` a single `.ts` file is read as TypeScript: the comment is not an edit.
 #[test]
 fn a_policy_apply_reads_a_typescript_file_as_typescript() {
