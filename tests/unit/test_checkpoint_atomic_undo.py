@@ -976,7 +976,7 @@ def test_filesystem_checkpoint_create_and_undo_succeed_when_all_dirs_readable(
     extra.write_text("extra\n", encoding="utf-8")
 
     undone = checkpoint_store.undo_checkpoint(created.checkpoint_id, str(root))
-    assert undone.restored_files == 2
+    assert undone.restored_files == 1  # sub/b.py is unchanged
     assert undone.removed_paths == 1
     assert (root / "a.py").read_text(encoding="utf-8") == "a-original\n"
     assert (root / "sub" / "b.py").read_text(encoding="utf-8") == "b-original\n"

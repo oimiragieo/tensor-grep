@@ -61,6 +61,7 @@ def test_a_refused_undo_removes_the_folders_it_made(project, monkeypatch, remova
     deep.write_text("old = 1\n", encoding="utf-8")
     checkpoint_id = checkpoint_store.create_checkpoint(str(root)).checkpoint_id
     shutil.rmtree(root / "a")
+    (root / "b.py").write_text("edited = 3\n", encoding="utf-8")
     (root / "empty").mkdir()  # the user's own
     before = sorted(root.rglob("*"))
     publish = checkpoint_store.publish_restored_file
@@ -79,7 +80,8 @@ def test_a_refused_undo_removes_the_folders_it_made(project, monkeypatch, remova
 
         monkeypatch.setattr(checkpoint_undo_io, "rmdir_confined", refuse)
     assert "Access is denied" in _refused_undo(root, checkpoint_id)
-    assert (sorted(root.rglob("*")) == before) is removable
+    left = [p for p in sorted(root.rglob("*")) if "saved" not in p.parts]  # the copies stay
+    assert (left == before) is removable
 
 
 @pytest.fixture
