@@ -135,3 +135,29 @@ def test_find_names_a_skipped_source_folder(tmp_path, files, named):
     assert ("skips these folders by name" in result.output) is named
     if named:
         assert result.exit_code == 2, result.output
+
+
+_GLOB_TREE = ("a.log", "b.txt", "gen/s.py", "gen/a/t.py", "logs/c.log")
+
+
+# Expected lists are what `rg -l needle <globs>` prints for the same tree.
+@pytest.mark.parametrize(
+    ("globs", "expected"),
+    [
+        (["*.log"], ["a.log", "logs/c.log"]),
+        (["gen/**"], []),
+        (["gen"], []),
+        (["gen/"], []),
+        (["*"], ["a.log", "b.txt", "gen/a/t.py", "gen/s.py", "logs/c.log"]),
+        (["!gen"], ["b.txt"]),
+        (["!gen", "*.py"], []),
+        (["!logs", "*.log"], ["a.log"]),
+        (["gen", "*.py"], ["gen/a/t.py", "gen/s.py"]),
+    ],
+)
+def test_globs_override_ignore_files_as_rg_does(tmp_path, globs, expected):
+    _write(tmp_path, *_GLOB_TREE)
+    (tmp_path / ".gitignore").write_text("", encoding="utf-8")
+    (tmp_path / ".ignore").write_text("*.log\ngen/\n", encoding="utf-8")
+
+    assert [name for name in _walk(tmp_path, glob=globs) if not name.startswith(".")] == expected
