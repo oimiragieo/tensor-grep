@@ -617,6 +617,8 @@ def _python_imports_with_lines(path: Path) -> list[dict[str, Any]]:
                     "module": node.module,
                     "line": int(node.lineno),
                     "level": int(node.level or 0),
+                    # Any of these may be a submodule: `from app import core`.
+                    "names": [alias.name for alias in node.names if alias.name != "*"],
                 })
             elif node.level:
                 # `from . import x` / `from .. import x` -- no dotted module text, only
@@ -627,6 +629,8 @@ def _python_imports_with_lines(path: Path) -> list[dict[str, Any]]:
                         "module": alias.name,
                         "line": int(node.lineno),
                         "level": int(node.level),
+                        # The name may be no module, and the package is imported either way.
+                        "from_package": True,
                     })
         elif isinstance(node, ast.Call):
             dynamic_entry = _python_dynamic_import_entry_for_call(node)

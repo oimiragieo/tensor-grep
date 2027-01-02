@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from typing import Any
 
 from tensor_grep.cli import repo_map as _repo_map
@@ -10,6 +11,16 @@ from tensor_grep.cli import repo_map_graph as _repo_map_graph
 from tensor_grep.cli.repo_map_cache import request_graph_memo
 from tensor_grep.cli.repo_map_lang_js import _js_ts_has_unresolved_relative_import
 from tensor_grep.cli.symbols_cache import collect_content_receipts
+
+_BARE_RELATIVE_IMPORT_RE = re.compile(rb"\bfrom\s*\.[.\s]*import\b")
+
+
+def _may_import_its_own_package(path: str) -> bool:
+    """Whether the text holds `from . import` (any number of dots); the confirm step decides."""
+    try:
+        return _BARE_RELATIVE_IMPORT_RE.search(_repo_map._read_source_cached(path)) is not None
+    except OSError:
+        return True  # the confirm step reports an unreadable file
 
 
 def _infer_project_root(file_path: _repo_map.Path) -> _repo_map.Path:
@@ -69,6 +80,7 @@ def _resolve_raw_import_entry(
             dynamic_unresolved,
             int(entry.get("level", 0) or 0),
             names_key,
+            bool(entry.get("from_package")),
             str(repo_root) if repo_root is not None else None,
             language_id,
         )
@@ -141,9 +153,17 @@ def _resolve_raw_import_entry(
                 level=level,
                 imported_names=entry.get("names") or (),
             )
-            if target is not None and _repo_map._is_file_with_receipt(target):
+            if (
+                target is not None
+                and str(target) != resolved  # the package itself: keep how it was found
+                and _repo_map._is_file_with_receipt(target)
+            ):
                 resolved = str(target)
                 provenance = ["relative"] if level > 0 else ["package-relative"]
+        if resolved is None and entry.get("from_package"):
+            package = _repo_map._python_relative_base_dir(importer_path, level) / "__init__.py"
+            if _repo_map._is_file_with_receipt(package):
+                resolved = str(_repo_map._resolved_input_path(package))
         external = resolved is None
         if resolved is not None:
             # #152 fix: report the specific "sys-path-insert" provenance when this candidate was
@@ -592,6 +612,18 @@ def build_file_importers_from_map(
             for current in files
         }
         prefiltered += sorted(named.difference(prefiltered))
+
+    if resolved_file.name == "__init__.py":
+        # `from . import name` does not spell the package, so the prefilter cannot see it.
+        prefiltered += sorted(
+            current
+            for current in all_files
+            if current.endswith(".py")
+            and current != target_file
+            and current not in prefiltered
+            and _repo_map.Path(current).is_relative_to(resolved_file.parent)
+            and _may_import_its_own_package(current)
+        )
 
     ceiling_hit = len(prefiltered) > _repo_map.CALLER_SCAN_FILE_CEILING
     bounded_candidates = prefiltered[: _repo_map.CALLER_SCAN_FILE_CEILING]
