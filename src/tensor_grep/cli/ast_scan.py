@@ -621,6 +621,7 @@ def _apply_ruleset_baseline(
                 "file": public_occurrence_file,
                 "line": occurrence_line,
                 "status": occurrence_status,
+                **{k: v for k, v in occurrence.items() if k == "sarif_matches"},
             })
         if not raw_occurrences and any(
             _suppression_entry_matches(
@@ -648,6 +649,7 @@ def _apply_ruleset_baseline(
                 finding["status"] = base_status
         if occurrence_rows and (
             suppressions_path is not None
+            or "sarif_matches" in occurrence_rows[0]
             or finding_suppressed_occurrences > 0
             or finding_inline_occurrences > 0
         ):
@@ -853,6 +855,7 @@ def _run_ast_scan_payload(
     max_evidence_snippets_per_file: int = 1,
     max_evidence_snippet_chars: int = 120,
     deadline_monotonic: float | None = None,
+    include_sarif_matches: bool = False,
 ) -> dict[str, object]:
     from tensor_grep.backends.ast_backend import normalize_ast_language
     from tensor_grep.cli.ast_workflow_rules import _stamp_ast_scan_incompleteness
@@ -1027,18 +1030,10 @@ def _run_ast_scan_payload(
                 include_snippets=include_evidence_snippets,
                 source_path_map=source_path_map,
             ),
-            "_raw_occurrences": sorted({
-                (cast(str, occurrence["file"]), cast(int, occurrence["line"]))
-                for occurrence in rule_occurrences
-            }),
+            "_raw_occurrences": _ast_scan_paths.group_occurrences(
+                rule_occurrences, include_sarif_matches=include_sarif_matches
+            ),
         })
-        if findings[-1]["_raw_occurrences"]:
-            findings[-1]["_raw_occurrences"] = [
-                {"file": file_path, "line": line_number}
-                for file_path, line_number in cast(
-                    list[tuple[str, int]], findings[-1]["_raw_occurrences"]
-                )
-            ]
 
     def _candidate_files_for_filtered_scan() -> list[str]:
         nonlocal scanner, resolved_candidate_files
@@ -1113,7 +1108,9 @@ def _run_ast_scan_payload(
         for match in result.matches:
             if match.file:
                 match_counts_by_file[match.file] = match_counts_by_file.get(match.file, 0) + 1
-                rule_occurrences.append({"file": match.file, "line": match.line_number})
+                rule_occurrences.append(
+                    _ast_scan_paths.occurrence(match.file, match.line_number, match)
+                )
                 if (
                     include_evidence_snippets
                     and len(snippets_by_file.get(match.file, [])) < max_evidence_snippets_per_file
@@ -1180,10 +1177,9 @@ def _run_ast_scan_payload(
                             resolved_match_counts_by_file[match.file] = (
                                 resolved_match_counts_by_file.get(match.file, 0) + 1
                             )
-                            resolved_rule_occurrences.append({
-                                "file": match.file,
-                                "line": match.line_number,
-                            })
+                            resolved_rule_occurrences.append(
+                                _ast_scan_paths.occurrence(match.file, match.line_number, match)
+                            )
                             if (
                                 include_evidence_snippets
                                 and len(resolved_snippets_by_file.get(match.file, []))
@@ -1230,10 +1226,11 @@ def _run_ast_scan_payload(
                             + result.total_matches
                         )
                         for match in result.matches:
-                            resolved_rule_occurrences.append({
-                                "file": match.file or current_file,
-                                "line": match.line_number,
-                            })
+                            resolved_rule_occurrences.append(
+                                _ast_scan_paths.occurrence(
+                                    match.file or current_file, match.line_number, match
+                                )
+                            )
                         if include_evidence_snippets:
                             file_snippets = resolved_snippets_by_file.setdefault(current_file, [])
                             for match in result.matches:
@@ -1319,10 +1316,11 @@ def _run_ast_scan_payload(
                 regex_match_counts_by_file[current_file] = (
                     regex_match_counts_by_file.get(current_file, 0) + match_count
                 )
-                regex_rule_occurrences.append({
-                    "file": current_file,
-                    "line": line_number,
-                })
+                regex_rule_occurrences.extend(
+                    _ast_scan_paths.occurrence(current_file, line_number, m, m.start() + 1)
+                    | {"text": line_text}
+                    for m in line_matches
+                )
                 if include_evidence_snippets:
                     file_snippets = regex_snippets_by_file.setdefault(current_file, [])
                     for regex_match in line_matches:

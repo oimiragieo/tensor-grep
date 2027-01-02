@@ -271,7 +271,9 @@ def test_the_fingerprint_becomes_a_partial_fingerprint() -> None:
     # This is what lets a consumer recognise the SAME finding across runs -- the SARIF-native
     # equivalent of the baseline/suppression fingerprint file tg already writes.
     result = _render()["runs"][0]["results"][0]
-    assert result["partialFingerprints"][FINGERPRINT_KEY] == "a" * 64
+    # Per result; the rule-level fingerprint (baseline files) travels in `properties`.
+    assert len(result["partialFingerprints"][FINGERPRINT_KEY]) == 64
+    assert result["properties"]["tensorGrepFingerprint"] == "a" * 64
 
 
 def test_a_finding_without_a_fingerprint_carries_no_fingerprint_key() -> None:
