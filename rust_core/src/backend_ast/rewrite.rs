@@ -453,6 +453,36 @@ pub(super) fn verify_rewrite_edits(edits: &[RewriteEdit]) -> Result<VerifyResult
     })
 }
 
+/// The file as `git apply` reads it: relative to the current folder, without `.`, with `/`.
+/// A file outside the current folder keeps its full name, which `git apply` refuses.
+fn diff_header_path(file: &Path) -> String {
+    let below_current_dir = file
+        .is_absolute()
+        .then(std::env::current_dir)
+        .and_then(|cwd| {
+            let cwd = cwd.ok()?;
+            if let Ok(rest) = file.strip_prefix(&cwd) {
+                return Some(rest.to_path_buf());
+            }
+            // The same folder can be spelled two ways (letter case, short names).
+            let (file, cwd) = (file.canonicalize().ok()?, cwd.canonicalize().ok()?);
+            file.strip_prefix(cwd).ok().map(Path::to_path_buf)
+        });
+    let shown: PathBuf = below_current_dir
+        .as_deref()
+        .unwrap_or(file)
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir))
+        .collect();
+    let shown = shown.display().to_string();
+    // A backslash is an ordinary name character outside Windows.
+    if cfg!(windows) {
+        shown.replace('\\', "/")
+    } else {
+        shown
+    }
+}
+
 pub(super) fn generate_diff_for_edits(edits: &[RewriteEdit]) -> Result<String> {
     let mut output = String::new();
     for (file, file_edits) in group_edits_by_file(edits) {
@@ -463,7 +493,7 @@ pub(super) fn generate_diff_for_edits(edits: &[RewriteEdit]) -> Result<String> {
         let orig_lines = split_diff_lines(&original);
         let new_lines = split_diff_lines(&rewritten);
 
-        let display_path = file.display();
+        let display_path = diff_header_path(file);
         output.push_str(&format!("--- a/{display_path}\n"));
         output.push_str(&format!("+++ b/{display_path}\n"));
         emit_unified_hunks(&orig_lines, &new_lines, 3, &mut output);
