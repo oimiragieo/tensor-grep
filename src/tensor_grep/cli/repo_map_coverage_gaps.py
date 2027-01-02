@@ -317,6 +317,9 @@ def _classify(
     return result
 
 
+_BARE_MARKS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)
+
+
 def _classify_uncached(
     files: list[Path],
     root: Path | None,
@@ -347,6 +350,8 @@ def _classify_uncached(
         language = spec.language_id
         try:
             size = _rm._file_size_with_receipt(current)
+            if size <= 4 and read_content_bytes(str(current)) in _BARE_MARKS:
+                continue  # a byte order mark and nothing else hides nothing
         except OSError:
             record("unreadable", language, current)
             continue
@@ -445,7 +450,7 @@ def _names_in_file(path: Path) -> tuple[int, frozenset[str] | None]:
         data = read_content_bytes(str(path))
     except OSError:
         return 0, None
-    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) and data not in _BARE_MARKS:
         return len(data), None  # its names cannot be read, so the folder counts as unchecked
     text = "" if b"\0" in data[:8192] else data.decode("utf-8", "replace")
     return len(data), frozenset(_NAME_RE.findall(text))

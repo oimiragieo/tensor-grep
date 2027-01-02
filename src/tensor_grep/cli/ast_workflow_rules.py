@@ -1243,8 +1243,10 @@ def _build_ast_run_search_payload(
 
 
 def _emit_ast_run_incomplete(reason: str | None) -> None:
+    from tensor_grep.cli.terminal_output import sanitize_terminal_controls
+
     detail = reason or "AST scan could not cover all requested paths"
-    print(f"tg: AST run incomplete: {detail}", file=sys.stderr)
+    print(f"tg: AST run incomplete: {sanitize_terminal_controls(detail)}", file=sys.stderr)
 
 
 def _emit_ast_run_search_results(
