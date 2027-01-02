@@ -525,9 +525,7 @@ def _source_citations(
             and 1 <= start <= end
         ):
             return [], 0
-        container = enrich_match_with_container(
-            path, start, parser_backed_only=True, containers_only=False
-        )
+        container = enrich_match_with_container(path, start, parser_backed_only=True, skip_kinds=())
         if not container or container["range"] != [start, end]:
             return [], 0
         return [{"path": str(path), "start_line": start, "end_line": end}], 0
@@ -536,7 +534,7 @@ def _source_citations(
     seen_ranges: set[tuple[str, int, int]] = set()
     for line in match_lines:
         container = enrich_match_with_container(
-            path, line, parser_backed_only=True, containers_only=False
+            path, line, parser_backed_only=True, skip_kinds=("module",)
         )
         start, end = container["range"] if container else (line, line)
         key = (str(path), start, end)

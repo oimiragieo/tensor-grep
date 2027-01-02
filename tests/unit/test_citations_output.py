@@ -54,6 +54,21 @@ def test_a_constant_is_cited_with_all_its_lines(tmp_path: Path) -> None:
     assert [(c["start_line"], c["end_line"]) for c in envelope["citations"]] == [(1, 3)]
 
 
+def test_a_line_in_a_rust_module_does_not_cite_the_whole_module(tmp_path: Path) -> None:
+    from tensor_grep.cli.citations import payload_citations
+
+    path = tmp_path / "lib.rs"
+    text = "mod inner {\n    use std::collections::HashMap;\n\n    fn f() {}\n}\n"
+    path.write_text(text, encoding="utf-8")
+    source = {"file": str(path), "name": "inner", "kind": "module"}
+    source |= {"start_line": 1, "end_line": 5}
+    source["line_map"] = [{"line": 2, "text": "    use std::collections::HashMap;"}]
+
+    envelope = payload_citations({"query": "HashMap", "sources": [source]}, tmp_path)
+
+    assert [(c["start_line"], c["end_line"]) for c in envelope["citations"]] == [(2, 2)]
+
+
 def test_adjacent_reverse_ranked_ranges_merge_without_losing_lines(tmp_path: Path) -> None:
     from tensor_grep.cli.citations import citation_envelope
 
