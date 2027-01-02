@@ -17,7 +17,7 @@ import os
 import re
 import sys
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -193,8 +193,9 @@ def _js_ts_candidate_files(base: Path) -> list[Path]:
                     candidates.append(Path(_resolved_path_str(str(source))))
                     break
     else:
+        # Appended, never substituted: `./user.service` is `user.service.ts`, not `user.ts`.
         candidates.extend(
-            Path(_resolved_path_str(str(normalized_base.with_suffix(suffix))))
+            Path(_resolved_path_str(f"{normalized_base}{suffix}"))
             for suffix in sorted(_self._JS_TS_SUFFIXES)
         )
         candidates.extend(
@@ -779,31 +780,62 @@ def _js_ts_import_update_target(
     return None
 
 
-def _js_ts_dynamic_import_hit(line: str) -> tuple[str, bool] | None:
-    """Detect a dynamic ``import(...)`` call or a ``require(...)`` call NOT already covered by
-    the assignment-anchored static regexes above (bare ``require("x");`` with no assignment,
-    ``require(...)``/``import(...)`` used as a sub-expression, or either call form given a
-    non-literal argument).
+_JS_NAME = r"[^\s{}*,;'\"()=]+"
+# One `import` / `export ... from` statement, over any number of lines. Every `\s*` is followed
+# by something it cannot match, so hostile input cannot make it backtrack for long.
+_JS_TS_STATEMENT_RE = re.compile(
+    rf"^[ \t]*(?:import\b\s*(?:type\s+)?(?:(?:{_JS_NAME}(?:\s*,)?\s*)?"
+    rf"(?:(?:\*\s*as\s+{_JS_NAME}|\{{[^{{}}]*\}})\s*)?from\s*)?"
+    rf"|export\b\s*(?:type\s*)?(?:\*(?:\s*as\s+{_JS_NAME})?|\{{[^{{}}]*\}})\s*from\s*)"
+    r"[\"'](?P<module>[^\"'\n]+)[\"']",
+    re.MULTILINE,
+)
+# Any one-line `... from "x"`, for what the shape above does not spell (a comment inside it).
+_JS_TS_ONE_LINE_RE = re.compile(
+    r"^[ \t]*(?:import|export)\s+(?=\S).*?from\s+[\"'](?P<module>[^\"'\n]+)[\"']", re.MULTILINE
+)
+_JS_TS_CALL_RE = re.compile(r"\b(?:import|require)\s*\(")
+_JS_TS_LITERAL_ARGUMENT_RE = re.compile(r"""\s*["']([^"'\n]+)["']\s*,?\s*\)""")
+_JS_TS_ASSIGNED_REQUIRE_RE = re.compile(
+    rf"[ \t]*(?:const|let|var)\s+(?:\{{[^}}]+\}}|{_JS_NAME})\s*=\s*require\s*\("
+)
 
-    Returns ``(module, dynamic_unresolved)`` -- ``module`` is ``""`` when the argument isn't a
-    static string literal (a variable, template literal, or expression), and
-    ``dynamic_unresolved`` is ``True`` in that case -- or ``None`` when neither call form is
-    present on this line.
 
-    #93 SUB-1 recall fix: this is ADDITIVE to the static regexes, never a replacement -- callers
-    only consult this after their own assignment-anchored match comes back empty, so a plain
-    ``const x = require("y")`` line is still reported exactly once (via the static path), not
-    twice. Known limitation (accepted, same "precision over guessing" posture as the rest of
-    this file's regex heuristics): a fully INDIRECT alias -- `const req = require; req("y");` --
-    is not traced; there is no literal `require(`/`import(` call shape on the second line for
-    this to match.
-    """
-    literal_match = re.search(r'\b(?:import|require)\s*\(\s*["\']([^"\']+)["\']\s*\)', line)
-    if literal_match:
-        return literal_match.group(1), False
-    if re.search(r"\b(?:import|require)\s*\(", line):
-        return "", True
-    return None
+def _js_ts_module_entries(text: str) -> list[dict[str, Any]]:
+    """Every module `text` names, with the line its statement or call starts on.
+
+    `text` has `\n` line ends. A call that is not `const x = require("y")` is `dynamic`, and
+    `dynamic_unresolved` when its argument is not one string literal; one call entry per line."""
+    newlines = [match.start() for match in re.finditer("\n", text)]
+
+    def _line(offset: int) -> int:
+        return bisect_left(newlines, offset) + 1
+
+    statements: dict[tuple[int, str], dict[str, Any]] = {}
+    for pattern in (_JS_TS_STATEMENT_RE, _JS_TS_ONE_LINE_RE):
+        for match in pattern.finditer(text):
+            line, module = _line(match.start()), match.group("module")
+            statements.setdefault((line, module), {"module": module, "line": line})
+
+    calls: dict[int, dict[str, Any]] = {}
+    for match in _JS_TS_CALL_RE.finditer(text):
+        line = _line(match.start())
+        if line in calls and not calls[line].get("dynamic_unresolved"):
+            continue
+        literal = _JS_TS_LITERAL_ARGUMENT_RE.match(text, match.end())
+        module = literal.group(1) if literal else ""
+        line_start = newlines[line - 2] + 1 if line > 1 else 0
+        if literal and _JS_TS_ASSIGNED_REQUIRE_RE.fullmatch(text, line_start, match.end()):
+            calls[line] = {"module": module, "line": line}
+        elif literal or line not in calls:
+            calls[line] = {
+                "module": module,
+                "line": line,
+                "dynamic": True,
+                "dynamic_unresolved": not literal,
+            }
+    # A stable sort keeps a line's statement ahead of its call.
+    return sorted([*statements.values(), *calls.values()], key=lambda entry: int(entry["line"]))
 
 
 _JS_TS_SYMBOL_KIND_BY_NODE_TYPE: dict[str, str] = {
@@ -1341,34 +1373,7 @@ def _js_ts_imports_with_lines(path: Path) -> list[dict[str, Any]]:
     except (OSError, UnicodeDecodeError):
         return []
 
-    entries: list[dict[str, Any]] = []
-    for line_number, line in enumerate(lines, start=1):
-        import_match = re.match(r'^\s*import\s+.*?from\s+["\']([^"\']+)["\']', line)
-        export_from_match = re.match(r'^\s*export\s+.*?from\s+["\']([^"\']+)["\']', line)
-        require_match = re.match(
-            r"^\s*(?:const|let|var)\s+(?:\{[^}]+\}|[A-Za-z_][A-Za-z0-9_]*)"
-            r'\s*=\s*require\(["\']([^"\']+)["\']\)',
-            line,
-        )
-        if import_match:
-            entries.append({"module": import_match.group(1), "line": line_number})
-        if export_from_match:
-            entries.append({"module": export_from_match.group(1), "line": line_number})
-        if require_match:
-            entries.append({"module": require_match.group(1), "line": line_number})
-        else:
-            # #93 SUB-1: `import("x")` call-form and a require(...) not shaped like the
-            # assignment-anchored regex above (bare, chained, or a sub-expression argument).
-            dynamic_hit = _js_ts_dynamic_import_hit(line)
-            if dynamic_hit is not None:
-                module, dynamic_unresolved = dynamic_hit
-                entries.append({
-                    "module": module,
-                    "line": line_number,
-                    "dynamic": True,
-                    "dynamic_unresolved": dynamic_unresolved,
-                })
-    return entries
+    return _js_ts_module_entries("\n".join(lines))
 
 
 def _js_ast_omitted_relative_lines(block: str) -> set[int]:

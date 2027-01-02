@@ -90,6 +90,13 @@ def _import_alias_candidates_cached(import_name: str) -> frozenset[str]:
     parts = [part for part in normalized.split(".") if part]
     candidates = {lowered, normalized}
     candidates.update(parts)
+    if "/" in lowered:
+        # A path's last segment as written: file names hold `-`, `.`, `@`, `[id]` and the like.
+        name = lowered.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        candidates.add(name)
+        stem, dot, suffix = name.rpartition(".")
+        if dot + suffix in _repo_map._JS_TS_SUFFIXES:
+            candidates.add(stem)
     # 32 names: longer than any real module path; a joined `use` group can hold thousands.
     for start in range(len(parts)):
         for end in range(start + 2, min(len(parts), start + 32) + 1):

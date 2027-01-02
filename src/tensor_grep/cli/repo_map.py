@@ -149,9 +149,6 @@ from tensor_grep.cli.repo_map_lang_js import (
     _js_ts_default_import_bindings as _js_ts_default_import_bindings,
 )
 from tensor_grep.cli.repo_map_lang_js import (
-    _js_ts_dynamic_import_hit as _js_ts_dynamic_import_hit,
-)
-from tensor_grep.cli.repo_map_lang_js import (
     _js_ts_file_imports_symbol_from_definition as _js_ts_file_imports_symbol_from_definition,
 )
 from tensor_grep.cli.repo_map_lang_js import (
