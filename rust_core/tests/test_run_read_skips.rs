@@ -70,8 +70,8 @@ fn a_hard_linked_file_is_searched_but_never_rewritten() {
             fs::read_to_string(dir.path().join("second_name.py")).unwrap(),
             "foo(2)\n"
         );
-        // A rewrite of a folder may already have written the ordinary file beside it.
-        fs::write(src.join("a.py"), "foo(1)\n").unwrap();
+        // Nothing is written, the ordinary file beside it neither.
+        assert_eq!(fs::read_to_string(src.join("a.py")).unwrap(), "foo(1)\n");
     }
 }
 
