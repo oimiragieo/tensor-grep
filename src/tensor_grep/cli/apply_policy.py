@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -351,7 +352,8 @@ def load_apply_policy(
             try:
                 _parse_policy_command(command)
             except ValueError as exc:
-                raise _policy_validation_error({"field": key, "message": str(exc)}) from None
+                message = f"cannot be split into arguments: {exc}"
+                raise _policy_validation_error({"field": key, "message": message}) from None
 
     on_failure = payload.get("on_failure")
     if not isinstance(on_failure, str) or on_failure not in _FAILURE_ACTIONS:
@@ -522,11 +524,21 @@ def _command_line(argv: list[str], inserted: str | None) -> str:
 
 
 def _changes_in_ansi(name: str) -> bool:
-    """Whether the Windows ANSI code page turns part of ``name`` into a quote or a backslash."""
-    if os.name != "nt":
+    """Whether the system ANSI code page, or 1252, turns a non-ASCII character of ``name`` into an
+    ASCII character that is not a letter, a digit or ``?``."""
+    if sys.platform != "win32":
         return False
-    ansi = name.encode("mbcs", "replace").decode("mbcs", "replace")
-    return any(ansi.count(mark) > name.count(mark) for mark in '"\\')
+    for character in name:
+        if character.isascii():
+            continue
+        # One character at a time, so a double-byte code page's second byte is never counted.
+        for form in (
+            character.encode("mbcs", "replace"),
+            codecs.code_page_encode(1252, character, "replace")[0],
+        ):
+            if len(form) == 1 and form.isascii() and not (form.isalnum() or form == b"?"):
+                return True
+    return False
 
 
 def _base_name(argument: str) -> str:
@@ -543,6 +555,18 @@ def _runs_its_arguments(argument: str) -> bool:
     )
 
 
+def _reading_module(argv: list[str]) -> str | None:
+    """MODULE of a ``python -m MODULE`` command, when it is one that only reads files."""
+    if (
+        len(argv) > 2
+        and argv[1] == "-m"
+        and argv[2] in _READING_MODULES
+        and _PYTHON.fullmatch(_base_name(argv[0]))
+    ):
+        return argv[2]
+    return None
+
+
 def _needs_plain_name(argv: list[str]) -> bool:
     """For this split command, may the file name be anything (False) or only plain (True)?
 
@@ -550,14 +574,7 @@ def _needs_plain_name(argv: list[str]) -> bool:
     ``eval`` and no program that runs its arguments.
     """
     options = ("-", "/") if os.name == "nt" else ("-",)
-    module_flag = 0
-    if (
-        argv[1:2] == ["-m"]
-        and len(argv) > 2
-        and argv[2] in _READING_MODULES
-        and _PYTHON.fullmatch(_base_name(argv[0]))
-    ):
-        module_flag = 1
+    module_flag = 1 if _reading_module(argv) else 0
     plain_only = False
     for index, argument in enumerate(argv):
         if _FILE_PLACEHOLDER.search(argument) and (
@@ -595,7 +612,9 @@ def _policy_file_arg(path_value: object, *, working_root: Path) -> str | None:
         return str(resolved)
     # The name goes to a program as an argument, where a leading `-` reads as an option and `@`
     # as a file of options. Anything that does not start like a word is passed as ./name.
-    return relative if re.match(r"[\w.]", relative) else f"./{relative}"
+    # On Windows only an ASCII start counts: another may change in the ANSI code page.
+    word = re.match(r"[\w.]", relative, re.ASCII if os.name == "nt" else 0)
+    return relative if word else f"./{relative}"
 
 
 def _edited_file_args(
@@ -848,9 +867,13 @@ def _run_policy_command(
         # A name, or a relative path, must not be answered from the current folder either.
         here = Path.cwd()
         if not program_filter(cwd)(str(resolved_path)) or (
-            here != Path.home() and _path_is_under(resolved_path.parent, here)
+            # expanduser, not Path.home(): with no home directory that raises, after the apply.
+            here != Path(os.path.expanduser("~")) and _path_is_under(resolved_path.parent, here)
         ):
-            refusal = f"refusing {resolved_path}, found in the current folder or the project."
+            refusal = (
+                f"refusing {resolved_path}, found in the current folder or the project; to run a "
+                "program outside the project, give its full path."
+            )
     if refusal is not None:
         return _command_result(
             passed=False, detail=f"{name} command executable {argv[0]!r}: {refusal}"
@@ -863,8 +886,8 @@ def _run_policy_command(
             return _command_result(
                 passed=False,
                 detail=(
-                    f"{name} command not run: in the Windows ANSI code page the file name "
-                    f"{inserted!r} holds a quote or a backslash; rename it."
+                    f"{name} command not run: the Windows ANSI code page turns a character of "
+                    f"the file name {inserted!r} into a space or punctuation; rename it."
                 ),
             )
         if not _PLAIN_NAME.fullmatch(inserted) and _needs_plain_name(template):
@@ -891,6 +914,12 @@ def _run_policy_command(
     if os.name == "nt" and inserted is not None and not _PLAIN_NAME.fullmatch(inserted):
         command_line = _command_line(argv, inserted)
 
+    # A wrapper the command starts must not take its helpers from the project folder.
+    env = {**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"}
+    # Nor may `python -m` import a checker from it (3.11+). pytest needs the project importable.
+    if _reading_module(template) not in (None, "pytest"):
+        env["PYTHONSAFEPATH"] = "1"
+
     # The runner takes its cleanup slice, min(2s, budget / 5), out of the budget it is given;
     # add it back so the command still gets the whole configured timeout.
     try:
@@ -898,8 +927,7 @@ def _run_policy_command(
             command_line,  # type: ignore[arg-type]  # Popen takes a Windows command line
             timeout=timeout + min(2.0, timeout / 4),
             cwd=str(cwd),
-            # A wrapper the command starts must not take its helpers from the project folder.
-            env={**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"},
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
     except subprocess.TimeoutExpired:
