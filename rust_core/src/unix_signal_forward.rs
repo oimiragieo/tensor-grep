@@ -1,16 +1,19 @@
-//! Pass Ctrl-C and the other ending signals on to a child in its own process group, so that the
-//! child can clean up and does not outlive `tg`.
+//! Pass ending signals on to the Python child, so that it can clean up and does not outlive `tg`.
 //!
-//! The terminal signals only `tg`'s group. The handler records and forwards; `tg` dies of the
-//! signal once the child has been waited for.
+//! The handler records and forwards; `tg` dies of the signal once the child has been waited for.
+//! Python turns `SIGTERM` and `SIGHUP` into an exception in `tensor_grep/__main__.py`.
 
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
-const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP];
+/// For a child in its own process group, which the terminal's signals do not reach.
+const GROUP_SIGNALS: &[libc::c_int] = &[libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP];
+/// For a child in `tg`'s group: the terminal signals it directly, so only forward what no
+/// terminal sends.
+const SHARED_GROUP_SIGNALS: &[libc::c_int] = &[libc::SIGTERM];
 /// Two polite requests, because an interrupted undo first puts its files back.
 const KILL_AT: usize = 3;
 
-static GROUP: AtomicI32 = AtomicI32::new(0); // 0 = nobody is waiting
+static TARGET: AtomicI32 = AtomicI32::new(0); // for kill(2); 0 = nobody is waiting
 static SEEN: AtomicI32 = AtomicI32::new(0);
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -18,30 +21,38 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 extern "C" fn forward(signal: libc::c_int) {
     SEEN.store(signal, Ordering::SeqCst);
     let count = COUNT.fetch_add(1, Ordering::SeqCst) + 1;
-    let group = GROUP.load(Ordering::SeqCst);
-    if group > 0 {
+    let target = TARGET.load(Ordering::SeqCst);
+    if target != 0 {
         let signal = if count < KILL_AT {
             signal
         } else {
             libc::SIGKILL
         };
-        unsafe { libc::kill(-group, signal) };
+        unsafe { libc::kill(target, signal) };
     }
 }
 
 /// Forwards while alive. Only one at a time: a second concurrent child is not covered.
-pub(crate) struct SignalForward([libc::sigaction; 4]);
+pub(crate) struct SignalForward(Vec<(libc::c_int, libc::sigaction)>);
 
 impl SignalForward {
     // shortcut: a signal between the spawn and this call still ends tg alone; install the
     // handler before the spawn if that window of a few milliseconds ever matters
     pub(crate) fn to_group(leader: libc::pid_t) -> Option<Self> {
-        GROUP
-            .compare_exchange(0, leader, Ordering::SeqCst, Ordering::SeqCst)
+        Self::start(-leader, GROUP_SIGNALS)
+    }
+
+    pub(crate) fn to_shared_group_child(pid: libc::pid_t) -> Option<Self> {
+        Self::start(pid, SHARED_GROUP_SIGNALS)
+    }
+
+    fn start(target: libc::pid_t, signals: &[libc::c_int]) -> Option<Self> {
+        TARGET
+            .compare_exchange(0, target, Ordering::SeqCst, Ordering::SeqCst)
             .ok()?;
         SEEN.store(0, Ordering::SeqCst);
         COUNT.store(0, Ordering::SeqCst);
-        Some(Self(SIGNALS.map(|signal| unsafe {
+        let previous = signals.iter().map(|&signal| unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = forward as *const () as libc::sighandler_t;
             action.sa_flags = libc::SA_RESTART;
@@ -52,8 +63,9 @@ impl SignalForward {
             if previous.sa_sigaction != libc::SIG_IGN {
                 libc::sigaction(signal, &action, std::ptr::null_mut());
             }
-            previous
-        })))
+            (signal, previous)
+        });
+        Some(Self(previous.collect()))
     }
 
     /// Call once the child has been waited for. Ends `tg` with the signal it got, if any.
@@ -73,9 +85,9 @@ impl SignalForward {
 
 impl Drop for SignalForward {
     fn drop(&mut self) {
-        for (signal, previous) in SIGNALS.into_iter().zip(&self.0) {
-            unsafe { libc::sigaction(signal, previous, std::ptr::null_mut()) };
+        for (signal, previous) in &self.0 {
+            unsafe { libc::sigaction(*signal, previous, std::ptr::null_mut()) };
         }
-        GROUP.store(0, Ordering::SeqCst);
+        TARGET.store(0, Ordering::SeqCst);
     }
 }
