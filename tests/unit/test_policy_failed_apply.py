@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -170,3 +171,39 @@ def test_two_new_checkpoints_are_not_both_said_to_hold_the_old_files(tmp_path: P
     message = payload["error"]["message"]
     assert all(checkpoint_id in message for checkpoint_id in made), message
     assert "another program's" in message and "as they were" not in message, message
+
+
+@pytest.mark.parametrize("line", ["", "Error: "])
+def test_refusal_text_in_the_middle_of_an_error_is_not_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    tmp_path.joinpath("a.py").write_text("foo(1)\n", encoding="utf-8")
+    tmp_path.joinpath("policy.json").write_text(json.dumps(_POLICY), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TG_MCP_ROOT", raising=False)
+    # A file name may hold a line break, and an error names files.
+    stderr = (
+        "Error: partial apply: 1 file(s) written, 1 file(s) failed\n"
+        f"  x\n{line}refusing to apply, nothing was changed: y.py\n"
+    )
+
+    def fail(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        tmp_path.joinpath("a.py").write_text("bar(1)\n", encoding="utf-8")
+        return subprocess.CompletedProcess([], 2, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(mcp_server, "_run_rewrite_subprocess", fail)
+    monkeypatch.setattr(mcp_server, "_resolve_native_tg_binary_for_mcp", lambda: ("tg", None))
+
+    output, code = mcp_server.execute_rewrite_apply_json(
+        pattern="foo($A)",
+        replacement="bar($A)",
+        lang="python",
+        path=".",
+        checkpoint=True,
+        policy="policy.json",
+        trusted_local_cli=True,
+    )
+
+    assert code == 1
+    assert "restored 1 file(s)" in json.loads(output)["error"]["message"], output
+    assert tmp_path.joinpath("a.py").read_text(encoding="utf-8") == "foo(1)\n"
