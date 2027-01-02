@@ -2,6 +2,8 @@
 
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -693,17 +695,83 @@ def test_a_pattern_that_does_not_parse_explains_the_skip(tmp_path, capsys, monke
     assert "skipped_files_note" not in payload
 
 
-@pytest.mark.parametrize("named", [False, True], ids=["in-a-folder", "named"])
-def test_another_language_is_reported_only_when_named(tmp_path, capsys, monkeypatch, named):
-    (tmp_path / "wide.js").write_bytes(_U16)
+def _search_ast(monkeypatch, root: Path, name: str, lang: str, target: str = ".") -> tuple:
+    """`tg search --ast` over a folder whose one file ast-grep lists as not UTF-8."""
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    (root / name).write_bytes(_U16)
     counts = "sg: summary|file: scannedFileCount=1,skippedFileCount=1\n"
-    _ast_grep(monkeypatch, [], trace=f"sg: entity|file|wide.js: skipped=invalidUtf8\n{counts}")
+    record = f"sg: entity|file|{root / name}: skipped=invalidUtf8\n"
+    _ast_grep(monkeypatch, [], trace=record + counts)
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    monkeypatch.chdir(root)
+    where = str(root / name) if target == "file" else str(root)
+    result = CliRunner().invoke(app, ["search", "--ast", "--lang", lang, "--json", "f($A)", where])
+    return result.exit_code, json.loads(result.stdout)
 
-    code, payload = _run(capsys, monkeypatch, tmp_path, "wide.js" if named else ".")
 
-    assert code == (2 if named else 1)
-    assert ("wide.js" in json.dumps(payload)) is named
-    assert "skipped_files_note" not in payload
+@pytest.mark.parametrize("target", [".", "file"], ids=["in-a-folder", "named"])
+def test_another_language_is_reported_only_when_named(tmp_path, monkeypatch, target):
+    code, payload = _search_ast(monkeypatch, tmp_path, "wide.js", "python", target)
+
+    assert code == (2 if target == "file" else 1), payload
+    assert ("wide.js" in str(payload.get("incomplete_reason"))) is (target == "file")
+
+
+@pytest.mark.parametrize("lang", ["javascript", "typescript", "css"])
+def test_html_holds_scripts_and_styles(tmp_path, monkeypatch, lang):
+    code, payload = _search_ast(monkeypatch, tmp_path, "page.html", lang)
+
+    assert code == 2, payload
+    assert "page.html" in payload["incomplete_reason"]
+
+
+# Suffixes ast-grep opens that are in no table of tg's: its own, and `languageGlobs` ones.
+_OTHER_SUFFIXES = [".tf", ".tfvars", ".scss", ".dart", ".zig", ".foo"]
+
+
+@pytest.mark.parametrize("lang", [None, "python"], ids=["no-lang", "lang"])
+@pytest.mark.parametrize(
+    "record", ["skipped=invalidUtf8", "language=Hcl"], ids=["named", "counted"]
+)
+@pytest.mark.parametrize("suffix", _OTHER_SUFFIXES)
+def test_whatever_ast_grep_listed_is_reported(tmp_path, capsys, monkeypatch, suffix, record, lang):
+    (tmp_path / f"wide{suffix}").write_bytes(_U16)
+    counts = "sg: summary|file: scannedFileCount=1,skippedFileCount=1\n"
+    _ast_grep(monkeypatch, [], trace=f"sg: entity|file|wide{suffix}: {record}\n{counts}")
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, lang=lang)
+
+    assert code == 2, payload
+    assert f"wide{suffix}" in payload["incomplete_reason"]
+
+
+def test_parse_error_records_are_read_only_within_the_time_limit(tmp_path, capsys, monkeypatch):
+    from tensor_grep.cli import marked_text
+
+    (tmp_path / "web.js").write_bytes(b"function a() {}\n")
+    counts = "sg: summary|file: scannedFileCount=1,skippedFileCount=1\n"
+    _ast_grep(monkeypatch, [], trace=f"sg: entity|file|web.js: skipped=error\n{counts}")
+    monkeypatch.setattr(marked_text, "_READ_SECONDS", -1.0)
+    read = _reads(monkeypatch)
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, lang=None)
+
+    assert read == []
+    assert code == 1
+    assert "1 skipped file(s), not all named" in payload["skipped_files_note"]
+    assert "or the pattern does not fit their language" in payload["skipped_files_note"]
+
+
+def test_the_note_allows_for_a_pattern_that_does_not_fit(tmp_path, capsys, monkeypatch):
+    _files(tmp_path, app=b"x = 1\n")
+    _ast_grep(monkeypatch, ["app.py"], skipped=1)
+
+    _, payload = _run(capsys, monkeypatch, tmp_path, lang=None)
+
+    assert "or the pattern does not fit their language" in payload["skipped_files_note"]
 
 
 @pytest.mark.parametrize("lang", ["python", None])
@@ -896,3 +964,49 @@ def test_the_note_reaches_a_person_reading_text(tmp_path, monkeypatch, command, 
 
     assert result.exit_code == 1, result.output
     assert ("tg: note: " in result.stderr) is not bool(output), result.stderr
+
+
+@_NO_AST_GREP
+@pytest.mark.parametrize(
+    ("name", "config"),
+    [
+        ("wide.tf", None),
+        ("wide.foo", "ruleDirs: []\nlanguageGlobs:\n  python: ['*.foo']\n"),
+    ],
+    ids=["tf", "language-glob"],
+)
+def test_real_ast_grep_suffix_outside_tgs_tables(tmp_path, capsys, monkeypatch, name, config):
+    if name.endswith(".tf"):
+        (tmp_path / name).write_bytes(b"x = 1\n")
+        probe = [shutil.which("ast-grep") or "sg", "run", "--inspect", "entity", "-p", "x", name]
+        listed = subprocess.run(probe, cwd=tmp_path, capture_output=True, timeout=60).stderr
+        if name.encode() not in listed:
+            pytest.skip("this ast-grep has no parser for .tf, so it never opens the file")
+    (tmp_path / name).write_bytes(_U16)
+    if config:
+        (tmp_path / "sgconfig.yml").write_text(config, encoding="utf-8")
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, lang=None, strictness="smart")
+
+    assert code == 2, payload
+    assert name in payload["incomplete_reason"]
+
+
+@_NO_AST_GREP
+def test_real_ast_grep_html_under_a_script_language(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    page = "<script>\nfunction a() { f(1) }\n</script>\n"
+    (tmp_path / "page.html").write_bytes(page.encode("utf-16"))
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(
+        app, ["search", "--ast", "--lang", "javascript", "--json", "f($A)", "."]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "page.html" in json.loads(result.stdout)["incomplete_reason"]

@@ -238,15 +238,20 @@ def disclose_unsearched_sources(
     counted: Counter[str] = Counter()
 
     asked_for = {os.path.abspath(path) for path in named_paths if os.path.isfile(path)}
-
+    # `tg search --ast` hands ast-grep every file it finds, whatever the language.
+    selected = {os.path.abspath(path) for path in candidate_files or []} - asked_for
     plan_only = set().union(*(_PLAN_ONLY_SUFFIXES.get(name, set()) for name in languages))
 
     def report_file(kind: str, path: str) -> None:
-        # Another language's file was never going to be searched, unless tg was given it by name.
+        # ast-grep opens more suffixes than tg knows, so only a file that tg itself picked and that
+        # is of another language is left out.
+        suffix = Path(path).suffix.lower()
         if (
-            os.path.abspath(path) in asked_for
+            not config.lang
+            or os.path.abspath(path) not in selected
             or _ast_grep_language_applies(languages, path)
-            or Path(path).suffix.lower() in plan_only
+            or suffix in plan_only
+            or (suffix == ".html" and languages & {"javascript", "typescript", "css"})
         ):
             found.setdefault(kind, set()).add(path)
 
@@ -293,7 +298,6 @@ def disclose_unsearched_sources(
                 check(path)
     elif report := getattr(backend, "scan_report", None):
         cast(Any, backend).scan_report = None
-        asked_for.update(os.path.abspath(path) for path in report.piped)
         for path in report.piped:
             check(path)
         if report.unsupported:
@@ -302,13 +306,17 @@ def disclose_unsearched_sources(
                 "checked; upgrade to ast-grep 0.39 or newer."
             )
         remaining = report.skipped
-        for path, why in report.reasons:
-            remaining -= explains(path, why)
         stopped = False
+        deadline = time.monotonic() + _READ_SECONDS
+        for path, why in report.reasons:
+            # A pattern that fits no file of a language gives one such record for each of them.
+            if why == "error" and time.monotonic() > deadline:
+                stopped = True
+                continue
+            remaining -= explains(path, why)
         if remaining > 0 and not report.reasons:  # a named skip leaves nothing to look for
             # Empty files first, then names that are gone: neither costs a read.
             ordered = sorted(report.files, key=_read_order)
-            deadline = time.monotonic() + _READ_SECONDS
             for path in ordered:
                 stopped = time.monotonic() > deadline
                 if remaining <= 0 or stopped:
@@ -322,7 +330,10 @@ def disclose_unsearched_sources(
                 "(for example, too large)"
             )
             # Without a language ast-grep also counts files the pattern simply does not fit.
-            (notes if config.lang else quiet).append(unexplained)
+            if config.lang:
+                notes.append(unexplained)
+            else:
+                quiet.append(f"{unexplained}, or the pattern does not fit their language")
         missing = report.missing - sum(
             os.path.isfile(path) and not _parses(path, languages) for path in report.unlisted
         )
