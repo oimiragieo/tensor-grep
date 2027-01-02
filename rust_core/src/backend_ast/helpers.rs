@@ -292,44 +292,36 @@ pub(super) fn search_path_with_prefilter_stats(
     // probes here: a replacement directory at the original spelling must never turn the
     // single-file operation into an unanchored recursive walk.
     if crate::safe_write::mcp_primary_target_for(path).is_some() {
-        let (matches, oversized) = AstBackend::search_file_static_with_status(
+        let (matches, skip) = AstBackend::search_file_static_with_status(
             pattern,
             lang,
             prefilter_literal.as_deref(),
             path,
         )?;
-        let oversized_paths = if oversized {
-            vec![path.to_path_buf()]
-        } else {
-            Vec::new()
-        };
-        return Ok(AstSearchStats {
+        let mut stats = AstSearchStats {
             matches,
-            oversized_files: oversized_paths.len(),
-            oversized_paths,
-        });
+            ..Default::default()
+        };
+        stats.record_skip(path, skip);
+        return Ok(stats);
     }
     if !path.exists() {
         anyhow::bail!("Path not found: {}", path.display());
     }
 
     if path.is_file() {
-        let (matches, oversized) = AstBackend::search_file_static_with_status(
+        let (matches, skip) = AstBackend::search_file_static_with_status(
             pattern,
             lang,
             prefilter_literal.as_deref(),
             path,
         )?;
-        let oversized_paths = if oversized {
-            vec![path.to_path_buf()]
-        } else {
-            Vec::new()
-        };
-        return Ok(AstSearchStats {
+        let mut stats = AstSearchStats {
             matches,
-            oversized_files: oversized_paths.len(),
-            oversized_paths,
-        });
+            ..Default::default()
+        };
+        stats.record_skip(path, skip);
+        return Ok(stats);
     }
 
     let mut files = collect_ast_search_files(path, lang)?;
@@ -343,7 +335,7 @@ pub(super) fn search_path_with_prefilter_stats(
             crate::structural_index::filter_candidates_with_stats(path, lang, &files, query_bits);
         files = filtered;
     }
-    let per_file_matches: Result<Vec<(Vec<AstMatch>, bool)>> = files
+    let per_file_matches: Result<Vec<(Vec<AstMatch>, Option<AstSkip>)>> = files
         .par_iter()
         .map(|file| {
             AstBackend::search_file_static_with_status(
@@ -355,19 +347,12 @@ pub(super) fn search_path_with_prefilter_stats(
         })
         .collect();
 
-    let mut matches = Vec::new();
-    let mut oversized_paths = Vec::new();
-    for (file, (file_matches, oversized)) in files.into_iter().zip(per_file_matches?) {
-        if oversized {
-            oversized_paths.push(file);
-        }
-        matches.extend(file_matches);
+    let mut stats = AstSearchStats::default();
+    for (file, (file_matches, skip)) in files.into_iter().zip(per_file_matches?) {
+        stats.record_skip(&file, skip);
+        stats.matches.extend(file_matches);
     }
-    Ok(AstSearchStats {
-        matches,
-        oversized_files: oversized_paths.len(),
-        oversized_paths,
-    })
+    Ok(stats)
 }
 
 pub(super) fn search_path_for_cli_stats(
@@ -385,29 +370,21 @@ pub(super) fn search_path_for_cli_stats(
         .flatten();
 
     if path.is_file() {
-        let (matches, oversized) = AstBackend::search_file_for_cli_static_with_status(
+        let (matches, skip) = AstBackend::search_file_for_cli_static_with_status(
             pattern,
             lang,
             prefilter_literal.as_deref(),
             path,
         )?;
-        let oversized_paths = if oversized {
-            vec![path.to_path_buf()]
-        } else {
-            Vec::new()
-        };
-        return Ok(AstSearchStats {
-            matches: if matches.is_empty() {
-                Vec::new()
-            } else {
-                vec![AstCliFileMatches {
-                    file: path.to_path_buf(),
-                    matches,
-                }]
-            },
-            oversized_files: oversized_paths.len(),
-            oversized_paths,
-        });
+        let mut stats = AstSearchStats::default();
+        if !matches.is_empty() {
+            stats.matches.push(AstCliFileMatches {
+                file: path.to_path_buf(),
+                matches,
+            });
+        }
+        stats.record_skip(path, skip);
+        return Ok(stats);
     }
 
     let mut files = collect_ast_search_files(path, lang)?;
@@ -421,7 +398,7 @@ pub(super) fn search_path_for_cli_stats(
             crate::structural_index::filter_candidates_with_stats(path, lang, &files, query_bits);
         files = filtered;
     }
-    let per_file_matches: Result<Vec<(Vec<AstCliMatch>, bool)>> = files
+    let per_file_matches: Result<Vec<(Vec<AstCliMatch>, Option<AstSkip>)>> = files
         .par_iter()
         .map(|file| {
             AstBackend::search_file_for_cli_static_with_status(
@@ -433,21 +410,14 @@ pub(super) fn search_path_for_cli_stats(
         })
         .collect();
 
-    let mut out = Vec::new();
-    let mut oversized_paths = Vec::new();
-    for (file, (matches, oversized)) in files.into_iter().zip(per_file_matches?) {
-        if oversized {
-            oversized_paths.push(file.clone());
-        }
+    let mut stats = AstSearchStats::default();
+    for (file, (matches, skip)) in files.into_iter().zip(per_file_matches?) {
+        stats.record_skip(&file, skip);
         if !matches.is_empty() {
-            out.push(AstCliFileMatches { file, matches });
+            stats.matches.push(AstCliFileMatches { file, matches });
         }
     }
-    Ok(AstSearchStats {
-        matches: out,
-        oversized_files: oversized_paths.len(),
-        oversized_paths,
-    })
+    Ok(stats)
 }
 
 /// Collects AST candidate files with ignore/type filters before parallel parsing.
@@ -566,6 +536,8 @@ pub enum AstSourceLoad {
     Loaded(String),
     SkippedEmptyOrBinary,
     Oversized,
+    /// Text that this engine cannot parse, so the answer is incomplete without it.
+    Utf16,
 }
 
 pub fn load_search_source_status(file: &Path) -> Result<AstSourceLoad> {
@@ -576,10 +548,11 @@ pub fn load_search_source_status_with_limit(file: &Path, max_bytes: u64) -> Resu
     let target = crate::safe_write::open_target_or_mcp_primary(file)
         .with_context(|| format!("failed to anchor source file {}", file.display()))?;
     // Reading through a second hard link changes nothing; writes refuse it in `safe_write`.
+    let read_failed = || format!("failed to read source file {}", file.display());
     if crate::safe_write::mcp_primary_target_for(file).is_some() {
         target.require_single_link()?;
     }
-    if target.metadata()?.len() > max_bytes {
+    if target.metadata().with_context(read_failed)?.len() > max_bytes {
         return Ok(AstSourceLoad::Oversized);
     }
     let bytes = match target.read_bounded(max_bytes) {
@@ -587,11 +560,11 @@ pub fn load_search_source_status_with_limit(file: &Path, max_bytes: u64) -> Resu
         Err(err) if err.to_string().contains("-byte read limit:") => {
             return Ok(AstSourceLoad::Oversized);
         }
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("failed to read source file {}", file.display()));
-        }
+        Err(err) => return Err(err).with_context(read_failed),
     };
+    if has_utf16_bom(&bytes) {
+        return Ok(AstSourceLoad::Utf16);
+    }
     if bytes.is_empty() || has_binary_bytes(&bytes) {
         return Ok(AstSourceLoad::SkippedEmptyOrBinary);
     }
@@ -604,8 +577,12 @@ pub fn load_search_source_status_with_limit(file: &Path, max_bytes: u64) -> Resu
 pub(super) fn load_search_source(file: &Path) -> Result<Option<String>> {
     match load_search_source_status(file)? {
         AstSourceLoad::Loaded(source) => Ok(Some(source)),
-        AstSourceLoad::SkippedEmptyOrBinary | AstSourceLoad::Oversized => Ok(None),
+        _ => Ok(None),
     }
+}
+
+pub(crate) fn has_utf16_bom(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF")
 }
 
 pub(super) fn has_binary_bytes(bytes: &[u8]) -> bool {

@@ -1,7 +1,7 @@
 use crate::backend_ast::{AstBackend, AstCliFileMatches};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -158,10 +158,12 @@ pub struct WorkerEndpointMetadata {
     pub repo_root: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AstScanOutcome {
     pub success: bool,
     pub oversized_files: usize,
+    /// Set when UTF-16 files were left out, which makes the scan incomplete.
+    pub utf16_warning: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -174,6 +176,8 @@ pub struct SessionResponse {
     pub body_len: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oversized_files: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utf16_warning: Option<String>,
 }
 
 impl SessionResponse {
@@ -183,6 +187,7 @@ impl SessionResponse {
             error,
             body_len: None,
             oversized_files: None,
+            utf16_warning: None,
         }
     }
 }
@@ -334,6 +339,9 @@ pub fn handle_ast_scan(config_path: Option<&str>) -> Result<()> {
     if !outcome.success {
         std::process::exit(1);
     }
+    if outcome.utf16_warning.is_some() {
+        std::process::exit(2);
+    }
     Ok(())
 }
 
@@ -366,7 +374,7 @@ pub fn execute_ast_scan_core_with_writers(
     backend: &AstBackend,
     lang_to_files: &HashMap<String, Vec<PathBuf>>,
     writer: &mut dyn Write,
-    warn_writer: Option<&mut dyn Write>,
+    mut warn_writer: Option<&mut dyn Write>,
 ) -> Result<AstScanOutcome> {
     writeln!(
         writer,
@@ -381,7 +389,7 @@ pub fn execute_ast_scan_core_with_writers(
         )?;
         return Ok(AstScanOutcome {
             success: false,
-            oversized_files: 0,
+            ..Default::default()
         });
     }
 
@@ -389,6 +397,8 @@ pub fn execute_ast_scan_core_with_writers(
     let mut matched_rules_count = 0;
     let mut backends_used = BTreeSet::new();
     let mut oversized_paths: HashSet<PathBuf> = HashSet::new();
+    // Keyed by file identity so each is counted once; the value is the name to show.
+    let mut utf16_paths: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
 
     let backend_hints = data
         .orchestration_hints
@@ -428,32 +438,30 @@ pub fn execute_ast_scan_core_with_writers(
         let mut per_file_spans: HashMap<PathBuf, HashSet<(usize, usize)>> = HashMap::new();
 
         for member_pattern in members {
-            let (file_matches, stats_oversized_paths) = if backend_name == "AstBackend" {
+            let stats = if backend_name == "AstBackend" {
                 if let Some(files) = lang_to_files.get(canonical_lang) {
-                    let stats = backend.search_many_for_cli_with_stats(
+                    backend.search_many_for_cli_with_stats(
                         &member_pattern,
                         canonical_lang,
                         files,
-                    )?;
-                    (stats.matches, stats.oversized_paths)
+                    )?
                 } else {
-                    (Vec::new(), Vec::new())
+                    Default::default()
                 }
             } else {
                 let root_dir_str = orchestrator.root_dir.to_string_lossy().into_owned();
-                let stats = backend.search_for_cli_with_stats(
-                    &member_pattern,
-                    canonical_lang,
-                    &root_dir_str,
-                )?;
-                (stats.matches, stats.oversized_paths)
+                backend.search_for_cli_with_stats(&member_pattern, canonical_lang, &root_dir_str)?
             };
-            for path in stats_oversized_paths {
+            for path in stats.utf16_paths {
+                let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                utf16_paths.entry(identity).or_insert(path);
+            }
+            for path in stats.oversized_paths {
                 let normalized = fs::canonicalize(&path).unwrap_or(path);
                 oversized_paths.insert(normalized);
             }
 
-            for file_match in file_matches {
+            for file_match in stats.matches {
                 let AstCliFileMatches { file, matches } = file_match;
                 if composite {
                     per_file_spans
@@ -487,7 +495,7 @@ pub fn execute_ast_scan_core_with_writers(
 
     let oversized_files = oversized_paths.len();
     if oversized_files > 0 {
-        if let Some(err_writer) = warn_writer {
+        if let Some(err_writer) = warn_writer.as_mut() {
             writer.flush()?;
             writeln!(
                 err_writer,
@@ -496,6 +504,15 @@ pub fn execute_ast_scan_core_with_writers(
             )?;
             err_writer.flush()?;
         }
+    }
+
+    let utf16_paths: Vec<PathBuf> = utf16_paths.into_values().collect();
+    let utf16_warning = (!utf16_paths.is_empty())
+        .then(|| crate::backend_ast::format_utf16_ast_warning(&utf16_paths));
+    if let (Some(warning), Some(err_writer)) = (&utf16_warning, warn_writer) {
+        writer.flush()?;
+        writeln!(err_writer, "{warning}")?;
+        err_writer.flush()?;
     }
 
     let backends_str = backends_used.into_iter().collect::<Vec<_>>().join(",");
@@ -515,6 +532,7 @@ pub fn execute_ast_scan_core_with_writers(
     Ok(AstScanOutcome {
         success: true,
         oversized_files,
+        utf16_warning,
     })
 }
 
@@ -1274,7 +1292,7 @@ fn handle_worker_connection(
                         let _ = writeln!(&mut output, "Error: {}", err);
                         AstScanOutcome {
                             success: false,
-                            oversized_files: 0,
+                            ..Default::default()
                         }
                     }
                 };
@@ -1285,6 +1303,7 @@ fn handle_worker_connection(
                     body_len: Some(output.len()),
                     oversized_files: (outcome.oversized_files > 0)
                         .then_some(outcome.oversized_files),
+                    utf16_warning: outcome.utf16_warning,
                 };
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);
@@ -1321,6 +1340,7 @@ fn handle_worker_connection(
                     error: None,
                     body_len: Some(output.len()),
                     oversized_files: None,
+                    utf16_warning: None,
                 };
                 let _ = serde_json::to_writer(&mut stream, &resp);
                 let _ = writeln!(&mut stream);

@@ -810,6 +810,7 @@ mod tests {
             error,
             body_len: None,
             oversized_files: None,
+            utf16_warning: None,
         };
         let mut output = String::new();
         if let Err(error) = reader.read_to_string(&mut output) {
