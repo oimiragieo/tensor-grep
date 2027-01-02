@@ -1228,7 +1228,8 @@ def undo_checkpoint(
 
     staging_pairs: list[tuple[Path, Path, bool]] = []  # staged, target, is_dir_symlink
     staging_dir_obj = tempfile.TemporaryDirectory(
-        prefix="tg-undo-staging-", ignore_cleanup_errors=True  # must not hide how undo ended
+        prefix="tg-undo-staging-",
+        ignore_cleanup_errors=True,  # must not hide how undo ended
     )
     try:
         staging_root = Path(staging_dir_obj.name)
