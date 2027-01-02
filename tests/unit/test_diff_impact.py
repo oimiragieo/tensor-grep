@@ -249,7 +249,7 @@ def test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios(
         lambda *args, **kwargs: {"path": str(tmp_path), "files": [], "tests": [], "symbols": []},
     )
     radius: dict[str, Any] = {}
-    monkeypatch.setattr(di, "_test_reference_evidence", lambda *a: (True, False))
+    monkeypatch.setattr(di, "_test_reference_evidence", lambda *a: True)
     monkeypatch.setattr(di, "build_symbol_blast_radius_from_map", lambda *args, **kwargs: radius)
     for score, files, callers, expected_tier, expected_reasons in scenarios:
         radius = {
@@ -404,7 +404,7 @@ def test_uncalled_symbol_cap_counts_non_call_test_references(
     assert payload["caller_count"] == 0
     assert payload["partial"] is False
     assert "risk_reasons" in payload
-    assert payload["risk_tier"] == "high"
+    assert payload["risk_tier"] == "low"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -499,8 +499,8 @@ def test_diff_impact_scenario_risk_pins(tmp_path: Path) -> None:
         (
             "test_non_call_reference",
             uncalled_payload("test_reference", test_reference=True),
-            "high",
-            0.4,
+            "low",
+            0.04,
         ),
         (
             "repo_file_limit",
@@ -2001,7 +2001,7 @@ def test_build_diff_blast_radius_deduplicates_absolute_and_relative_paths(
     }
     monkeypatch.setattr(di, "map_changed_lines_to_symbols", lambda *a, **k: sym)
     monkeypatch.setattr(di, "build_repo_map", lambda *a, **k: repo)
-    monkeypatch.setattr(di, "_test_reference_evidence", lambda *a: (True, False))
+    monkeypatch.setattr(di, "_test_reference_evidence", lambda *a: True)
     monkeypatch.setattr(di, "build_symbol_blast_radius_from_map", lambda *a, **k: radius)
     payload = build_diff_blast_radius(root=tmp_path, diff_text=diff)
     assert payload["affected_files"] == ["src/billing.py", "src/invoice.py"]

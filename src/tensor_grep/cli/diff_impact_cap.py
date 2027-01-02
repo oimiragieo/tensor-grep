@@ -1,4 +1,4 @@
-"""Evidence requirements for the diff-impact uncalled-symbol risk cap."""
+"""Whether diff-impact evidence is complete enough for small counts to be believed."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from tensor_grep.cli import lang_registry, repo_map
+from tensor_grep.cli import lang_registry
 from tensor_grep.cli.diff_impact_risk import apply_incomplete_evidence_floor
 from tensor_grep.cli.repo_map_coverage_gaps import blocking_gaps
 from tensor_grep.cli.sql_query import _IMPORT_BEARING_SUFFIXES
@@ -33,7 +33,6 @@ def apply_evidence_floor(
     *,
     doubt: bool,
     resolved: bool,
-    referenced: bool,
 ) -> tuple[str, list[str]]:
     """At least `high` unless small counts can be believed; may raise the payload's score."""
     # tg reads no symbols from these, so "no callers" says nothing about them.
@@ -45,7 +44,6 @@ def apply_evidence_floor(
         or payload["submodule_changed_files"]
         or any(Path(f).suffix.lower() in blind for f in payload["changed_files"])
         or (payload["changed_symbols"] and not resolved)
-        or (referenced and not payload["callers"])  # a use that no caller count shows
     ):
         return risk_tier, risk_reasons
     risk_tier, risk_reasons, payload["blast_radius_score"] = apply_incomplete_evidence_floor(
@@ -64,25 +62,24 @@ def collect_test_reference_evidence(
     changed_symbols: list[dict[str, Any]],
     repo_map_payload: dict[str, Any],
     reference_lookup: Callable[
-        [dict[str, Any], str, float | None, int | None, tuple[str, ...]], tuple[bool, bool]
+        [dict[str, Any], str, float | None, int | None, tuple[str, ...]], bool
     ],
     *,
     deadline_monotonic: float | None,
     max_repo_files: int | None,
     analysis_complete: bool,
     initial_complete: bool,
-) -> tuple[bool, bool]:
+) -> bool:
     complete = initial_complete and analysis_complete and bool(changed_symbols)
-    has_test_reference = False
     if not analysis_complete:
-        return False, False
+        return False
     if not changed_symbols:  # nothing left to look up, e.g. only unused removed symbols
-        return initial_complete, False
+        return initial_complete
     origins_by_name: dict[str, set[str]] = {}
     for symbol in changed_symbols:
         name = str(symbol.get("name", ""))
         origins_by_name.setdefault(name, set()).add(str(symbol.get("file", "")))
-    evidence_by_name: dict[str, tuple[bool, bool]] = {}
+    evidence_by_name: dict[str, bool] = {}
     for symbol in changed_symbols:
         name = str(symbol.get("name", ""))
         if not name:
@@ -99,41 +96,8 @@ def collect_test_reference_evidence(
                 max_repo_files,
                 tuple(sorted(origins_by_name[name])),
             )
-        refs_complete, referenced = evidence_by_name[name]
-        if not refs_complete:
+        if not evidence_by_name[name]:
             complete = False
-        if referenced:
-            has_test_reference = True
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         complete = False
-    return complete, has_test_reference
-
-
-def apply_uncalled_symbol_cap(
-    risk_tier: str,
-    risk_reasons: list[str],
-    *,
-    symbol_evidence_complete: bool,
-    all_changed_symbols_uncalled: bool,
-    test_reference_data_complete: bool,
-    partial: bool,
-    not_analyzed_paths: list[dict[str, str]],
-    repo_map_payload: dict[str, Any],
-    deadline_monotonic: float | None,
-) -> tuple[str, list[str]]:
-    if (
-        symbol_evidence_complete
-        and all_changed_symbols_uncalled
-        and test_reference_data_complete
-        and not partial
-        and not not_analyzed_paths
-        and not any(
-            entry.get("reason", "").startswith(("coverage_gap", "extraction_failed"))
-            for entry in not_analyzed_paths
-        )
-        and not repo_map._scan_did_not_finish(repo_map_payload)
-        and not (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic)
-        and risk_tier in {"high", "critical"}
-    ):
-        return "medium", sorted({*risk_reasons, "capped_uncalled_symbols"})
-    return risk_tier, risk_reasons
+    return complete

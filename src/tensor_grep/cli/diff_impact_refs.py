@@ -11,7 +11,6 @@ from typing import Any
 
 from tensor_grep.cli import repo_map
 from tensor_grep.cli.repo_map_coverage_gaps import blocking_gaps
-from tensor_grep.cli.repo_map_test_paths import _is_test_file
 
 
 def _opened_file_path(fd: int, path: Path) -> Path:
@@ -564,15 +563,15 @@ def _python_import_reference(
     origin_files: tuple[str, ...],
     *,
     unreadable_hit: repo_map._UnreadablePathFlag | None = None,
-) -> tuple[bool, bool]:
+) -> bool:
     files, tests = repo_map._repo_map_file_and_test_universe(repo_map_payload)
     root = repo_map._repo_map_root_dir(repo_map_payload)
     try:
         origin_modules = _origin_modules(root, origin_files)
     except (OSError, ValueError):
-        return False, False
+        return False
     if not origin_modules:
-        return True, False
+        return True
     max_bytes = repo_map._max_parse_bytes()
     scan_paths: list[Path] = []
     seen_scan: set[str] = set()
@@ -597,9 +596,9 @@ def _python_import_reference(
         if path.suffix.lower() != ".py":
             continue
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-            return False, False
+            return False
         if not repo_map._path_is_relative_to(path, root):
-            return False, False
+            return False
         try:
             with path.open("rb") as source_file:
                 opened_path = _opened_file_path(source_file.fileno(), path)
@@ -613,18 +612,18 @@ def _python_import_reference(
                     if unreadable_hit is not None:
                         unreadable_hit.record(OSError("path identity changed during read"))
                         continue
-                    return False, False
+                    return False
                 raw = source_file.read(max_bytes + 1)
             if len(raw) > max_bytes:
-                return False, False
+                return False
             tree = ast.parse(raw.decode("utf-8-sig", errors="strict"))
         except OSError as exc:
             if unreadable_hit is not None:
                 unreadable_hit.record(exc)
                 continue
-            return False, False
+            return False
         except (UnicodeError, SyntaxError, ValueError, RecursionError, MemoryError):
-            return False, False
+            return False
         bindings = _ImportBindingState()
         ordered_nodes = sorted(
             (node for node in ast.walk(tree) if hasattr(node, "lineno")),
@@ -651,12 +650,6 @@ def _python_import_reference(
                 module = _import_module(node, path, root)
                 if module is None:
                     continue
-                if (
-                    _is_test_file(path)
-                    and module in origin_modules
-                    and any(alias.name in {symbol, "*"} for alias in node.names)
-                ):
-                    return True, True
                 for alias in node.names:
                     if alias.name == "getattr":
                         imported = alias.asname or "getattr"
@@ -678,7 +671,6 @@ def _python_import_reference(
                         binding = tuple(qualified.split("."))
                         bindings.register_name(alias.asname or alias.name, binding)
 
-        bound_getter_symbol_reference = False
         for node in ordered_nodes:
             if isinstance(node, ast.Assign):
                 if isinstance(node.value, ast.Name) and node.value.id == "getattr":
@@ -725,8 +717,7 @@ def _python_import_reference(
                         _register_bound_methodcaller_target(target, node.value, bindings)
                 elif isinstance(node.value, ast.Call):
                     for target in node.targets:
-                        if _register_bound_getter_result(target, node.value, bindings, symbol):
-                            bound_getter_symbol_reference = True
+                        _register_bound_getter_result(target, node.value, bindings, symbol)
                 if isinstance(node.value, (ast.List, ast.Tuple)) and any(
                     _bound_module_expr(elt, bindings) for elt in node.value.elts
                 ):
@@ -782,8 +773,7 @@ def _python_import_reference(
                 ):
                     _register_bound_methodcaller_target(node.target, node.value, bindings)
                 elif isinstance(node.value, ast.Call):
-                    if _register_bound_getter_result(node.target, node.value, bindings, symbol):
-                        bound_getter_symbol_reference = True
+                    _register_bound_getter_result(node.target, node.value, bindings, symbol)
                 source = _module_binding_from_expr(node.value, bindings)
                 if source is not None and isinstance(node.target, (ast.Name, ast.Tuple)):
                     _register_module_alias_target(node.target, source, bindings)
@@ -795,14 +785,11 @@ def _python_import_reference(
                                 if isinstance(elt, ast.Name):
                                     bindings.typed_module_aliases.add(elt.id)
 
-        if bound_getter_symbol_reference:
-            return True, True
-
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 if node.func.id in bindings.vars_aliases and len(node.args) == 1:
                     if bindings.expr_binding_path(node.args[0]) is not None:
-                        return False, False
+                        return False
             if (
                 isinstance(node, ast.Subscript)
                 and isinstance(node.value, ast.Call)
@@ -811,35 +798,29 @@ def _python_import_reference(
                 and len(node.value.args) == 1
                 and bindings.expr_binding_path(node.value.args[0]) is not None
             ):
-                return False, False
+                return False
             if (
                 isinstance(node, ast.Attribute)
                 and node.attr == "__getattribute__"
                 and _bound_module_expr(node.value, bindings)
             ):
-                return False, False
-            if (
-                isinstance(node, ast.Attribute)
-                and node.attr == symbol
-                and _bound_module_expr(node.value, bindings)
-            ):
-                return True, True
+                return False
             if isinstance(node, ast.Subscript):
                 if (
                     isinstance(node.value, ast.Name)
                     and node.value.id in bindings.module_dict_holders
                 ):
-                    return False, False
+                    return False
                 if (
                     isinstance(node.value, ast.Attribute)
                     and node.value.attr == "__dict__"
                     and _bound_module_expr(node.value.value, bindings)
                 ):
-                    return False, False
+                    return False
                 if _bound_module_expr(node.value, bindings) and not isinstance(
                     node.slice, ast.Constant
                 ):
-                    return False, False
+                    return False
             if isinstance(node, ast.Call):
                 if (
                     isinstance(node.func, ast.Attribute)
@@ -847,52 +828,49 @@ def _python_import_reference(
                     and isinstance(node.func.value, ast.Name)
                     and node.func.value.id in bindings.container_holders
                 ):
-                    return False, False
+                    return False
                 if _uses_module_dict_surface(node.func, bindings):
-                    return False, False
+                    return False
                 for arg in node.args:
                     if not isinstance(arg, ast.Call):
                         continue
-                    bound = _attrgetter_bound_module_call(arg, bindings)
-                    if isinstance(bound, str) and bound == symbol:
-                        return True, True
                     nested = _methodcaller_call_reference(arg, bindings, symbol)
-                    if nested is not None:
-                        return nested
+                    if nested == (False, False):
+                        return False
                 ref = _import_alias_call_reference(node, bindings, symbol, origin_modules)
-                if ref is not None:
-                    return ref
+                if ref == (False, False):
+                    return False
                 ref = _getattr_call_reference(node, bindings, symbol)
-                if ref is not None:
-                    return ref
+                if ref == (False, False):
+                    return False
                 ref = _attrgetter_call_reference(node, bindings, symbol)
-                if ref is not None:
-                    return ref
+                if ref == (False, False):
+                    return False
                 ref = _methodcaller_call_reference(node, bindings, symbol)
-                if ref is not None:
-                    return ref
+                if ref == (False, False):
+                    return False
                 ref = _bound_methodcaller_call_reference(node, bindings, symbol)
-                if ref is not None:
-                    return ref
+                if ref == (False, False):
+                    return False
                 ref = _bound_attrgetter_call_reference(node, bindings, symbol)
-                if ref is not None:
-                    return ref
+                if ref == (False, False):
+                    return False
                 ref = _bound_getter_result_call_reference(node, bindings, symbol)
-                if ref is not None:
-                    return ref
+                if ref == (False, False):
+                    return False
                 if isinstance(node.func, ast.Call):
                     ref = _getattr_call_reference(node.func, bindings, symbol)
-                    if ref is not None:
-                        return ref
+                    if ref == (False, False):
+                        return False
                     ref = _attrgetter_call_reference(node.func, bindings, symbol)
-                    if ref is not None:
-                        return ref
+                    if ref == (False, False):
+                        return False
                     ref = _methodcaller_call_reference(node.func, bindings, symbol)
-                    if ref is not None:
-                        return ref
+                    if ref == (False, False):
+                        return False
     if unreadable_hit is not None and unreadable_hit.hit:
-        return False, False
-    return True, False
+        return False
+    return True
 
 
 def _test_reference_evidence(
@@ -902,22 +880,22 @@ def _test_reference_evidence(
     max_repo_files: int | None,
     origin_files: tuple[str, ...] = (),
     lookup_incomplete: list[str] | None = None,
-) -> tuple[bool, bool]:
-    """Return complete-reference-data and whether a test reference or Python import exists."""
+) -> bool:
+    """Whether every reference and Python import of `symbol` could be looked for."""
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         if lookup_incomplete is not None:
             lookup_incomplete.append("deadline_exceeded")
-        return False, False
+        return False
     if max_repo_files is not None:
         files, tests = repo_map._repo_map_file_and_test_universe(repo_map_payload)
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             if lookup_incomplete is not None:
                 lookup_incomplete.append("deadline_exceeded")
-            return False, False
+            return False
         if len(files) + len(tests) > max(1, int(max_repo_files)):
             if lookup_incomplete is not None:
                 lookup_incomplete.append("test_reference_lookup_incomplete")
-            return False, False
+            return False
     try:
         payload = repo_map.build_symbol_refs_from_map(
             repo_map_payload,
@@ -927,12 +905,12 @@ def _test_reference_evidence(
     except Exception:
         if lookup_incomplete is not None:
             lookup_incomplete.append("test_reference_lookup_incomplete")
-        return False, False
+        return False
 
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         if lookup_incomplete is not None:
             lookup_incomplete.append("deadline_exceeded")
-        return False, False
+        return False
 
     truncated = (
         payload.get("partial")
@@ -956,20 +934,13 @@ def _test_reference_evidence(
                 if payload.get("deadline_limit")
                 else "test_reference_lookup_incomplete"
             )
-        return False, False
+        return False
     if payload.get("no_match"):
-        return False, False
+        return False
     if blocking_gaps(payload.get("resolution_gaps") or [], answer_empty=not any(reference_groups)):
-        return False, False
-    has_test_reference = any(
-        isinstance(reference, dict) and _is_test_file(Path(str(reference.get("file", ""))))
-        for group in reference_groups
-        for reference in group
-    )
-    if has_test_reference:
-        return True, True
+        return False
     import_scan_unreadable = repo_map._UnreadablePathFlag()
-    imports_complete, has_import_reference = _python_import_reference(
+    imports_complete = _python_import_reference(
         repo_map_payload,
         symbol,
         deadline_monotonic,
@@ -980,4 +951,4 @@ def _test_reference_evidence(
         lookup_incomplete.append("unreadable_path")
     if not imports_complete and lookup_incomplete is not None:
         lookup_incomplete.append("test_reference_lookup_incomplete")
-    return imports_complete, has_import_reference
+    return imports_complete

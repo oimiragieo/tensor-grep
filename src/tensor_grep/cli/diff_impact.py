@@ -21,7 +21,6 @@ from tensor_grep.cli import diff_impact_risk as _risk
 from tensor_grep.cli import lang_registry, repo_map
 from tensor_grep.cli.diff_impact_cap import (
     apply_evidence_floor,
-    apply_uncalled_symbol_cap,
     collect_test_reference_evidence,
     radius_is_doubtful,
     risk_cap_evidence_status,
@@ -56,7 +55,6 @@ from tensor_grep.cli.repo_map import (
     build_symbol_blast_radius_from_map,
 )
 from tensor_grep.cli.repo_map_coverage_gaps import reuse_skipped_folder_names, target_file_gaps
-from tensor_grep.cli.repo_map_test_paths import _is_test_file
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     deadline_capped_timeout_seconds,
@@ -1239,7 +1237,6 @@ def build_diff_blast_radius(
         old_side_problem or not_analyzed_paths or binary_files or submodule_changed_files
     )
     symbol_evidence_complete = bool(changed_symbols) and cap_paths_analyzed
-    all_changed_symbols_uncalled = bool(changed_symbols)
     reference_lookup_complete = (
         bool(changed_symbols) and cap_paths_analyzed and not _scan_did_not_finish(repo_m)
     )
@@ -1251,7 +1248,6 @@ def build_diff_blast_radius(
         symbol_name = str(sym.get("name", ""))
         if not symbol_name:
             symbol_evidence_complete = False
-            all_changed_symbols_uncalled = False
             continue
 
         # Check deadline before building symbol blast radius
@@ -1259,7 +1255,6 @@ def build_diff_blast_radius(
             partial = True
             symbol_analysis_complete = False
             symbol_evidence_complete = False
-            all_changed_symbols_uncalled = False
             if "deadline_exceeded" not in downgrade_reasons:
                 downgrade_reasons.append("deadline_exceeded")
                 partial_reasons.append("deadline_exceeded")
@@ -1269,15 +1264,12 @@ def build_diff_blast_radius(
             sym_radius = resolve_constant_blast_radius(
                 repo_m, sym, root=root, max_depth=max_depth, deadline_monotonic=deadline_monotonic
             )
-            if sym_radius.get("callers"):
-                all_changed_symbols_uncalled = False
             is_inc, gaps = record_constant_uncertainty(
                 sym_radius, downgrade_reasons, partial_reasons
             )
             if is_inc:
                 constant_resolution_incomplete = True
                 symbol_evidence_complete = reference_lookup_complete = False
-                all_changed_symbols_uncalled = False
             resolution_gaps_count += gaps
         else:
             sym_radius = build_symbol_blast_radius_from_map(
@@ -1287,19 +1279,8 @@ def build_diff_blast_radius(
                 deadline_monotonic=deadline_monotonic,
             )
 
-            symbol_callers = sym_radius.get("callers")
             if radius_is_doubtful(sym_radius):
                 symbol_evidence_complete = False
-                all_changed_symbols_uncalled = False
-            elif symbol_callers:
-                all_changed_symbols_uncalled = False
-            test_file_references = [
-                caller
-                for caller in symbol_callers or []
-                if isinstance(caller, dict) and _is_test_file(Path(str(caller.get("file", ""))))
-            ]
-            if test_file_references:
-                all_changed_symbols_uncalled = False
 
         if sym_radius.get("partial"):
             partial = True
@@ -1382,7 +1363,7 @@ def build_diff_blast_radius(
     # The map lists only upper-case constants, so a lookup of any other one always "finds nothing";
     # the constant resolver above already says whether those were resolved.
     mapped = {str(s.get("name")) for s in repo_m.get("symbols", [])}
-    reference_lookup_complete, has_test_reference = collect_test_reference_evidence(
+    reference_lookup_complete = collect_test_reference_evidence(
         [s for s in to_look_up if s.get("kind") != "constant" or s.get("name") in mapped],
         repo_m,
         _test_reference_evidence,
@@ -1391,26 +1372,12 @@ def build_diff_blast_radius(
         analysis_complete=symbol_analysis_complete,
         initial_complete=reference_lookup_complete,
     )
-    if has_test_reference:
-        all_changed_symbols_uncalled = False
-    risk_tier, risk_reasons = apply_uncalled_symbol_cap(
-        risk_tier,
-        risk_reasons,
-        symbol_evidence_complete=symbol_evidence_complete,
-        all_changed_symbols_uncalled=all_changed_symbols_uncalled,
-        test_reference_data_complete=reference_lookup_complete,
-        partial=partial,
-        not_analyzed_paths=not_analyzed_paths,
-        repo_map_payload=repo_m,
-        deadline_monotonic=deadline_monotonic,
-    )
     risk_tier, risk_reasons = apply_evidence_floor(
         payload,
         risk_tier,
         risk_reasons,
         doubt=bool(old_side_problem or removed_in_use or _scan_did_not_finish(repo_m)),
         resolved=symbol_evidence_complete and reference_lookup_complete,
-        referenced=has_test_reference,
     )
     payload["risk_tier"] = risk_tier
     payload["risk_reasons"] = risk_reasons
