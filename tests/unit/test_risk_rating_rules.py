@@ -159,3 +159,22 @@ def test_a_name_defined_in_two_files_stays_doubtful_with_a_caller(tmp_path: Path
     assert payload["caller_count"] == 1
     assert _RANK[payload["risk_tier"]] >= _RANK["high"]
     assert "incomplete_evidence" in payload["risk_reasons"]
+
+
+_LITERAL = {
+    "import_module": "import importlib\nm = importlib.import_module(input())\ngetattr(m, 'run')()\n",
+    "module_passed_on": "import core\n\ndef call(m):\n    return getattr(m, 'run')()\n\ncall(core)\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_LITERAL))
+def test_a_literal_getattr_of_the_changed_name_is_incomplete(name: str, tmp_path: Path) -> None:
+    payload = _impact(
+        tmp_path / "same", {"core.py": _CORE, "use.py": _LITERAL[name]}, {"core.py": 2}
+    )
+    other = _LITERAL[name].replace("'run'", "'stop'")
+    harmless = _impact(tmp_path / "other", {"core.py": _CORE, "use.py": other}, {"core.py": 2})
+
+    assert payload["risk_cap_evidence"] == "incomplete"
+    assert _RANK[payload["risk_tier"]] >= _RANK["high"]
+    assert (harmless["risk_cap_evidence"], harmless["risk_tier"]) == ("complete", "low")
