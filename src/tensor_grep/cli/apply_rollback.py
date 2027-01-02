@@ -77,6 +77,7 @@ def roll_back_failed_apply(
                 f"The undo of checkpoint {checkpoint_id} failed ({type(exc).__name__}); "
                 f"check {_names(checkpoint_id, path)}, and retry with `tg checkpoint undo {checkpoint_id}`."
             )
+            note = " ".join([note, *getattr(exc, "__notes__", ())])
             payload["rollback"] = {"performed": False, "checkpoint_id": checkpoint_id}
         else:
             note = f"Rolled back: restored {undone.restored_files} file(s)."
