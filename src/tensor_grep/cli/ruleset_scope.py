@@ -75,7 +75,6 @@ def _prepare_builtin_ruleset_scan(
         )
     )
     candidates, _ = _collect_candidate_files(scanner, roots)
-    skipped = _skipped_folder_names(scanner, roots)
     detected = sorted({current for path in candidates if (current := _detected_language(path))})
     # Regex language eligibility can differ from parser dialects such as TSX.
     regex_languages = {
@@ -109,6 +108,16 @@ def _prepare_builtin_ruleset_scan(
         )
     had_rules_before_filter = bool(selected)
     selected = _filter_ast_rule_specs(selected, filter_regex)
+    # A skipped file's own language counts, so this is not limited to the inferred languages.
+    reachable = _filter_ast_rule_specs(
+        [
+            rule
+            for current in ([requested] if requested else supported)
+            for rule in resolve_rule_pack(name, current)[1]
+        ],
+        filter_regex,
+    )
+    skipped = _skipped_folder_names(scanner, roots, reachable)
     applicable: list[dict[str, str]] = []
     applicable_paths: set[str] = set()
     for rule in selected:
@@ -152,8 +161,9 @@ def _prepare_builtin_ruleset_scan(
             {
                 "scanner_incompleteness": (
                     "coverage_gap",
-                    f"not scanned, because tg skips these folders by name: {skipped}; "
-                    "pass a folder as --path with --allow-broad-generated-scan to scan it",
+                    f"not scanned, because tg skips these folders by name: {', '.join(skipped)}; "
+                    "pass a folder as --path with --allow-broad-generated-scan to scan it, or "
+                    f"--glob '!{Path(skipped[0]).name}' to leave it out on purpose",
                 )
             }
             if skipped
@@ -171,7 +181,23 @@ def _prepare_builtin_ruleset_scan(
     return metadata_out, applicable, (candidates, scanner)
 
 
-def _skipped_folder_names(scanner: DirectoryScanner, roots: list[str]) -> str:
+def _is_source_for(path: Path, rules: list[dict[str, str]]) -> bool:
+    """Whether a file left unscanned leaves the answer open: documentation and binaries do not."""
+    if path.suffix.lower() in {".md", ".markdown"}:
+        return False
+    if not any(_rule_applies(rule, str(path)) for rule in rules):
+        return False
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(8192)
+    except OSError:
+        return True
+    return b"\0" not in head or head.startswith((b"\xff\xfe", b"\xfe\xff"))
+
+
+def _skipped_folder_names(
+    scanner: DirectoryScanner, roots: list[str], rules: list[dict[str, str]]
+) -> list[str]:
     from tensor_grep.cli.navigation.constants import (
         _DISCLOSED_SKIP_DIR_NAMES,
         _THIRD_PARTY_DIR_NAMES,
@@ -180,11 +206,16 @@ def _skipped_folder_names(scanner: DirectoryScanner, roots: list[str]) -> str:
 
     # A walk-only scanner stand-in (test doubles) records no skipped folders.
     look = getattr(scanner, "skipped_folders_with_files", None)
-    folders = look(_DISCLOSED_SKIP_DIR_NAMES - _THIRD_PARTY_DIR_NAMES) if look else []
-    return ", ".join(
+    names = _DISCLOSED_SKIP_DIR_NAMES - _THIRD_PARTY_DIR_NAMES
+    folders = look(names, lambda path: _is_source_for(path, rules)) if look else []
+    scanned = {Path(root) for root in roots}
+    shown = [
         _sample_name(folder, Path(roots[0]) if len(roots) == 1 else None)
-        for folder in folders[:_SAMPLE_LIMIT]
-    )
+        for folder in folders
+        if folder not in scanned
+    ]
+    more = len(shown) - _SAMPLE_LIMIT
+    return shown[:_SAMPLE_LIMIT] + ([f"and {more} more"] if more > 0 else [])
 
 
 def cast_list(value: Any) -> list[str]:

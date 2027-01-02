@@ -36,6 +36,7 @@ from tensor_grep.cli.symbols_cache import (
     python_text_known_to_parse,
     read_content_bytes,
 )
+from tensor_grep.io.directory_scanner import is_cache_folder
 
 _SAMPLE_LIMIT = 5
 _SKIPPED_FOLDER_MAX_FILES = 2000
@@ -484,9 +485,7 @@ def _look_into_skipped_folders(
             if not third_party and folder.name.lower() in _THIRD_PARTY_DIR_NAMES:
                 continue
             rules = _ignore_rules_above(folder, root)
-            if (folder / "CACHEDIR.TAG").is_file() or _rm._stack_ignored(
-                folder, is_dir=True, stack=rules
-            ):
+            if is_cache_folder(folder) or _rm._stack_ignored(folder, is_dir=True, stack=rules):
                 continue
             for current in _rm._iter_repo_bucket_files(
                 folder, rules, unreadable_hit=walk, deadline_monotonic=deadline
@@ -523,17 +522,17 @@ def skipped_folders_with_files(
             if folder.name.lower() in _THIRD_PARTY_DIR_NAMES:
                 continue
             rules = _ignore_rules_above(folder, root)
-            if (folder / "CACHEDIR.TAG").is_file() or _rm._stack_ignored(
-                folder, is_dir=True, stack=rules
-            ):
+            if is_cache_folder(folder) or _rm._stack_ignored(folder, is_dir=True, stack=rules):
                 continue
             found = _rm._iter_repo_bucket_files(
                 folder, rules, unreadable_hit=walk, deadline_monotonic=deadline_monotonic
             )
-            if next(found, None) is not None or walk.hit:
+            placeholders = (".gitkeep", ".keep", ".gitignore")
+            if any(path.name not in placeholders for path in found) or walk.hit:
                 folders.append(_sample_name(Path(top), root))
                 break
-    return folders[:_SAMPLE_LIMIT]
+    more = len(folders) - _SAMPLE_LIMIT
+    return folders[:_SAMPLE_LIMIT] + ([f"and {more} more"] if more > 0 else [])
 
 
 def skipped_folder_gaps(
