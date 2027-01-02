@@ -491,6 +491,10 @@ def _rust_capture_pattern(*names: str) -> re.Pattern[str]:
     return re.compile(rf"(?<!\{{)(?:\{{\{{)*\{{(?:{joined}[:}}]|{sized})")
 
 
+# Attributes whose arguments are expressions: thiserror, displaydoc, builder and rstest.
+_RUST_EXPRESSION_ATTRIBUTES = frozenset({"error", "display", "default", "values", "with"})
+
+
 def _rust_mark_token_tree(
     children: list[Any],
     live: bool,
@@ -501,7 +505,7 @@ def _rust_mark_token_tree(
     """Mark call and macro names in one pass: a sibling lookup per token is cubic.
 
     Returns, per child, whether its tokens are code: always inside a macro, and in an attribute
-    only after `=` (`default_value_t = f()`, not `cfg(all(unix))`).
+    only after `=` or in the arguments of an expression attribute (not `cfg(all(unix))`).
     """
     kinds = [child.type for child in children]
     opened: list[int] = []
@@ -518,7 +522,13 @@ def _rust_mark_token_tree(
     for index, child in enumerate(children):
         if in_attribute and kinds[index] in {"=", ","}:
             assigned = kinds[index] == "="
-        lives.append(live or assigned)
+        arguments = (
+            in_attribute
+            and index > 0
+            and kinds[index] == "token_tree"
+            and (children[index - 1].text or b"").decode() in _RUST_EXPRESSION_ATTRIBUTES
+        )
+        lives.append(live or assigned or arguments)
         after = index + 1
         if kinds[after : after + 2] == ["!", "token_tree"]:
             macro_name_ids.add(child.id)

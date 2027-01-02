@@ -220,3 +220,41 @@ def test_capture_pattern_is_linear(unit):
 
     assert pattern.search(text) is None
     assert time.perf_counter() - started < 2.0
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        '#[error("bad {}", port())]\nstruct Failed;\n',
+        '#[display("{}", port())]\nstruct Failed;\n',
+        "struct S {\n    #[builder(default(port()))]\n    p: u16,\n}\n",
+        "fn t(#[values(port())] x: u16) {}\n",
+        "fn t(#[with(port())] x: u16) {}\n",
+        '#[cfg_attr(unix, error("{}", port()))]\nstruct Failed;\n',
+    ],
+    ids=["error", "display", "nested-default", "values", "with", "nested-error"],
+)
+def test_call_passed_directly_to_an_attribute_is_a_caller(tmp_path, source):
+    _write(tmp_path, "a.rs", "pub fn port() -> u16 { 1 }\n")
+    _write(tmp_path, "b.rs", source)
+    line = next(i for i, text in enumerate(source.split("\n"), 1) if "port()" in text)
+
+    assert _callers(tmp_path, "port") == [("b.rs", line)]
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        'serde(default = "port")',
+        'doc = "port()"',
+        "arg(long, port)",
+        "cfg_attr(unix, derive(port))",
+        "builder(port(1))",
+        'thiserror(port("x"))',
+    ],
+)
+def test_other_attribute_words_are_not_calls(tmp_path, attribute):
+    _write(tmp_path, "a.rs", "pub fn port() -> u16 { 1 }\n")
+    _write(tmp_path, "b.rs", f"#[{attribute}]\nstruct S;\n")
+
+    assert _callers(tmp_path, "port") == []
