@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
+from typing import cast
 
 
 def normalize_source_path_map(source_path_map: dict[str, str] | None) -> dict[str, str]:
@@ -72,3 +74,55 @@ def remap_payload_paths(
 def attach_source_path_map(payload: dict[str, object], source_path_map: dict[str, str]) -> None:
     if source_path_map:
         payload["_source_path_map"] = source_path_map
+
+
+def occurrence(
+    file_path: str, line_number: int, match: object = None, column: int | None = None
+) -> dict[str, object]:
+    """One raw match. ``column`` is 1-based, in code points (ast-grep's own unit)."""
+    match_range = getattr(match, "range", None)
+    if column is None and isinstance(match_range, dict):
+        start = match_range.get("start")
+        if isinstance(start, dict) and isinstance(start.get("column"), int):
+            column = start["column"] + 1
+    return {
+        "file": file_path,
+        "line": line_number,
+        "column": column,
+        "start_byte": getattr(match, "start_byte", None),
+        "text": getattr(match, "text", ""),
+    }
+
+
+def text_hash(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def group_occurrences(
+    occurrences: list[dict[str, object]], *, include_sarif_matches: bool
+) -> list[dict[str, object]]:
+    """One row per (file, line), the unit baselines and suppressions work on.
+
+    SARIF needs every distinct match on that line too: ``sarif_matches`` holds one
+    ``[column, text hash]`` per (start byte, column).
+    """
+    rows: dict[tuple[str, int], dict[tuple[int, int], list[object]]] = {}
+    for item in occurrences:
+        matches = rows.setdefault((cast(str, item["file"]), cast(int, item["line"])), {})
+        if include_sarif_matches:
+            column = cast("int | None", item.get("column"))
+            start_byte = cast("int | None", item.get("start_byte"))
+            key = (column or 0, -1 if start_byte is None else start_byte)
+            matches[key] = [column, text_hash(cast(str, item.get("text") or ""))]
+    return [
+        {
+            "file": file_path,
+            "line": line,
+            **(
+                {"sarif_matches": [matches[key] for key in sorted(matches)]}
+                if include_sarif_matches
+                else {}
+            ),
+        }
+        for (file_path, line), matches in sorted(rows.items())
+    ]

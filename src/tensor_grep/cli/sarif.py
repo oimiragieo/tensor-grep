@@ -39,7 +39,12 @@ that cannot detect or report skipped input remain outside that guarantee.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
+from urllib.parse import quote
+
+from tensor_grep.cli._ast_scan_paths import text_hash
 
 SARIF_VERSION = "2.1.0"
 SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -51,7 +56,7 @@ _TOOL_INFORMATION_URI = "https://github.com/oimiragieo/tensor-grep"
 # a finding ACROSS runs. Changing how the fingerprint is computed without changing this key would
 # silently re-open every previously-triaged finding as new; bumping the key is the honest signal
 # that old fingerprints do not compare.
-FINGERPRINT_KEY = "tensorGrepRuleFingerprint/v1"
+FINGERPRINT_KEY = "tensorGrepRuleFingerprint/v2"
 
 # SARIF 2.1.0 section 3.27.10: the `level` property is exactly one of these.
 _VALID_SARIF_LEVELS = frozenset({"none", "note", "warning", "error"})
@@ -112,7 +117,9 @@ def _normalize_uri(path: str, base_path: str | None = None) -> str:
             pass
         else:
             path = str(relative)
-    return path.replace("\\", "/")
+    path = path.replace("\\", "/")
+    # A URI reference: spaces, `#`, `?` and `%` in a file name must be percent-encoded.
+    return quote(path, safe="/:@!$&'()*+,;=")
 
 
 def _sarif_level(severity: Any) -> tuple[str, str | None]:
@@ -195,6 +202,59 @@ def _finding_locations(
     return locations
 
 
+def _occurrence_results(
+    finding: dict[str, Any], base_path: str | None
+) -> list[tuple[dict[str, Any] | None, str | None, str]]:
+    """``(location, matched-text hash, suppression status)``: one per match.
+
+    Files with no line-level occurrence keep a file-level location, so nothing is dropped.
+    """
+    entries: list[tuple[dict[str, Any] | None, str | None, str]] = []
+    covered: set[str] = set()
+    for row in finding.get("occurrences") or []:
+        if not row.get("sarif_matches"):
+            continue
+        uri = _normalize_uri(row["file"], base_path)
+        covered.add(uri)
+        for column, digest in row["sarif_matches"]:
+            region: dict[str, int] = {}
+            if row["line"] >= 1:
+                region["startLine"] = row["line"]
+                if column:
+                    region["startColumn"] = column
+            physical: dict[str, Any] = {"artifactLocation": {"uri": uri}}
+            if region:
+                physical["region"] = region
+            entries.append(({"physicalLocation": physical}, digest, row["status"]))
+    status = str(finding.get("status"))
+    entries.extend(
+        (location, None, status)
+        for location in _finding_locations(finding, base_path)
+        if location["physicalLocation"]["artifactLocation"]["uri"] not in covered
+    )
+    return entries or [(None, None, status)]
+
+
+def _taint_findings(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Taint flows are listed apart from ``findings``; shape each one like a finding."""
+    return [
+        {
+            **{key: flow.get(key) for key in ("rule_id", "language", "severity", "message")},
+            "files": [flow.get("file")],
+            "fingerprint": "taint",
+            "occurrences": [
+                {
+                    "file": flow["file"],
+                    "line": flow["sink_line"],
+                    "status": "new",
+                    "sarif_matches": [[None, text_hash(str(flow.get("snippet") or ""))]],
+                }
+            ],
+        }
+        for flow in payload.get("taint_findings") or []
+    ]
+
+
 def _invocation(payload: dict[str, Any]) -> dict[str, Any]:
     """The run's honesty record.
 
@@ -274,7 +334,8 @@ def scan_payload_to_sarif(
     provenance a security-scan consumer trusts, not just embedded unlabeled in ``tool_version``
     -- so when set, ``run.properties.tensorGrepVersionUnavailable`` is stamped ``True``.
     """
-    findings = payload.get("findings") or []
+    findings = [*(payload.get("findings") or []), *_taint_findings(payload)]
+    seen_identities: dict[str, int] = {}
 
     rules: list[dict[str, Any]] = []
     rule_index_by_id: dict[str, int] = {}
@@ -317,37 +378,52 @@ def scan_payload_to_sarif(
             # Catalogued in driver.rules above; a rule that did not fire is not an alert.
             continue
 
-        result: dict[str, Any] = {
-            "ruleId": rule_id,
-            "ruleIndex": rule_index_by_id[rule_id],
-            "level": level,
-            "message": {"text": message},
-        }
-
-        locations = _finding_locations(finding, base_path)
-        if locations:
-            result["locations"] = locations
-
-        fingerprint = finding.get("fingerprint")
-        if isinstance(fingerprint, str) and fingerprint:
-            result["partialFingerprints"] = {FINGERPRINT_KEY: fingerprint}
-
-        if finding.get("status") == "suppressed":
-            # SARIF 2.1.0 section 3.27.23: a result carrying a non-empty `suppressions` array is
-            # suppressed. `external` is the correct kind -- the suppression came from a file
-            # supplied on the command line, not from an in-source annotation.
-            result["suppressions"] = [{"kind": "external"}]
-
         properties: dict[str, Any] = {}
         if unmapped_severity is not None:
             properties["tensorGrepUnmappedSeverity"] = unmapped_severity
-        matches = finding.get("matches")
-        if isinstance(matches, int):
-            properties["tensorGrepMatchCount"] = matches
-        if properties:
-            result["properties"] = properties
+        if isinstance(matches_value, int):
+            properties["tensorGrepMatchCount"] = matches_value
+        # The value baseline and suppression files use: one per rule, not per result.
+        fingerprint = finding.get("fingerprint")
+        if not isinstance(fingerprint, str):
+            fingerprint = ""
+        if fingerprint and fingerprint != "taint":
+            properties["tensorGrepFingerprint"] = fingerprint
 
-        results.append(result)
+        for location, digest, status in _occurrence_results(finding, base_path):
+            result: dict[str, Any] = {
+                "ruleId": rule_id,
+                "ruleIndex": rule_index_by_id[rule_id],
+                "level": level,
+                "message": {"text": message},
+            }
+            if location is not None:
+                result["locations"] = [location]
+
+            if fingerprint:
+                # Rule, file and matched text, then the ordinal among identical ones: stable
+                # when lines move or other files gain matches, distinct for every result.
+                physical = (location or {}).get("physicalLocation", {})
+                identity = json.dumps([
+                    rule_id,
+                    finding.get("language"),
+                    physical.get("artifactLocation", {}).get("uri"),
+                    digest or physical.get("region", {}).get("startLine"),
+                ])
+                ordinal = seen_identities.get(identity, 0)
+                seen_identities[identity] = ordinal + 1
+                result["partialFingerprints"] = {
+                    FINGERPRINT_KEY: hashlib.sha256(f"{identity}{ordinal}".encode()).hexdigest()
+                }
+
+            # SARIF 2.1.0 section 3.27.23: a non-empty `suppressions` array means suppressed.
+            # `external` came from a file on the command line, `inSource` from a comment.
+            if status in ("suppressed", "inline-suppressed"):
+                kind = "external" if status == "suppressed" else "inSource"
+                result["suppressions"] = [{"kind": kind}]
+            if properties:
+                result["properties"] = properties
+            results.append(result)
 
     driver: dict[str, Any] = {
         "name": _TOOL_NAME,
@@ -361,6 +437,7 @@ def scan_payload_to_sarif(
         "tool": {"driver": driver},
         "invocations": [_invocation(payload)],
         "results": results,
+        "columnKind": "unicodeCodePoints",
     }
 
     run_properties: dict[str, Any] = {}

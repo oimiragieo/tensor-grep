@@ -619,6 +619,7 @@ def scan(
             include_evidence_snippets=include_evidence_snippets,
             max_evidence_snippets_per_file=max_evidence_snippets_per_file,
             max_evidence_snippet_chars=max_evidence_snippet_chars,
+            include_sarif_matches=sarif,
         )
     except BroadScanRefusedError as exc:
         _scan_err("broad_scan_refused", str(exc), 2)
