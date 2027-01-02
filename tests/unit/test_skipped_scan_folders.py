@@ -116,12 +116,35 @@ def test_every_scan_output_reports_a_skipped_folder(tmp_path, output, beside):
     assert "skips these folders by name: build" in json.dumps(invocation)
 
 
-def test_ruleset_scan_glob_limits_which_skipped_folders_count(tmp_path):
+@pytest.mark.parametrize("hidden", ["build/k.py", "build/build/k.py"])
+def test_ruleset_scan_glob_limits_which_skipped_folders_count(tmp_path, hidden):
     _write(tmp_path, "src/ok.py", text=SOURCE)
-    _write(tmp_path, "build/k.py", text=SOURCE)
+    _write(tmp_path, hidden, text=SOURCE)
 
     assert _scan(tmp_path, "--glob", "src/**")[0] == 0
     assert _scan(tmp_path, "--glob", "build/**", "--glob", "src/**")[0] == 2
+
+
+def test_a_glob_that_overrides_an_ignore_file_also_counts_in_a_skipped_folder(tmp_path):
+    _write(tmp_path, "ok.py", "build/k.py", text=SOURCE)
+    _write(tmp_path, ".gitignore", text="*.py\n")
+
+    code, payload = _scan(tmp_path, "--glob", "*.py")
+
+    assert code == 2
+    assert "build" in payload["remediation"]
+
+
+def test_a_large_ignore_file_that_does_not_apply_leaves_the_scan_complete(tmp_path):
+    repo = tmp_path / "repo"
+    _write(repo, "proj/ok.py", text=SOURCE)
+    _write(repo, ".git/HEAD", text="ref: refs/heads/main\n")
+    _write(tmp_path, ".gitignore", ".ignore", text="x\n" * 100)
+    _write(repo, ".ignore", text="x\n" * 100)
+    scanner = DirectoryScanner(SearchConfig(ast=True), gitignore_max_bytes=50)
+
+    assert [Path(p).name for p in scanner.walk(str(repo / "proj"))] == ["ok.py"]
+    assert not scanner.gitignore_truncated
 
 
 @pytest.mark.parametrize(
