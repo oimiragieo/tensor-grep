@@ -764,6 +764,8 @@ def _execute_search_command(
             else config
         )
         native_walk_deadline = compute_native_walk_deadline()
+        if config.ast:
+            cast(Any, backend).collect_scan = True
         for current_file in candidate_files_ordered:
             if native_walk_deadline_exceeded(native_walk_deadline):
                 timeout_seconds = configured_ripgrep_timeout_seconds()
@@ -832,6 +834,15 @@ def _execute_search_command(
         # (e.g. `--files-without-match` or semantic zero-match fallback). `unreadable_path`
         # outranks budget causes such as `timeout` per docs/CONTRACTS.md.
         _merge_scanner_incompleteness()
+        if config.ast:
+            from tensor_grep.cli.marked_text import disclose_unsearched_sources
+
+            reason_before = all_results.incomplete_reason
+            disclose_unsearched_sources(
+                all_results, backend, paths_to_search, candidate_files_ordered, config
+            )
+            if all_results.incomplete_reason != reason_before:
+                sys.stderr.write(f"tg: {all_results.incomplete_reason}\n")
 
     is_count_mode = bool(config.count or config.count_matches)
     is_file_list_mode = bool(files_with_matches or files_without_match)

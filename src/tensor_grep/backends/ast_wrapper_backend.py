@@ -4,8 +4,9 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -122,9 +123,56 @@ def _batch_file_paths(
     return batches
 
 
-# `--inspect entity` lines on stderr. A file name may itself hold a newline.
-_SCANNED_FILE = re.compile(r"^sg: entity\|file\|(.*?): language=[^\r\n:]+\r?\n?", re.M | re.S)
-_INSPECT_LINE = re.compile(r"^sg: (?:entity|summary)\|[^\n]*\n?", re.M)
+# `--inspect entity` writes `sg: ...` lines on stderr. The name is matched up to the end of the
+# line, because a file name may itself hold ": language=" or a newline.
+_TRACE_START = re.compile(r"^sg: ", re.M)
+# Newer ast-grep names each skipped file with its reason; older ones only count them.
+_TRACED_FILE = re.compile(
+    r"entity\|file\|(.*?): (?:language=\w+|skipped=(\w+))\r?$\n?", re.M | re.S
+)
+_FILE_COUNTS = re.compile(
+    r"summary\|file: scannedFileCount=(\d+),skippedFileCount=(\d+)\r?$\n?", re.M
+)
+
+
+@dataclass
+class ScanReport:
+    """What ast-grep said about the files of one search."""
+
+    files: list[str] = field(default_factory=list)  # as ast-grep named them
+    skipped: int = 0  # it could not search these and did not say which
+    reasons: list[tuple[str, str]] = field(default_factory=list)  # skipped files it did name
+    missing: int = 0  # counted as scanned, but not named
+    unlisted: list[str] = field(default_factory=list)  # passed by name and not named
+    piped: list[str] = field(default_factory=list)  # tg read these itself
+    uncounted: bool = False
+    unsupported: bool = False
+
+
+def _read_trace(stderr: str, report: ScanReport) -> str:
+    """Add the trace in ``stderr`` to ``report``; return the rest of ``stderr``."""
+    head, *chunks = _TRACE_START.split(stderr)
+    kept, named, explained, counts = [head], 0, 0, None
+    for chunk in chunks:
+        if traced := _TRACED_FILE.match(chunk):
+            if traced[2]:
+                report.reasons.append((traced[1], traced[2]))
+                explained += 1
+            else:
+                report.files.append(traced[1])
+            named += 1
+            kept.append(chunk[traced.end() :])
+        elif summary := _FILE_COUNTS.match(chunk):
+            counts = int(summary[1]), int(summary[2])
+            kept.append(chunk[summary.end() :])
+        else:
+            kept.append(chunk.partition("\n")[2])
+    if counts is None:
+        report.uncounted = True
+    else:
+        report.skipped += max(0, counts[1] - explained)
+        report.missing += max(0, counts[0] - named)
+    return "".join(kept)
 
 
 def _is_ast_grep_sg_binary(binary: str) -> bool:
@@ -172,8 +220,9 @@ class AstGrepWrapperBackend(ComputeBackend):
     This bypasses the heavy PyTorch Geometric setup for simple, fast structural searches.
     """
 
-    # Set to a list to collect the files ast-grep itself says it scanned.
-    scanned_files: list[str] | None = None
+    # Set `collect_scan` before a search to get `scan_report` for it.
+    collect_scan = False
+    scan_report: ScanReport | None = None
 
     def __init__(self) -> None:
         self._resolved_binary_name: str | None = None
@@ -626,14 +675,17 @@ class AstGrepWrapperBackend(ComputeBackend):
             raise BackendExecutionError(f"ast-grep command failed to run: {exc}") from exc
 
     def _run_listing_files(self, cmd: list[str], lang: str) -> subprocess.CompletedProcess[str]:
-        """Run a path search; when asked, collect ast-grep's file list and hide its trace."""
-        if self.scanned_files is None:
+        """Run a path search; when asked, record what ast-grep says about its files."""
+        if not self.collect_scan:
             return self._run_ast_grep_command(cmd, input_text=None)
-        # `scan` traces only the files it could read, so a multiline pattern lists through `run`.
+        report = self.scan_report = self.scan_report or ScanReport()
+        if report.unsupported:
+            return self._run_ast_grep_command(cmd, input_text=None)
+        paths = cmd[cmd.index("--") + 1 :]
+        # `scan` names only the files it could read, so a multiline pattern lists through `run`.
         listing = cmd
         if cmd[1] == "scan":
-            paths = cmd[cmd.index("--") :]
-            listing = [cmd[0], "run", "--json", "-p", "tg_list_files", "--lang", lang, *paths]
+            listing = [cmd[0], "run", "--json", "-p", "tg_list_files", "--lang", lang, "--", *paths]
         traced = [*listing[:2], "--inspect", "entity", *listing[2:]]
         result = self._run_ast_grep_command(traced, input_text=None)
         if result.returncode == 2 and "'--inspect'" in result.stderr:
@@ -642,12 +694,20 @@ class AstGrepWrapperBackend(ComputeBackend):
                 "not decode are not reported; upgrade to ast-grep 0.39 or newer.",
                 file=sys.stderr,
             )
-            self.scanned_files = None
+            report.unsupported = True
             return self._run_ast_grep_command(cmd, input_text=None)
-        self.scanned_files.extend(_SCANNED_FILE.findall(result.stderr))
+        # A rejected query has no file list, and `_raise_for_nonzero` reports it.
+        target = report if result.returncode in (0, 1) else ScanReport()
+        files_before, reasons_before = len(target.files), len(target.reasons)
+        missing_before = target.missing
+        stderr = _read_trace(result.stderr, target)
+        if target.missing > missing_before:
+            named = target.files[files_before:]
+            named += [path for path, _ in target.reasons[reasons_before:]]
+            unnamed = Counter(paths) - Counter(named)
+            target.unlisted.extend(unnamed.elements())
         if listing is not cmd:
             return self._run_ast_grep_command(cmd, input_text=None)
-        stderr = _INSPECT_LINE.sub("", _SCANNED_FILE.sub("", result.stderr))
         return subprocess.CompletedProcess(result.args, result.returncode, result.stdout, stderr)
 
     def search_project(self, root_path: str, config_path: str) -> dict[str, SearchResult]:
@@ -913,8 +973,9 @@ class AstGrepWrapperBackend(ComputeBackend):
                         partial = self._raise_for_nonzero(result)
                         batch_results.append(self._parse_result(result.stdout, partial=partial))
             batch_results += [self._search_piped(path, pattern, config) for path in piped]
-            if self.scanned_files is not None:
-                self.scanned_files.extend(piped)
+            if self.collect_scan:
+                self.scan_report = self.scan_report or ScanReport()
+                self.scan_report.piped.extend(piped)
             if len(batch_results) == 1 and not piped:
                 return self._cap_to_max_count(batch_results[0], config)
             return self._cap_to_max_count(self._merge_results(batch_results), config)

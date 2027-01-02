@@ -174,6 +174,8 @@ def _routing_envelope(result: SearchResult) -> dict[str, object]:
             envelope["incomplete_reason_class"] = result.incomplete_reason_class
     if getattr(result, "ast_enrichment_truncated", False):
         envelope["ast_enrichment_truncated"] = True
+    if result.skipped_files_note:
+        envelope["skipped_files_note"] = result.skipped_files_note
     if getattr(result, "install_state", None) is not None:
         envelope["install_state"] = result.install_state
     return envelope
@@ -275,6 +277,7 @@ class JsonFormatter(OutputFormatter):
             "incomplete_reason",
             "incomplete_reason_class",
             "ast_enrichment_truncated",
+            "skipped_files_note",
             "install_state",
         ):
             if key in envelope:
@@ -363,7 +366,13 @@ class NdjsonFormatter(OutputFormatter):
             disclosure: dict[str, object] = {
                 key: value
                 for key, value in envelope.items()
-                if key in ("result_incomplete", "incomplete_reason", "incomplete_reason_class")
+                if key
+                in (
+                    "result_incomplete",
+                    "incomplete_reason",
+                    "incomplete_reason_class",
+                    "skipped_files_note",
+                )
             }
             if result.binary_match_files > 0:
                 disclosure["binary_match_files"] = result.binary_match_files

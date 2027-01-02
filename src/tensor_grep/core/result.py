@@ -146,6 +146,8 @@ class SearchResult:
     path_was_defaulted: bool = False
     scope_note: str | None = None
     ast_enrichment_truncated: bool = False
+    # Advisory: files an old ast-grep skipped could not be checked. Not an incompleteness.
+    skipped_files_note: str | None = None
     routing_gpu_device_ids: list[int] = field(default_factory=list)
     routing_gpu_chunk_plan_mb: list[tuple[int, int]] = field(default_factory=list)
     routing_distributed: bool = False

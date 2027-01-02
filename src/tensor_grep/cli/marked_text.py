@@ -140,69 +140,139 @@ def _printable(name: str) -> str:
     return "".join(char if char.isprintable() else repr(char)[1:-1] for char in name)
 
 
+_UNCHECKED = "could not be checked"
+_SKIP_REASONS = {"fileTooLarge": "too large", "ioError": _UNCHECKED, "permissionDenied": _UNCHECKED}
+_ENCODINGS = {"UTF-16", "UTF-32", "not valid UTF-8"}
+
+
+def _why_skipped(file_path: str) -> tuple[bool, str | None]:
+    """Whether this non-empty file is one ast-grep could not search, and what to call that."""
+    from tensor_grep.cli.ast_scan import _undecodable_ast_scope_files
+    from tensor_grep.cli.output_envelope import _looks_like_binary_path
+
+    errors: list[Exception] = []
+    unreadable = SimpleNamespace(record=errors.append)
+    bad = _undecodable_ast_scope_files([file_path], None, unreadable)
+    if errors:
+        return True, _UNCHECKED
+    if not bad:
+        return False, None
+    if wide := _wide_encoding(file_path):  # a UTF-16/32 mark is never valid UTF-8
+        return True, wide
+    silent = encoding_mark(file_path) == "utf-16" or _looks_like_binary_path(file_path)
+    return True, None if silent else "not valid UTF-8"
+
+
+def _parses(file_path: str, languages: set[str]) -> bool:
+    """Whether ast-grep opens a file passed by name; unlike its folder walk, case matters."""
+    from tensor_grep.cli.ast_scan import _AST_GREP_LANGUAGE_SUFFIXES
+
+    suffix = Path(file_path).suffix
+    return any(suffix in _AST_GREP_LANGUAGE_SUFFIXES.get(name, ()) for name in languages)
+
+
 def disclose_unsearched_sources(
     result: SearchResult,
     backend: object,
-    search_path: str,
+    named_paths: list[str],
     candidate_files: list[str] | None,
     config: SearchConfig,
 ) -> bool:
-    """Mark a `tg run` result incomplete for files the engine could not decode; True if it did.
+    """Mark a structural result incomplete for files the engine did not search.
 
-    ast-grep names its own files (`scanned_files`) and reads only UTF-8. The native engine
-    searches `candidate_files` and decodes them lossily, so only UTF-16/32 hides text from it.
+    ast-grep reports how many files it skipped (``scan_report``), and only then are files reopened.
+    The native engine searches ``candidate_files`` and decodes them lossily, so only UTF-16/32
+    hides text from it. True means this is the only cause of incompleteness.
     """
+    from tensor_grep.backends.ast_backend import normalize_ast_language
+    from tensor_grep.cli.ast_scan import _AST_GREP_LANGUAGE_SUFFIXES, _ast_grep_language_applies
+
     if config.ast_stdin:
         return False
     wrapper = type(backend).__name__ == "AstGrepWrapperBackend"
-    listed: list[str] = getattr(backend, "scanned_files", None) or []
-    if wrapper:
-        cast(Any, backend).scanned_files = None
-    if os.path.isfile(search_path):  # a named file counts whatever its suffix
-        files = [search_path]
-    elif wrapper:
-        files = listed
-    else:
-        from tensor_grep.backends.ast_backend import normalize_ast_language
-        from tensor_grep.cli.ast_scan import (
-            _AST_GREP_LANGUAGE_SUFFIXES,
-            _ast_grep_language_applies,
+    languages = (
+        {normalize_ast_language(config.lang)} if config.lang else set(_AST_GREP_LANGUAGE_SUFFIXES)
+    )
+    found: dict[str, set[str]] = {}
+    notes: list[str] = []
+
+    def check(path: str) -> bool:
+        explained, kind = _why_skipped(path) if wrapper else (False, _wide_encoding(path))
+        if kind:
+            found.setdefault(kind, set()).add(path)
+        return explained
+
+    for path in named_paths:  # a file the user named counts whatever its suffix
+        if os.path.isfile(path):
+            check(path)
+    if not wrapper:
+        for path in candidate_files or []:
+            if _ast_grep_language_applies(languages, path):
+                check(path)
+    elif report := getattr(backend, "scan_report", None):
+        cast(Any, backend).scan_report = None
+        for path in report.piped:
+            check(path)
+        for path, why in report.reasons:
+            if why == "invalidUtf8":
+                if not check(path):
+                    found.setdefault(_UNCHECKED, set()).add(path)
+            elif why != "emptyFile":
+                kind = _SKIP_REASONS.get(why, f"marked {why} by ast-grep")
+                found.setdefault(kind, set()).add(path)
+        if report.unsupported:
+            result.skipped_files_note = (
+                "This ast-grep cannot list the files it scanned, so files it skipped were not "
+                "checked; upgrade to ast-grep 0.39 or newer."
+            )
+        remaining = report.skipped
+        if remaining:
+            pending: list[str] = []
+            for path in report.files:  # empty files are skipped too, and cost only a stat
+                try:
+                    size = os.stat(path).st_size
+                except OSError:
+                    found.setdefault(_UNCHECKED, set()).add(path)
+                    remaining -= 1
+                    continue
+                if size:
+                    pending.append(path)
+                else:
+                    remaining -= 1
+            for path in pending:
+                if remaining <= 0:
+                    break
+                remaining -= check(path)
+        if remaining > 0:
+            notes.append(
+                f"ast-grep skipped {remaining} file(s) for a reason tg could not find "
+                "(for example, too large)"
+            )
+        missing = report.missing - sum(
+            os.path.isfile(path) and not _parses(path, languages) for path in report.unlisted
         )
+        if missing > 0:
+            notes.append(
+                f"ast-grep scanned {missing} file(s) that it did not name, so they were not checked"
+            )
+        if report.uncounted:
+            notes.append("ast-grep did not say how many files it skipped")
 
-        languages = (
-            {normalize_ast_language(config.lang)}
-            if config.lang
-            else set(_AST_GREP_LANGUAGE_SUFFIXES)
-        )
-        files = [
-            path for path in candidate_files or [] if _ast_grep_language_applies(languages, path)
-        ]
-
-    if wrapper:  # reads each file once; a UTF-16/32 mark is never valid UTF-8
-        from tensor_grep.cli.ast_scan import _undecodable_ast_scope_files
-
-        # An unreadable file already has ast-grep's own warning.
-        quiet = SimpleNamespace(record=lambda exc: None)
-        files = _undecodable_ast_scope_files(files, None, quiet)
-
-    from tensor_grep.cli.output_envelope import _looks_like_binary_path
-
-    missed: dict[str, list[str]] = {}
-    for path in files:
-        if wide := _wide_encoding(path):
-            missed.setdefault(wide, []).append(path)
-        elif wrapper and encoding_mark(path) != "utf-16" and not _looks_like_binary_path(path):
-            missed.setdefault("not valid UTF-8", []).append(path)
-    if not missed or result.result_incomplete:  # an earlier cause keeps its reason
+    parts = [
+        f"{len(paths)} file(s) "
+        + (kind if kind == _UNCHECKED else f"are {kind} and were not searched")
+        + f" (e.g. {', '.join(_printable(path) for path in sorted(paths)[:5])})"
+        for kind, paths in sorted(found.items())
+    ] + notes
+    if not parts:
+        return False
+    reason = "; ".join(parts)
+    if _ENCODINGS & set(found):
+        reason += "; re-encode them as UTF-8 or exclude them from PATH."
+    if result.result_incomplete:  # an earlier cause keeps its class
+        result.incomplete_reason = f"{result.incomplete_reason}; {reason}"
         return False
     result.result_incomplete = True
     result.incomplete_reason_class = "unreadable_path"
-    result.incomplete_reason = (
-        "; ".join(
-            f"{len(paths)} file(s) are {kind} and were not searched "
-            f"(e.g. {', '.join(_printable(path) for path in sorted(paths)[:5])})"
-            for kind, paths in sorted(missed.items())
-        )
-        + "; re-encode them as UTF-8 or exclude them from PATH."
-    )
+    result.incomplete_reason = reason
     return True
