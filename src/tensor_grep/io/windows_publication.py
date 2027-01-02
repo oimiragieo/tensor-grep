@@ -581,7 +581,6 @@ def write_private_bytes_atomic(
     import msvcrt
 
     from tensor_grep.io import winsec
-
     from tensor_grep.io.confined import sibling_name
 
     tmp = path.with_name(sibling_name(path.name, f".{uuid4().hex}.tmp"))
