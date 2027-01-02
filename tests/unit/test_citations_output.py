@@ -41,6 +41,19 @@ def _assert_citation_envelope(raw: str) -> dict[str, object]:
     return payload
 
 
+def test_a_constant_is_cited_with_all_its_lines(tmp_path: Path) -> None:
+    path = tmp_path / "conf.py"
+    path.write_text("RETRY_LIMITS = {\n    'a': 1,\n}\n", encoding="utf-8")
+    source = {"file": str(path), "name": "RETRY_LIMITS", "kind": "constant"}
+    source |= {"start_line": 1, "end_line": 3}
+
+    from tensor_grep.cli.citations import payload_citations
+
+    envelope = payload_citations({"query": "limits", "sources": [source]}, tmp_path)
+
+    assert [(c["start_line"], c["end_line"]) for c in envelope["citations"]] == [(1, 3)]
+
+
 def test_adjacent_reverse_ranked_ranges_merge_without_losing_lines(tmp_path: Path) -> None:
     from tensor_grep.cli.citations import citation_envelope
 
