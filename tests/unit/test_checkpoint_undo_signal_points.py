@@ -211,3 +211,26 @@ def test_ctrl_c_during_a_failing_call_still_rolls_back(
 
     assert signal_cleanup.signalled()
     assert _left(root) == WORKING
+
+
+def test_ctrl_c_after_the_last_file_still_removes_the_emptied_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, checkpoint_id = _project(tmp_path)
+    (root / "added").mkdir()
+    (root / "added/new.txt").write_bytes(b"added\n")
+    prune = checkpoint_store.prune_emptied_folders
+
+    def ctrl_c_then_prune(*args: Any) -> None:
+        signal.raise_signal(signal.SIGINT)
+        prune(*args)
+
+    monkeypatch.setattr(checkpoint_store, "prune_emptied_folders", ctrl_c_then_prune)
+
+    try:
+        checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+    except KeyboardInterrupt:  # would end the whole test run
+        pytest.fail("the undo was complete and stayed unfinished")
+
+    assert signal_cleanup.signalled()
+    assert _left(root) == {**SNAPSHOT, "gone": None}
