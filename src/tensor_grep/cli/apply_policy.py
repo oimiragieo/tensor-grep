@@ -474,32 +474,52 @@ def _parse_policy_command(command: str) -> list[str]:
     return shlex.split(stripped, posix=True)
 
 
-def _policy_quote_arg(value: str) -> str:
-    if os.name == "nt":
-        return subprocess.list2cmdline([value])
-    return shlex.quote(value)
-
-
 def _file_placeholder_present(command: str) -> bool:
     return "$file" in command or "{file}" in command
 
 
-def _fill_file_placeholders(command: str, file_arg: str) -> str:
-    """Replace every ``$file``/``{file}`` with the quoted name, in one pass."""
-    # A placeholder the operator quoted as a whole argument gives up those quotes to ours.
-    quotes = '"' if os.name == "nt" else "\"'"
+_FILE_PLACEHOLDER = re.compile(r"\$file|\{file\}")
+# A file name made of these means the same inside code as outside it.
+_PLAIN_NAME = re.compile(r"[\w./\\:-]+" if os.name == "nt" else r"[\w./-]+")
+# These run their arguments as commands or code; PowerShell and make go by prefix and suffix.
+_WRAPPERS = {"cmd", "ssh", "wsl", "parallel", "watch"}
 
-    def fill(match: re.Match[str]) -> str:
-        # list2cmdline adds quotes only around spaces; no Windows file name holds a `"`.
-        if match[1] and os.name == "nt":
-            return f'"{file_arg}"'
-        return _policy_quote_arg(file_arg)
 
-    return re.sub(
-        rf"(?<![^\s=])([{quotes}])(?:\$file|\{{file\}})\1(?!\S)|\$file|\{{file\}}",
-        fill,
-        command,
+def _fill_file_placeholders(argv: list[str], file_arg: str) -> list[str]:
+    """Put the name into the already split arguments, in one pass."""
+    return [_FILE_PLACEHOLDER.sub(lambda _: file_arg, argument) for argument in argv]
+
+
+def _runs_its_arguments(argument: str) -> bool:
+    program = re.split(r"[\\/]", argument)[-1].lower()
+    program = re.sub(r"\.(exe|com|cmd|bat)$", "", program)
+    return (
+        program in _WRAPPERS
+        or program.startswith(("pwsh", "powershell"))
+        or program.endswith("make")
     )
+
+
+def _needs_plain_name(argv: list[str]) -> bool:
+    """For this split command, may the file name be anything (False) or only plain (True)?
+
+    Anything only where each placeholder is a complete argument with, before it, no option, no
+    ``eval`` and no program that runs its arguments.
+    """
+    options = ("-", "/") if os.name == "nt" else ("-",)
+    plain_only = False
+    for index, argument in enumerate(argv):
+        if _FILE_PLACEHOLDER.search(argument) and (
+            plain_only or index == 0 or not _FILE_PLACEHOLDER.fullmatch(argument)
+        ):
+            return True
+        plain_only = (
+            plain_only
+            or argument.startswith(options)
+            or argument == "eval"
+            or _runs_its_arguments(argument)
+        )
+    return False
 
 
 def _path_is_under(path: Path, root: Path) -> bool:
@@ -579,10 +599,15 @@ def _policy_command_instances(
             detail=f"{name} command uses a file placeholder but requires at least one edited file.",
         )
 
-    instances: list[tuple[str | None, str]] = []
-    for file_arg in edited_files:
-        instances.append((file_arg, _fill_file_placeholders(command, file_arg)))
-    return instances, None
+    # The command is split before the names go in, so each stays in its argument.
+    try:
+        argv = _parse_policy_command(command)
+    except ValueError as exc:
+        return [], _command_result(
+            passed=False, detail=f"{name} command could not be parsed: {exc}."
+        )
+    join = subprocess.list2cmdline if os.name == "nt" else shlex.join
+    return [(file, join(_fill_file_placeholders(argv, file))) for file in edited_files], None
 
 
 def _search_path_without_cwd() -> str:
@@ -725,14 +750,15 @@ def resolve_git(root: str | Path | None = None) -> tuple[str | None, str | None]
 def _run_policy_command(
     name: str, command: str, cwd: Path, timeout: int, inserted: str | None = None
 ) -> dict[str, object]:
-    """Run one policy command. ``inserted`` is the file name tg substituted into it, if any."""
+    """Run one policy command. ``inserted`` is the file name for its placeholders, if any."""
     try:
-        argv = _parse_policy_command(command)
+        template = _parse_policy_command(command)
     except ValueError as exc:
         return _command_result(
             passed=False,
             detail=f"{name} command could not be parsed: {exc}.",
         )
+    argv = template if inserted is None else _fill_file_placeholders(template, inserted)
 
     # CWE-427: resolve argv[0] against PATH to an absolute path BEFORE spawning. subprocess.run
     # with a relative argv[0] and cwd=<target repo> lets a shadow executable planted in the
@@ -781,6 +807,17 @@ def _run_policy_command(
         refusal = batch_argument_refusal(str(resolved_path), [("edited file name", inserted)])
         if refusal is not None:
             return _command_result(passed=False, detail=f"{name} command not run: {refusal}.")
+        if not _PLAIN_NAME.fullmatch(inserted) and _needs_plain_name(template):
+            return _command_result(
+                passed=False,
+                detail=(
+                    f"{name} command not run: the file name {inserted!r} is not plain, and could "
+                    "be read as code or as an option here. Put $file before the options, all of "
+                    "them, as in eslint $file --fix. After eval, PowerShell, cmd, ssh, wsl, make, "
+                    "parallel or watch only plain names are accepted. python -m mypy $file takes "
+                    "plain names only; use mypy $file."
+                ),
+            )
     # SENTINEL RETIREMENT (2026-08-01 backlog campaign): no `--` separator is inserted here,
     # deliberately. The CWE-88 argv-sentinel census is keyed on the artifact "OUR flags plus an
     # UNTRUSTED positional appended to a tool WE chose" (rg/ast-grep invocations). This argv is
@@ -1125,11 +1162,15 @@ def _run_apply_policy(
 
         per_file_results: list[dict[str, object]] = []
         for file_arg, expanded_command in instances:
-            # An injected runner keeps its four arguments; only the built-in one checks names.
-            extra = {"inserted": file_arg} if run_command is _run_policy_command else {}
-            result = dict(
-                run_command(name, expanded_command, working_root, policy.timeout, **extra)
-            )
+            # The built-in runner splits the operator's command and then inserts the name; an
+            # injected runner keeps its four arguments and gets the filled command line.
+            if run_command is _run_policy_command:
+                raw = _run_policy_command(
+                    name, command, working_root, policy.timeout, inserted=file_arg
+                )
+            else:
+                raw = run_command(name, expanded_command, working_root, policy.timeout)
+            result = dict(raw)
             result["file"] = file_arg
             result["command"] = expanded_command
             per_file_results.append(result)

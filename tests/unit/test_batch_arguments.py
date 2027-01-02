@@ -39,8 +39,8 @@ def _lint(repo: Path, command: str, file_name: str) -> list[dict[str, object]]:
     )
     assert error is None
     return [
-        apply_policy._run_policy_command("lint", text, repo, 60, inserted=file_arg)
-        for file_arg, text in instances
+        apply_policy._run_policy_command("lint", command, repo, 60, inserted=file_arg)
+        for file_arg, _rendered in instances
     ]
 
 
@@ -66,6 +66,19 @@ def test_an_ordinary_file_name_still_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_name: str
 ) -> None:
     repo = _project(tmp_path, monkeypatch)
+
+    results = _lint(repo, "lint {file}", file_name)
+
+    assert results[0]["passed"], results
+    assert file_name in (tmp_path / "tools" / "got.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("file_name", ["app/(group)/[id]/page.tsx", "$slug.tsx"])
+def test_web_project_names_reach_a_batch_wrapper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_name: str
+) -> None:
+    repo = _project(tmp_path, monkeypatch)
+    (repo / file_name).parent.mkdir(parents=True, exist_ok=True)
 
     results = _lint(repo, "lint {file}", file_name)
 
