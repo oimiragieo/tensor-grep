@@ -947,7 +947,7 @@ def _test_reference_evidence(
         return False
     if payload.get("no_match"):
         return False
-    if blocking_gaps(payload.get("resolution_gaps") or [], answer_empty=not any(reference_groups)):
+    if blocking_gaps(payload.get("resolution_gaps") or [], answer_empty=True):
         return False
     import_scan_unreadable = repo_map._UnreadablePathFlag()
     imports_complete = _python_import_reference(

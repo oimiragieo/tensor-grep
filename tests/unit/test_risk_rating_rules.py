@@ -113,3 +113,25 @@ def test_getattr_in_a_file_that_cannot_reach_the_module_stays_complete(tmp_path:
 
     assert payload["risk_cap_evidence"] == "complete"
     assert payload["risk_tier"] == "low"
+
+
+_CALL = "from core import run\n\ndef {}():\n    return run()\n"
+
+
+@pytest.mark.parametrize(
+    ("path", "second"),
+    [
+        ("wide.py", _CALL.format("two").encode("utf-16")),
+        ("dist/built.py", _CALL.format("two")),
+        ("wide.js", "export function two() {\n  return run();\n}\n".encode("utf-16")),
+    ],
+    ids=["utf16", "skipped_folder", "utf16_js"],
+)
+def test_one_readable_caller_does_not_hide_an_unread_one(
+    path: str, second: str | bytes, tmp_path: Path
+) -> None:
+    files = {"core.py": _CORE, "one.py": _CALL.format("one"), path: second}
+    payload = _impact(tmp_path, files, {"core.py": 2})
+
+    assert _RANK[payload["risk_tier"]] >= _RANK["high"]
+    assert "incomplete_evidence" in payload["risk_reasons"]

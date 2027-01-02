@@ -54,7 +54,11 @@ from tensor_grep.cli.repo_map import (
     build_repo_map,
     build_symbol_blast_radius_from_map,
 )
-from tensor_grep.cli.repo_map_coverage_gaps import reuse_skipped_folder_names, target_file_gaps
+from tensor_grep.cli.repo_map_coverage_gaps import (
+    reuse_skipped_folder_names,
+    skipped_folder_gaps,
+    target_file_gaps,
+)
 from tensor_grep.cli.subprocess_policy import (
     configured_git_timeout_seconds,
     deadline_capped_timeout_seconds,
@@ -1281,6 +1285,12 @@ def build_diff_blast_radius(
 
             if radius_is_doubtful(sym_radius):
                 symbol_evidence_complete = False
+
+        # `dist/` and the like are not walked: a use there is in no count.
+        if skipped_folder_gaps(
+            repo_m, symbol_name, third_party=False, deadline_monotonic=deadline_monotonic
+        ):
+            symbol_evidence_complete = False
 
         if sym_radius.get("partial"):
             partial = True
