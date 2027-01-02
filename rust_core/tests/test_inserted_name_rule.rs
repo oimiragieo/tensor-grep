@@ -267,3 +267,93 @@ fn the_rows_for_characters_outside_ascii() {
         }
     }
 }
+
+const DATA: &str = "tool $file";
+const AFTER_AN_OPTION: &[&str] = &[
+    "eslint --fix $file",
+    "ruff check --fix $file",
+    "mypy --strict $file",
+    r#"sh -c "cat $file""#,
+];
+
+/// Whether `template` takes `<base>/<above>/project/<below>`, a repository when `repository`.
+fn takes(above: &str, below: &str, repository: bool, template: &str) -> bool {
+    let base = tempfile::tempdir().unwrap();
+    let project = base.path().join(above).join("project");
+    let file = project.join(below);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "x").unwrap();
+    if repository {
+        std::fs::create_dir(project.join(".git")).unwrap();
+    }
+    inserted_name_refusal(
+        &split_validation_command_argv(template),
+        Path::new("tool"),
+        file.to_str().unwrap(),
+        &project,
+    )
+    .is_none()
+}
+
+#[test]
+fn folder_names_above_a_repository_do_not_count() {
+    let full_width = "a\u{ff02}b";
+    // (folder above the project, taken in a repository after an option)
+    for (above, taken) in [
+        ("a (b)", true),
+        ("o'brien", true),
+        ("R&D", true),
+        ("a;b", true),
+        (full_width, true),
+        // Still refused there: a folder unpacked below one may bring its own `.git`.
+        ("a$(x)", false),
+        ("a${x}", false),
+        ("a`b", false),
+    ] {
+        assert!(takes(above, "a.py", true, DATA), "{above}");
+        for template in AFTER_AN_OPTION {
+            assert_eq!(
+                takes(above, "a.py", true, template),
+                taken,
+                "{above} {template}"
+            );
+        }
+        // Without a repository the whole path is judged, as before.
+        let code_page = above == full_width && cfg!(windows);
+        assert_eq!(takes(above, "a.py", false, DATA), !code_page, "{above}");
+        for template in AFTER_AN_OPTION {
+            let expected = above == full_width && !cfg!(windows);
+            assert_eq!(
+                takes(above, "a.py", false, template),
+                expected,
+                "{above} {template}"
+            );
+        }
+    }
+}
+
+#[test]
+fn folder_names_inside_a_repository_still_count() {
+    for below in ["a (b)/x.py", "app/(group)/page.tsx", "a;b/x.py"] {
+        assert!(takes("up", below, true, DATA), "{below}");
+        for template in AFTER_AN_OPTION {
+            assert!(!takes("up", below, true, template), "{below} {template}");
+        }
+    }
+}
+
+#[test]
+fn the_outermost_repository_decides() {
+    let base = tempfile::tempdir().unwrap();
+    let inner = base.path().join("a;b").join("inner");
+    std::fs::create_dir_all(inner.join(".git")).unwrap();
+    std::fs::create_dir(base.path().join(".git")).unwrap();
+    std::fs::write(inner.join("a.py"), "x").unwrap();
+    let refusal = inserted_name_refusal(
+        &split_validation_command_argv(AFTER_AN_OPTION[0]),
+        Path::new("tool"),
+        inner.join("a.py").to_str().unwrap(),
+        &inner,
+    );
+    assert!(refusal.is_some());
+}
