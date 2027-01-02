@@ -169,13 +169,9 @@ fn execute_python_passthrough_command_inner(
     //
     // The gate is deliberate, not incidental: only the bounded path is ever killpg'd, so only
     // it needs its own group. The exempt launches (mcp / session serve / lsp / interactive or
-    // policy `run`) take the
-    // unbounded wait below (never killpg'd) AND read an inherited stdin, so leaving them in
-    // tg's process group preserves today's TTY behavior -- a child in a NEW background process
-    // group that reads the controlling terminal would take SIGTTIN and stop. The bounded
-    // commands that reach here do not read a TTY stdin (analysis commands take args; the only
-    // stdin-piping caller, `run`, uses Stdio::piped(), which is not a TTY), so this is
-    // SIGTTIN-safe by construction.
+    // policy `run`) take the unbounded wait below and read an inherited stdin, and a child in a
+    // background process group that reads the controlling terminal would take SIGTTIN and stop.
+    // The bounded commands do not read a TTY stdin (`run` uses Stdio::piped()).
     #[cfg(unix)]
     unsafe {
         if !is_daemon_launch {
@@ -191,6 +187,18 @@ fn execute_python_passthrough_command_inner(
     let (_job_handle, mut child) =
         crate::win_job::spawn_in_kill_on_close_job(&mut child, breakaway_policy)
             .map_err(|err| map_python_spawn_error(&python, err))?;
+
+    // Before the stdin write, which can block for as long as the child does not read.
+    #[cfg(unix)]
+    let forward = {
+        use crate::unix_signal_forward::SignalForward;
+        let pid = child.id() as libc::pid_t;
+        if is_daemon_launch {
+            SignalForward::to_shared_group_child(pid)
+        } else {
+            SignalForward::to_group(pid)
+        }
+    };
 
     if let Some(stdin_bytes) = stdin_bytes {
         let mut stdin = child.stdin.take().ok_or_else(|| SidecarError {
@@ -218,7 +226,12 @@ fn execute_python_passthrough_command_inner(
     // exactly these explicit cases. Every other one-shot passthrough command gets the same
     // bounded wait-or-kill machinery already proven for the sidecar and --help probe paths.
     if is_daemon_launch {
-        let status = child.wait().map_err(|err| SidecarError {
+        let status = child.wait();
+        #[cfg(unix)]
+        if let Some(forward) = forward {
+            forward.finish();
+        }
+        let status = status.map_err(|err| SidecarError {
             exit_code: 1,
             message: format!(
                 "Failed while waiting for Python passthrough with `{}`: {err}",
@@ -231,7 +244,12 @@ fn execute_python_passthrough_command_inner(
     }
 
     let timeout = resolve_passthrough_timeout();
-    let wait_outcome = wait_for_process_or_kill(&mut child, timeout, "passthrough")?;
+    let wait_outcome = poll_process_or_kill(&mut child, timeout, "passthrough");
+    #[cfg(unix)]
+    if let Some(forward) = forward {
+        forward.finish();
+    }
+    let wait_outcome = wait_outcome?;
 
     if matches!(wait_outcome, SidecarWaitOutcome::TimedOut) {
         return Err(SidecarError {
@@ -660,7 +678,6 @@ fn poll_process_or_kill(
 
 // audit I8: kill the whole process group on timeout: the child may have started others (e.g.
 // GPU workers) that would otherwise become orphans.
-
 fn terminate_python_process(child: &mut Child, process_name: &str) -> Result<(), SidecarError> {
     #[cfg(windows)]
     {
