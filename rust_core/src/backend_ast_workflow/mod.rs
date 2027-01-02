@@ -167,6 +167,8 @@ pub struct WorkerEndpointMetadata {
 pub struct AstScanOutcome {
     pub success: bool,
     pub oversized_files: usize,
+    /// Names the files that were too large, for the worker to pass on.
+    pub oversized_warning: Option<String>,
     /// Set when UTF-16 files were left out, which makes the scan incomplete.
     pub utf16_warning: Option<String>,
 }
@@ -184,6 +186,8 @@ pub struct SessionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oversized_files: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oversized_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub utf16_warning: Option<String>,
 }
 
@@ -195,6 +199,7 @@ impl SessionResponse {
             error,
             body_len: None,
             oversized_files: None,
+            oversized_warning: None,
             utf16_warning: None,
         }
     }
@@ -502,14 +507,14 @@ pub fn execute_ast_scan_core_with_writers(
     }
 
     let oversized_files = oversized_paths.len();
-    if oversized_files > 0 {
+    let oversized_warning = (oversized_files > 0).then(|| {
+        let paths: Vec<PathBuf> = oversized_paths.into_iter().collect();
+        crate::backend_ast::format_oversized_ast_warning(&paths)
+    });
+    if let Some(warning) = &oversized_warning {
         if let Some(err_writer) = warn_writer.as_mut() {
             writer.flush()?;
-            writeln!(
-                err_writer,
-                "{}",
-                crate::backend_ast::format_oversized_ast_warning(oversized_files)
-            )?;
+            writeln!(err_writer, "{warning}")?;
             err_writer.flush()?;
         }
     }
@@ -540,6 +545,7 @@ pub fn execute_ast_scan_core_with_writers(
     Ok(AstScanOutcome {
         success: true,
         oversized_files,
+        oversized_warning,
         utf16_warning,
     })
 }
@@ -1322,6 +1328,7 @@ fn handle_worker_connection(
                     body_len: Some(output.len()),
                     oversized_files: (outcome.oversized_files > 0)
                         .then_some(outcome.oversized_files),
+                    oversized_warning: outcome.oversized_warning,
                     utf16_warning: outcome.utf16_warning,
                 };
                 let _ = serde_json::to_writer(&mut stream, &resp);
@@ -1360,6 +1367,7 @@ fn handle_worker_connection(
                     error: None,
                     body_len: Some(output.len()),
                     oversized_files: None,
+                    oversized_warning: None,
                     utf16_warning: None,
                 };
                 let _ = serde_json::to_writer(&mut stream, &resp);

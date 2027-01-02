@@ -759,7 +759,7 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
     if args.json {
         let stats = backend.search_with_stats(pattern, &args.lang, path)?;
         let match_count = stats.matches.len();
-        warn_ast_oversized_files(stats.oversized_files);
+        warn_ast_oversized_files(&stats.oversized_paths);
         let skipped = stats.oversized_files + stats.utf16_paths.len();
         // An unreadable file outranks a size limit: no budget makes it readable.
         let reason_class = if stats.utf16_paths.is_empty() {
@@ -800,7 +800,7 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
         .iter()
         .map(|file_matches| file_matches.matches.len())
         .sum();
-    warn_ast_oversized_files(stats.oversized_files);
+    warn_ast_oversized_files(&stats.oversized_paths);
     if !stats.utf16_paths.is_empty() {
         eprintln!(
             "{}",
