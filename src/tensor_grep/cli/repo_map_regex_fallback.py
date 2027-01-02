@@ -96,7 +96,7 @@ def _regex_imports_and_symbols(path: Path) -> tuple[list[str], list[dict[str, An
                 re.match(
                     r"^\s*(?:export\s+)?(?:const|let|var)\s+(" + _IDENT + r")\s*"
                     r"(?::[^=]+)?=\s*"
-                    r"(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|" + _IDENT + r"\s*=>)",
+                    r"(?:async\s+)?(?:function\b|\([^()]*\)\s*=>|" + _IDENT + r"\s*=>)",
                     line,
                 )
             )
@@ -378,7 +378,7 @@ def _regex_symbol_sources(path: Path, symbol: str) -> list[dict[str, Any]]:
                 "function",
                 re.compile(
                     rf"^\s*(?:export\s+)?(?:const|let|var)\s+({escaped_symbol})\s*(?::[^=]+)?=\s*"
-                    r"(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|" + _IDENT + r"\s*=>)"
+                    r"(?:async\s+)?(?:function\b|\([^()]*\)\s*=>|" + _IDENT + r"\s*=>)"
                 ),
             ),
             (
