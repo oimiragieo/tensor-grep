@@ -140,13 +140,14 @@ def _emit_diff_impact_output(payload: dict[str, Any], *, json_output: bool) -> N
         return
     from tensor_grep.cli import main as cli_main
 
-    cli_main._emit_scan_incompleteness_banner(payload)
+    if not payload.get("error"):  # a failed run is not a scan that ran out of time
+        cli_main._emit_scan_incompleteness_banner(payload)
     if payload.get("result_incomplete"):
         typer.echo(f"Diff impact INCOMPLETE: {payload.get('incomplete_reason')}", err=True)
     if payload.get("error"):
         typer.echo(f"Error: {payload['error']}", err=True)
     typer.echo(
-        f"Diff impact: changed_files={payload['file_count']} changed_symbols={payload['symbol_count']} "
+        f"Diff impact: changed_files={len(payload['changed_files'])} changed_symbols={payload['symbol_count']} "
         f"callers={payload['caller_count']} affected_files={len(payload['affected_files'])} "
         f"affected_tests={payload['test_count']} score={payload['blast_radius_score']} risk={payload['risk_tier']} "
         f"reasons={','.join(payload.get('risk_reasons', []))}"
