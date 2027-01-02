@@ -1175,6 +1175,7 @@ pub fn run_native_fixed_multi_pattern_search_with_stats(
 
     let inputs = split_search_inputs(&config)?;
     let mut files = inputs.files;
+    let named = inputs.roots.is_empty();
     let mut walk_errors = 0;
     if !inputs.roots.is_empty() {
         let walked = collect_walked_files_excluding(
@@ -1194,7 +1195,13 @@ pub fn run_native_fixed_multi_pattern_search_with_stats(
         .context("failed to build native fixed multi-pattern matcher")?;
     let mut matches = Vec::new();
     for file_path in files {
-        let file = open_search_file(&file_path)?;
+        let file = match open_search_file(&file_path) {
+            Ok(file) => file,
+            Err(err) => {
+                walk_errors += skipped_open_failure(&config, named, err)?;
+                continue;
+            }
+        };
         let mmap = unsafe { MmapOptions::new().map(&file) }.with_context(|| {
             format!("failed to mmap native search path {}", file_path.display())
         })?;
@@ -1410,72 +1417,6 @@ fn run_native_search_stdin<R: io::Read>(
         &mut stats,
         emitted_stream_output,
     )?;
-    Ok(stats)
-}
-
-fn run_native_search_files_with_stream_state(
-    config: &NativeSearchConfig,
-    matcher: &RegexMatcher,
-    files: Vec<PathBuf>,
-    named_as_text: Option<NativeSearchConfig>,
-    emitted_stream_output: &mut bool,
-) -> Result<SearchStats> {
-    let mut stats = SearchStats::default();
-    let buffer_standard_context_output = !config.json
-        && !config.ndjson
-        && !config.collect_structured_matches
-        && !config.count
-        && !config.quiet
-        && (config.before_context > 0 || config.after_context > 0);
-
-    for file_path in files {
-        let config = named_file_config(config, named_as_text.as_ref(), &file_path);
-        let file_result = if buffer_standard_context_output {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let mut buffered_config = config.clone();
-            buffered_config.output_target = NativeOutputTarget::Buffer(Arc::clone(&buffer));
-            let file_result = search_file_streaming_standard(
-                &buffered_config,
-                matcher,
-                &file_path,
-                !*emitted_stream_output,
-            )?;
-            if file_result.match_count > 0 {
-                if *emitted_stream_output {
-                    config.output_target.write_all(b"--\n")?;
-                }
-                let bytes = buffer
-                    .lock()
-                    .map_err(|_| anyhow!("failed to read buffered native context output"))?
-                    .clone();
-                if !bytes.is_empty() {
-                    config.output_target.write_all(&bytes)?;
-                }
-            }
-            file_result
-        } else if config.json || config.collect_structured_matches {
-            search_file(config, matcher, &file_path)?
-        } else if config.ndjson {
-            search_file_streaming_ndjson(config, matcher, &file_path)?
-        } else if config.count {
-            search_file_count(config, matcher, &file_path)?
-        } else if config.quiet {
-            search_file(config, matcher, &file_path)?
-        } else {
-            search_file_streaming_standard(config, matcher, &file_path, !*emitted_stream_output)?
-        };
-
-        if record_single_source_search_result(
-            config,
-            &file_path,
-            file_result,
-            &mut stats,
-            emitted_stream_output,
-        )? {
-            break;
-        }
-    }
-
     Ok(stats)
 }
 
