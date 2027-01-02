@@ -246,6 +246,22 @@ fn reading_module(template: &[String]) -> Option<&str> {
     }
 }
 
+/// Whether `-m` with a checking module other than `pytest` stands anywhere in the template,
+/// other options of Python before it or not.
+fn runs_a_checking_module(template: &[String]) -> bool {
+    template.iter().enumerate().any(|(index, argument)| {
+        let flags = argument.strip_prefix('-').filter(|f| !f.starts_with('-'));
+        let Some((_, attached)) = flags.and_then(|flags| flags.split_once('m')) else {
+            return false;
+        };
+        let module = match attached {
+            "" => template.get(index + 1).map(String::as_str),
+            attached => Some(attached),
+        };
+        module.is_some_and(|module| module != "pytest" && READING_MODULES.contains(&module))
+    })
+}
+
 fn base_name(argument: &str) -> String {
     argument
         .rsplit(['/', '\\'])
@@ -320,16 +336,37 @@ fn changes_in_ansi(_text: &str) -> bool {
     false
 }
 
+/// The outermost of the working folder, the current folder and the repository that holds `file`:
+/// every folder name below it belongs to what is being worked on. Empty when none holds it.
+fn outermost_folder(file: &Path, working_dir: &Path) -> PathBuf {
+    [
+        std::path::absolute(working_dir).ok(),
+        env::current_dir().ok(),
+        worktree_root(file).map(Path::to_path_buf),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|folder| file.starts_with(folder))
+    .min_by_key(|folder| folder.components().count())
+    .unwrap_or_default()
+}
+
+/// Characters a shell or an interpreter reads as its own.
+const CODE_CHARACTERS: &[char] = &[
+    '$', '`', '"', '\'', ';', '&', '|', '<', '>', '(', ')', '\r', '\n',
+];
+
 /// Why the edited file `inserted` must not go into the command split as `template`, or `None`.
-/// The name is judged below `working_dir`; the command still receives the whole path, which
-/// therefore never starts like an option or a file of options.
+/// The name is judged below the outermost folder above; the command still receives the whole
+/// path, which therefore never starts like an option or a file of options.
 pub fn inserted_name_refusal(
     template: &[String],
     program: &Path,
     inserted: &str,
     working_dir: &Path,
 ) -> Option<String> {
-    if let Some(reason) = batch_argument_refusal(program, inserted, working_dir) {
+    let folder = outermost_folder(Path::new(inserted), working_dir);
+    if let Some(reason) = batch_argument_refusal(program, inserted, &folder) {
         return Some(reason);
     }
     // The whole path is what arrives, so its folder names count too.
@@ -339,10 +376,17 @@ pub fn inserted_name_refusal(
              punctuation or a space; rename it"
         ));
     }
-    let root = std::path::absolute(working_dir).ok();
-    let below = root.and_then(|root| Path::new(inserted).strip_prefix(&root).ok()?.to_str());
-    let name = below.unwrap_or(inserted);
-    (needs_plain_name(template) && !is_plain_name(name)).then(|| {
+    let below = Path::new(inserted)
+        .strip_prefix(&folder)
+        .ok()
+        .and_then(Path::to_str);
+    // A folder name above it may hold a space, but nothing read as code.
+    let name = match inserted.contains(CODE_CHARACTERS) {
+        true => inserted,
+        false => below.unwrap_or(inserted),
+    };
+    let plain = !inserted.contains(CODE_CHARACTERS) && is_plain_name(name);
+    (needs_plain_name(template) && !plain).then(|| {
         format!(
             "the file name '{name}' is not plain. Put $file before the tool's own options, as \
              in eslint $file --fix; not for interpreters such as python, node, sh, perl, php or \
@@ -365,7 +409,7 @@ pub fn prepare_validation_command(
     // A wrapper the command starts must not take its helpers from the working folder.
     command.env("NoDefaultCurrentDirectoryInExePath", "1");
     // Nor Python its modules; `pytest` needs the project on its path.
-    if reading_module(template).is_some_and(|module| module != "pytest") {
+    if runs_a_checking_module(template) {
         command.env("PYTHONSAFEPATH", "1");
     }
     for argument in args {
