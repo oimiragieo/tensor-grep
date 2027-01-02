@@ -1409,7 +1409,10 @@ def undo_checkpoint(
                     )
 
         except BaseException as original_error:
-            signal_cleanup.hold()  # a signal must not cut the rollback or replace its result
+            try:  # a signal from a call that failed is delivered at this one
+                signal_cleanup.hold()  # a signal must not cut the rollback or replace its result
+            except (KeyboardInterrupt, SystemExit):
+                pass  # noted; later ones are ignored
             rollback_interruptions: list[BaseException] = []
             phase_interruption: BaseException | None = None
             while True:
