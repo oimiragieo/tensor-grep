@@ -34,7 +34,7 @@ from tensor_grep.cli._main_binding import _self
 # caller. The TYPE_CHECKING branch never executes; it exists so the checker resolves
 # `_self` to this module and keeps every real signature.
 # scripts/bare_call_ratchet.py pins the remaining bare-call count and fails if it grows.
-from tensor_grep.cli.error_handling import _emit_search_error_json
+from tensor_grep.cli.error_handling import _emit_search_error_json, _exit_search_error
 from tensor_grep.cli.formatters.base import OutputFormatter
 from tensor_grep.cli.investigation_options import (
     _note_late_rerank_degraded as _note_late_rerank_degraded,
@@ -924,7 +924,9 @@ def find(
             hybrid=hybrid,
             verbose=verbose,
         )
-    except (FileNotFoundError, ConfigurationError) as exc:
+    except FileNotFoundError as exc:
+        _exit_search_error("path_not_found", str(exc), json_mode=json_output or ndjson)
+    except ConfigurationError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     except BackendExecutionError as exc:
