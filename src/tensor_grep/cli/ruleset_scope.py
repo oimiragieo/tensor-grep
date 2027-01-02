@@ -75,6 +75,7 @@ def _prepare_builtin_ruleset_scan(
         )
     )
     candidates, _ = _collect_candidate_files(scanner, roots)
+    skipped = _skipped_folder_names(scanner, roots)
     detected = sorted({current for path in candidates if (current := _detected_language(path))})
     # Regex language eligibility can differ from parser dialects such as TSX.
     regex_languages = {
@@ -147,6 +148,17 @@ def _prepare_builtin_ruleset_scan(
             "files_applicable": len(applicable_paths),
             "detected_languages": detected,
         },
+        **(
+            {
+                "scanner_incompleteness": (
+                    "coverage_gap",
+                    f"not scanned, because tg skips these folders by name: {skipped}; "
+                    "pass a folder as --path with --allow-broad-generated-scan to scan it",
+                )
+            }
+            if skipped
+            else {}
+        ),
         "refusal_reason": _refusal_reason(
             candidates,
             selected,
@@ -157,6 +169,22 @@ def _prepare_builtin_ruleset_scan(
         ),
     }
     return metadata_out, applicable, (candidates, scanner)
+
+
+def _skipped_folder_names(scanner: DirectoryScanner, roots: list[str]) -> str:
+    from tensor_grep.cli.navigation.constants import (
+        _DISCLOSED_SKIP_DIR_NAMES,
+        _THIRD_PARTY_DIR_NAMES,
+    )
+    from tensor_grep.cli.repo_map_coverage_gaps import _SAMPLE_LIMIT, _sample_name
+
+    # A walk-only scanner stand-in (test doubles) records no skipped folders.
+    look = getattr(scanner, "skipped_folders_with_files", None)
+    folders = look(_DISCLOSED_SKIP_DIR_NAMES - _THIRD_PARTY_DIR_NAMES) if look else []
+    return ", ".join(
+        _sample_name(folder, Path(roots[0]) if len(roots) == 1 else None)
+        for folder in folders[:_SAMPLE_LIMIT]
+    )
 
 
 def cast_list(value: Any) -> list[str]:

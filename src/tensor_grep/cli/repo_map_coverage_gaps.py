@@ -508,6 +508,34 @@ def _look_into_skipped_folders(
     return result
 
 
+def skipped_folders_with_files(
+    tops: list[str], root: Path, *, deadline_monotonic: float | None
+) -> list[str]:
+    """Folders the walk skipped by name that hold files, without third-party and ignored ones."""
+    from tensor_grep.cli import repo_map as _rm
+
+    folders: list[str] = []
+    for top in tops:
+        walk = _rm._UnreadablePathFlag()
+        walk.skipped.append(top)
+        while walk.skipped:
+            folder = Path(walk.skipped.pop())
+            if folder.name.lower() in _THIRD_PARTY_DIR_NAMES:
+                continue
+            rules = _ignore_rules_above(folder, root)
+            if (folder / "CACHEDIR.TAG").is_file() or _rm._stack_ignored(
+                folder, is_dir=True, stack=rules
+            ):
+                continue
+            found = _rm._iter_repo_bucket_files(
+                folder, rules, unreadable_hit=walk, deadline_monotonic=deadline_monotonic
+            )
+            if next(found, None) is not None or walk.hit:
+                folders.append(_sample_name(Path(top), root))
+                break
+    return folders[:_SAMPLE_LIMIT]
+
+
 def skipped_folder_gaps(
     repo_map: dict[str, Any],
     symbol: str,
