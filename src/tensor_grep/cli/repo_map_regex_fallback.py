@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tensor_grep.cli import lang_registry
-from tensor_grep.cli.repo_map_lang_js import _js_ts_dynamic_import_hit as _js_ts_dynamic_import_hit
+from tensor_grep.cli.repo_map_lang_js import _js_ts_module_entries
 from tensor_grep.cli.repo_map_rust_modules import _rust_strip_use_visibility
 
 # Late-bound module attributes preserve the original patch targets. `_self` is
@@ -70,16 +70,12 @@ def _regex_imports_and_symbols(path: Path) -> tuple[list[str], list[dict[str, An
     symbols: list[dict[str, Any]] = []
 
     rust = path.suffix.lower() in _self._RUST_SUFFIXES
+    if not rust:
+        entries = _js_ts_module_entries("\n".join(lines))
+        imports.extend(entry["module"] for entry in entries if entry["module"])
     scanned = _self._rust_join_use_lines(_rust_strip_use_visibility(lines)) if rust else lines
     for line_number, line in enumerate(scanned, start=1):
         if path.suffix.lower() in _self._JS_TS_SUFFIXES:
-            import_match = re.match(r'^\s*import\s+.*?from\s+["\']([^"\']+)["\']', line)
-            export_from_match = re.match(r'^\s*export\s+.*?from\s+["\']([^"\']+)["\']', line)
-            require_match = re.match(
-                r"^\s*(?:const|let|var)\s+(?:\{[^}]+\}|" + _IDENT + r")"
-                r'\s*=\s*require\(["\']([^"\']+)["\']\)',
-                line,
-            )
             class_match = _clean_name_match(
                 re.match(
                     r"^\s*(?:export\s+)?(?:default\s+)?class\s+(" + _IDENT + r")",
@@ -116,20 +112,6 @@ def _regex_imports_and_symbols(path: Path) -> tuple[list[str], list[dict[str, An
                     line,
                 )
             )
-            if import_match:
-                imports.append(import_match.group(1))
-            if export_from_match:
-                imports.append(export_from_match.group(1))
-            if require_match:
-                imports.append(require_match.group(1))
-            else:
-                # #93 SUB-1: `import("x")` call-form and a require(...) not shaped like the
-                # assignment-anchored regex above. Only the statically-resolvable literal is
-                # useful to this alias-graph prefilter list -- an unresolved (non-literal) hit
-                # has no name to add.
-                dynamic_hit = _js_ts_dynamic_import_hit(line)
-                if dynamic_hit is not None and dynamic_hit[0]:
-                    imports.append(dynamic_hit[0])
             if class_match:
                 end_line, _ = _self._extract_braced_block(lines, line_number - 1)
                 symbols.append(
