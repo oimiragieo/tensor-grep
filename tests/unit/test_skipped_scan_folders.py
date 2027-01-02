@@ -3,6 +3,8 @@
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -209,7 +211,8 @@ def test_gitignore_above_a_folder_outside_a_repository_is_not_read(tmp_path):
 def test_a_structural_scan_reads_parent_gitignore_only_inside_the_repository(tmp_path):
     repo = tmp_path / "repo"
     _write(repo, "proj/cfg.py", "proj/dot.py", "proj/rgdot.py", "proj/gen.py")
-    (repo / ".git").mkdir()
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     (tmp_path / ".gitignore").write_text("cfg.py\n", encoding="utf-8")  # above the repository
     (repo / ".ignore").write_text("dot.py\n", encoding="utf-8")
     (repo / ".rgignore").write_text("rgdot.py\n", encoding="utf-8")
@@ -280,10 +283,9 @@ def test_a_skipped_folder_that_is_a_link_is_not_looked_into(tmp_path):
     else:
         link.symlink_to(tmp_path / "outside", target_is_directory=True)
 
-    scanner = DirectoryScanner(SearchConfig(ast=True))
-    list(scanner.walk(str(tmp_path / "proj")))
+    code, output = _scan_paths("--path", tmp_path / "proj")
 
-    assert scanner.skipped_folders_with_files(frozenset({"dist"}), bool) == []
+    assert code == 0, output
 
 
 @pytest.mark.parametrize(
@@ -367,3 +369,46 @@ def test_a_double_star_folder_pattern_also_excludes_a_folder_of_the_same_name_in
     (tmp_path / ".gitignore").write_text("**/gen/**\n", encoding="utf-8")
 
     assert [n for n in _walk(tmp_path) if not n.startswith(".")] == ["keep.log"]
+
+
+def test_only_a_real_git_folder_or_worktree_file_marks_a_repository(tmp_path):
+    for name, made in (
+        ("empty-dir", "dir"),
+        ("empty-file", "file"),
+        ("repo", "head"),
+        ("tree", "gitdir"),
+    ):
+        top = tmp_path / name
+        _write(top, "proj/cfg.py")
+        (top / ".gitignore").write_text("cfg.py\n", encoding="utf-8")
+        if made in ("dir", "head"):
+            (top / ".git").mkdir()
+            if made == "head":
+                (top / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        else:
+            text = "gitdir: ../elsewhere\n" if made == "gitdir" else ""
+            (top / ".git").write_text(text, encoding="utf-8")
+
+    for name in ("empty-dir", "empty-file"):
+        assert _walk(tmp_path / name, "proj", ast=True) == ["cfg.py"], name
+    for name in ("repo", "tree"):
+        assert _walk(tmp_path / name, "proj", ast=True) == [], name
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes need POSIX")
+def test_a_named_pipe_in_a_skipped_folder_does_not_hang_the_scan(tmp_path):
+    _write(tmp_path, "ok.py", text=SOURCE)
+    (tmp_path / "build").mkdir()
+    os.mkfifo(tmp_path / "build" / "pipe.py")
+
+    # A separate process, so that a regression times out here instead of hanging the suite.
+    done = subprocess.run(
+        [
+            *(sys.executable, "-c", "from tensor_grep.cli.main import app; app()", "scan"),
+            *("--ruleset", "secrets-basic", "--filter", "aws-secret", "--path", str(tmp_path)),
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+
+    assert done.returncode == 0, done.stdout + done.stderr

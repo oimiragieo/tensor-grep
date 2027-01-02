@@ -470,6 +470,19 @@ def is_cache_folder(folder: Path) -> bool:
         return False
 
 
+def _is_git_marker(marker: Path) -> bool:
+    """A `.git` that git itself wrote: a folder with HEAD, or a `gitdir:` file."""
+    try:
+        if marker.is_dir():
+            return (marker / "HEAD").is_file()
+        if not marker.is_file():
+            return False
+        with marker.open("rb") as handle:
+            return handle.read(7) == b"gitdir:"
+    except OSError:
+        return False
+
+
 def _any_pattern(spec: "GitIgnoreSpec") -> re.Pattern[str]:
     """All of one ignore file's patterns as one regex to `match`: most entries match none."""
     combined = getattr(spec, "_tg_any", None)
@@ -694,8 +707,14 @@ class DirectoryScanner:
         # An MCP private copy: what is above it is the temp folder, not the user's project.
         if any(d.name.startswith("tensor-grep-mcp-scan-") for d in (directory, *directory.parents)):
             return []
+        # Structural scans want a real repository: an empty `.git` must not let a file hide code.
         repo_root = next(
-            (d for d in (directory, *directory.parents) if (d / ".git").exists()), None
+            (
+                d
+                for d in (directory, *directory.parents)
+                if (_is_git_marker(d / ".git") if self.config.ast else (d / ".git").exists())
+            ),
+            None,
         )
         specs: list[tuple[Path, int, GitIgnoreSpec]] = []
         for parent in reversed(directory.parents):
