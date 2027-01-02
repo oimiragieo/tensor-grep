@@ -8,10 +8,12 @@ import json
 import os
 import stat
 import sys
+from contextlib import nullcontext
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.io import winsec
 from tensor_grep.io.confined import expand_system_link
 
 _FILE_LIST_DIRECTORY = 0x0001
@@ -369,7 +371,8 @@ class CheckpointDirectoryOwner:
         self.verify_created_directory(path, identity)
         return identity
 
-    def create_directory(self, path: Path) -> tuple[int, int]:
+    def create_directory(self, path: Path, *, owner_only: bool = False) -> tuple[int, int]:
+        """``owner_only`` applies on Windows, and is inherited by what is created below."""
         key = self._key(path)
         if key in self._handles:
             raise FileExistsError(
@@ -384,13 +387,18 @@ class CheckpointDirectoryOwner:
             identity = self._remember_posix(path, descriptor)
             self.verify_created_directory(path, identity)
             return identity
-        handle = self._create2(
-            str(path.absolute()),
-            _DIRECTORY_ACCESS,
-            _FILE_SHARE_READ,
-            _DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS,
-            None,
-        )
+        sid = winsec.current_user_sid() if owner_only else None
+        access = winsec.restricted_directory_attributes(sid) if sid else nullcontext()
+        with access as attributes:
+            if owner_only and attributes is None:
+                raise OSError(f"cannot create an owner-only checkpoint directory: {path}")
+            handle = self._create2(
+                str(path.absolute()),
+                _DIRECTORY_ACCESS,
+                _FILE_SHARE_READ,
+                _DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS,
+                attributes,
+            )
         if handle in (None, _INVALID_HANDLE_VALUE):
             raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
         self._created_paths.append(path)
@@ -436,7 +444,7 @@ class CheckpointDirectoryOwner:
                 identity = self.open_existing(current)
             except FileNotFoundError:
                 try:
-                    identity = self.create_directory(current)
+                    identity = self.create_directory(current, owner_only=current == storage)
                 except FileExistsError:
                     identity = self.open_existing(current)
             identities.append(identity)

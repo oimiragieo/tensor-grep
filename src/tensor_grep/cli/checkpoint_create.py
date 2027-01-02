@@ -189,7 +189,7 @@ def create_checkpoint_with_owner(
     try:
         owner.ensure_storage(root, storage_dir)
         checkpoint_dir = storage_dir / checkpoint_id
-        owner.create_directory(checkpoint_dir)
+        owner.create_directory(checkpoint_dir, owner_only=True)
         snapshot_dir = checkpoint_dir / store._SNAPSHOT_SUBDIR
         owner.create_directory(snapshot_dir)
 
