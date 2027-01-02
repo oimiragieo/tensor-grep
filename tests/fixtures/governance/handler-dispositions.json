@@ -1,7 +1,7 @@
 [
   {
     "module": "cli/repo_map_lang_js.py",
-    "lineno": 822,
+    "lineno": 915,
     "enclosing_symbol": "_walk",
     "handler_index_within_symbol": 0,
     "category": "INTENTIONAL-BOUNDARY",

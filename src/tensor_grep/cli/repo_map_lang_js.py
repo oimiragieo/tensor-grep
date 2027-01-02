@@ -661,6 +661,7 @@ def _js_ts_dynamic_import_hit(line: str) -> tuple[str, bool] | None:
 
 _JS_TS_SYMBOL_KIND_BY_NODE_TYPE: dict[str, str] = {
     "function_declaration": "function",
+    "generator_function_declaration": "function",
     "class_declaration": "class",
     "method_definition": "method",
     "interface_declaration": "interface",
@@ -684,6 +685,60 @@ def _js_ts_symbol_name_node(node: Any) -> Any | None:
     return None
 
 
+_JS_TS_FUNCTION_VALUE_TYPES = {
+    "arrow_function",
+    "function_expression",
+    "function",  # the expression's name in older grammars
+    "generator_function",
+}
+_JS_TS_COMPONENT_WRAPPERS = {b"memo", b"forwardRef", b"React.memo", b"React.forwardRef"}
+_JS_TS_EXPRESSION_WRAPPERS = {
+    "parenthesized_expression",
+    "as_expression",
+    "satisfies_expression",
+    "non_null_expression",
+}
+
+
+def _js_ts_definition(node: Any, source_bytes: bytes) -> tuple[str, Any, Any] | None:
+    """(kind, name node, node spanning the definition) when `node` defines a symbol."""
+    kind = _JS_TS_SYMBOL_KIND_BY_NODE_TYPE.get(node.type)
+    if kind is not None:
+        name_node = _js_ts_symbol_name_node(node)
+        return None if name_node is None else (kind, name_node, node)
+    if node.type != "variable_declarator":
+        return None
+    name_node = node.child_by_field_name("name")
+    value = node.child_by_field_name("value")
+    if name_node is None or name_node.type != "identifier":
+        return None
+    while value is not None and value.type not in _JS_TS_FUNCTION_VALUE_TYPES:
+        inner = None
+        if value.type in _JS_TS_EXPRESSION_WRAPPERS:
+            inner = value
+        elif value.type == "call_expression":
+            callee = value.child_by_field_name("function")
+            if (
+                callee is not None
+                and source_bytes[callee.start_byte : callee.end_byte] in _JS_TS_COMPONENT_WRAPPERS
+            ):
+                inner = value.child_by_field_name("arguments")
+        value = (
+            None
+            if inner is None
+            else next((child for child in inner.named_children if child.type != "comment"), None)
+        )
+    if value is None:
+        return None
+    # `const a = ...` spans its statement; one of several declarators spans only itself.
+    statement = node.parent
+    alone = (
+        statement is not None
+        and sum(child.type == "variable_declarator" for child in statement.named_children) == 1
+    )
+    return "function", name_node, statement if alone else node
+
+
 def _js_ts_parser_symbols(path: Path) -> list[dict[str, Any]]:
     if path.suffix.lower() not in _self._JS_TS_SUFFIXES:
         return []
@@ -698,21 +753,20 @@ def _js_ts_parser_symbols(path: Path) -> list[dict[str, Any]]:
         return _self._tree_sitter_node_text(source_bytes, node)
 
     def _walk(node: Any) -> None:
-        kind = _JS_TS_SYMBOL_KIND_BY_NODE_TYPE.get(node.type)
-        if kind is not None:
-            name_node = _js_ts_symbol_name_node(node)
-            if name_node is not None:
-                name = _node_text(name_node)
-                if _self._is_clean_symbol_name(name):
-                    symbols.append(
-                        _self._symbol_record(
-                            name=name,
-                            kind=kind,
-                            file=path,
-                            start_line=node.start_point[0] + 1,
-                            end_line=node.end_point[0] + 1,
-                        )
+        definition = _js_ts_definition(node, source_bytes)
+        if definition is not None:
+            kind, name_node, span = definition
+            name = _node_text(name_node)
+            if _self._is_clean_symbol_name(name):
+                symbols.append(
+                    _self._symbol_record(
+                        name=name,
+                        kind=kind,
+                        file=path,
+                        start_line=span.start_point[0] + 1,
+                        end_line=span.end_point[0] + 1,
                     )
+                )
         for child in node.children:
             _walk(child)
 
@@ -1091,19 +1145,19 @@ def _js_ts_parser_symbol_sources(path: Path, symbol: str) -> list[dict[str, Any]
         return _self._tree_sitter_node_text(source_bytes, node)
 
     def _walk(node: Any) -> None:
-        kind = _JS_TS_SYMBOL_KIND_BY_NODE_TYPE.get(node.type)
-        if kind is not None:
-            name_node = _js_ts_symbol_name_node(node)
-            if name_node is not None and _node_text(name_node) == symbol:
-                block = _node_text(node)
+        definition = _js_ts_definition(node, source_bytes)
+        if definition is not None:
+            kind, name_node, span = definition
+            if _node_text(name_node) == symbol:
+                block = _node_text(span)
                 if block and not block.endswith("\n"):
                     block = f"{block}\n"
                 sources.append({
                     "name": symbol,
                     "kind": kind,
                     "file": str(path),
-                    "start_line": node.start_point[0] + 1,
-                    "end_line": node.end_point[0] + 1,
+                    "start_line": span.start_point[0] + 1,
+                    "end_line": span.end_point[0] + 1,
                     "source": block,
                 })
         for child in node.children:
