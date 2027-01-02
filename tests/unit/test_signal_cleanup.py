@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,8 @@ def test_the_pypi_entry_puts_an_interrupted_undo_back(tmp_path: Path, name: str)
 
     assert {file.read_text(encoding="utf-8") for file in files} == {"new\n"}, done.stderr
     assert done.stderr.count("putting files back") == 1, done.stderr
+    assert "checkpoints/saved" in done.stderr
+    assert ("Ctrl+\\" in done.stderr) == (sys.platform != "win32")
     if sys.platform == "win32":
         assert done.returncode == 2
     else:
@@ -115,6 +118,61 @@ def _policy(root: Path) -> ApplyPolicy:
         timeout=60,
         path=str(root / "policy.json"),
     )
+
+
+_WAITING_CHECK = """
+import pathlib, sys
+from tensor_grep.cli import signal_cleanup
+from tensor_grep.cli.apply_policy import ApplyPolicy, evaluate_apply_policy
+signal_cleanup.install(["run"])
+root = pathlib.Path(sys.argv[1])
+payload = {"checkpoint": {"checkpoint_id": sys.argv[2]},
+           "edits": [{"file": str(file)} for file in root.glob("f*.txt")]}
+lint = '"%s" wait.py' % pathlib.Path(sys.executable).as_posix()
+policy = ApplyPolicy(version=1, lint_cmd=lint, test_cmd=None, on_failure="rollback",
+                     ruleset_scan=None, timeout=60, path=str(root / "p.json"))
+evaluate_apply_policy(payload, policy, path=str(root))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console events")
+def test_a_console_event_stops_a_check_that_is_waiting(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    files = _tree(root, "old\n")
+    checkpoint = checkpoint_store.create_checkpoint(str(root))
+    _tree(root, "new\n")
+    (root / "wait.py").write_text(
+        "import pathlib, time\npathlib.Path('../started').touch()\ntime.sleep(30)\n",
+        encoding="utf-8",
+    )
+    script = tmp_path / "check.py"
+    script.write_text(_WAITING_CHECK, encoding="utf-8")
+    process = subprocess.Popen(
+        [sys.executable, str(script), str(root), checkpoint.checkpoint_id],
+        env=dict(os.environ, PYTHONPATH=str(SRC), PYTHONDONTWRITEBYTECODE="1"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not (tmp_path / "started").exists():
+            assert process.poll() is None and time.monotonic() < deadline, process.communicate(
+                timeout=5
+            )
+            time.sleep(0.05)
+        sent = time.monotonic()
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+        _out, said = process.communicate(timeout=60)
+        taken = time.monotonic() - sent
+    finally:
+        process.kill()
+
+    assert taken < 15, f"the check ran on for {taken:.0f} s: {said}"
+    assert "rolled back: restored 12" in said
+    assert {file.read_text(encoding="utf-8") for file in files} == {"old\n"}
 
 
 @pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])

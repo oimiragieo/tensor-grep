@@ -16,7 +16,9 @@ from collections.abc import Iterator
 
 _MESSAGE = (
     b"tensor-grep: interrupted; putting files back, please wait. "
-    b"Ending the process now can leave a mixed state.\n"
+    b"Ending the process now can leave a mixed state. "
+    + (b"" if sys.platform == "win32" else b"Ctrl+\\ ends it now. ")
+    + b"Copies saved by an undo are in .tensor-grep/checkpoints/saved/.\n"
 )
 _received: int | None = None
 _restoring = False  # one interruption only, and say so
