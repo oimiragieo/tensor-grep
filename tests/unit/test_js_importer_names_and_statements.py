@@ -102,17 +102,37 @@ def test_statements_do_not_run_into_each_other(tmp_path: Path) -> None:
     ]
 
 
-def test_hostile_source_stays_fast(tmp_path: Path) -> None:
+_HOSTILE = {
+    "call-spaces": "require('a'" + " " * 100_000,
+    "call-newlines": "require('a'" + "\n" * 100_000,
+    "call-comma": "import('a'," + " " * 100_000,
+    "call-open": "require(" + " " * 100_000,
+    "names-without-end": "import {" + " name," * 100_000,
+    "lines-without-end": "import {\n" * 20_000,
+    "import-repeated": "import " * 20_000,
+    "import-lines": "import\n" * 20_000,
+    "import-gap": "import a" + "\n" * 50_000,
+    "import-name": "import " + "a" * 100_000,
+    "export-gap": "export {" + " " * 100_000,
+    "export-from": "export * from" + " " * 100_000,
+    "blank-lines": "\n" * 100_000 + "import",
+    "quotes": "'" * 100_000,
+    "brackets": "const h = " + "(" * 50_000,
+    "bracket-pairs": "const h = (" + "()" * 50_000,
+    "nested-brackets": "const h = " + "(" * 25_000 + ")" * 25_000,
+    "typed": "const h: " + "a " * 50_000,
+}
+
+
+@pytest.mark.parametrize("case", list(_HOSTILE))
+def test_hostile_source_stays_fast(tmp_path: Path, case: str) -> None:
     source = tmp_path / "big.ts"
-    for text in (
-        "import {\n" * 20000,
-        "import a" + "\n" * 50000,
-        "import " + "a" * 100000,
-        "export {" + " " * 100000,
-        "require(" + " " * 100000,
-        "\n" * 100000 + "import",
-    ):
-        source.write_text(text, encoding="utf-8", newline="\n")
-        started = time.perf_counter()
-        repo_map._js_ts_imports_with_lines(source)
-        assert time.perf_counter() - started < 2, text[:20]
+    source.write_text(_HOSTILE[case], encoding="utf-8", newline="\n")
+
+    # Processor time, so a busy machine does not count; a quadratic pattern needs minutes here.
+    started = time.process_time()
+    repo_map._js_ts_imports_with_lines(source)
+    repo_map._regex_imports_and_symbols(source)
+    repo_map._regex_symbol_sources(source, "h")
+
+    assert time.process_time() - started < 10
