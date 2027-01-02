@@ -74,6 +74,8 @@ def enrich_match_with_container(
 
     candidates: list[dict[str, Any]] = []
     for s in symbols:
+        if s.get("kind") in {"constant", "module"}:  # not a container
+            continue
         start_line = s.get("start_line", s.get("line"))
         end_line = s.get("end_line", start_line)
         if isinstance(start_line, int) and isinstance(end_line, int):
