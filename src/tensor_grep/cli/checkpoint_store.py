@@ -241,7 +241,7 @@ def _resolve_parent_within_root(
     parent chain; return ``(resolved_parent, leaf_name)`` so the caller composes the
     source from the RESOLVED parent plus the RAW leaf name and copies it with
     ``follow_symlinks=False`` -- a legitimately tracked out-of-root-pointing LEAF
-    symlink is still stored AS A LINK, never followed and never refused (law A38; this
+    symlink is never followed and not refused here (law A38; this
     helper must NOT copy ``_resolve_within_root``'s leaf-following ``resolve()``).
     """
     candidate = Path(rel_path)

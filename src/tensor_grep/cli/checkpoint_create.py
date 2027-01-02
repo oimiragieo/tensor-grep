@@ -11,6 +11,7 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+from tensor_grep.cli.checkpoint_scope import refuse_links_undo_cannot_restore
 from tensor_grep.cli.git_project_config import GitRefused
 
 if TYPE_CHECKING:
@@ -172,7 +173,8 @@ def create_checkpoint_with_owner(
             if store.matches_scoped_paths(key, scoped_paths)
         }
 
-    # Check budgets before creating any snapshot directories.
+    # Check links and budgets before creating any snapshot directories.
+    refuse_links_undo_cannot_restore(root, entries)
     store._check_checkpoint_disk_budget(root, entries)
     owner.set_snapshot_byte_limits(
         _configured_checkpoint_max_file_bytes(), _configured_checkpoint_max_total_bytes()

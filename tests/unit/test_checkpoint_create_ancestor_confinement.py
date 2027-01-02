@@ -21,9 +21,8 @@ reach the same copy loop through the git-worktree-snapshot enumerator (``git ls-
 
 The fix resolves ONLY the parent chain (``(root / rel_path).parent.resolve()``) and refuses
 containment violations, leaving the LEAF's raw identity intact -- a legitimately tracked
-out-of-root-pointing LEAF symlink must still be stored AS A LINK, never followed and never
-refused (law A38; do not copy ``_resolve_within_root``'s leaf-following `resolve()` onto the
-create side).
+LEAF symlink is never followed (law A38; do not copy ``_resolve_within_root``'s leaf-following
+`resolve()` onto the create side). A separate check refuses one that leads outside the root.
 """
 
 from __future__ import annotations
@@ -204,19 +203,17 @@ def test_create_checkpoint_normal_ancestor_dirs_still_snapshot(tmp_path: Path) -
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is required for git checkpoint tests")
 @requires_checkpoint_creation
 def test_create_checkpoint_stores_tracked_leaf_symlink_as_link(tmp_path: Path) -> None:
-    """Control (law A38): a legitimately tracked LEAF symlink pointing out of root must be
-    stored AS A LINK -- never refused by the ancestor guard, never followed (the guard
-    resolves only the PARENT chain; the leaf's raw identity survives)."""
+    """Control (law A38): a legitimately tracked LEAF symlink is stored AS A LINK, never
+    followed (the ancestor guard resolves only the PARENT chain). A leaf that points out of
+    the root is refused separately, since undo cannot restore it."""
     repo = tmp_path / "repo"
     repo.mkdir()
     _init_git_repo(repo)
     (repo / "real.py").write_text("in-repo content\n", encoding="utf-8")
 
-    secret = tmp_path / "secret.txt"
-    secret.write_text("SECRET-LEAF-TARGET\n", encoding="utf-8")
     link = repo / "link.txt"
     try:
-        link.symlink_to(secret)
+        link.symlink_to("real.py")
     except (OSError, NotImplementedError):
         pytest.skip("symlink creation requires privilege on this platform")
     _git_commit_all(repo, "init")
@@ -226,8 +223,4 @@ def test_create_checkpoint_stores_tracked_leaf_symlink_as_link(tmp_path: Path) -
 
     stored = snapshot / "link.txt"
     assert stored.is_symlink(), "the tracked leaf symlink must be stored AS a link, not followed"
-    assert stored.resolve() == secret.resolve(), (
-        "the stored link must still point at the ORIGINAL out-of-root target, untouched"
-    )
-    # No REGULAR file in the snapshot may contain the leaf target's content.
-    _assert_no_secret_under(snapshot, "SECRET-LEAF-TARGET")
+    assert os.readlink(stored) == "real.py"

@@ -72,6 +72,27 @@ def paths_added_since(entries: Mapping[str, bool], current: Iterable[str]) -> se
     return {p for p in current if p not in entries and os.path.normcase(p) not in saved_names}
 
 
+def refuse_links_undo_cannot_restore(root: Path, entries: Mapping[str, bool]) -> None:
+    """Refuse at create time what undo refuses later: a link whose target, read from the
+    snapshot copy, is outside the snapshot. Undo then restores no file at all."""
+    refused = []
+    for rel, exists in entries.items():
+        if exists and (root / rel).is_symlink():
+            target = os.readlink(root / rel)
+            reached = os.path.normpath(os.path.join(os.path.dirname(rel), target))
+            # `anchor`: absolute, rooted or drive-relative.
+            if Path(target).anchor or Path(reached).parts[:1] == ("..",):
+                refused.append(rel)
+    if refused:
+        shown = ", ".join(repr(rel) for rel in refused[:5])
+        more = f" (+{len(refused) - 5} more)" if len(refused) > 5 else ""
+        raise ValueError(
+            f"Checkpoint refused: undo could not restore these symlinks: {shown}{more}. "
+            "Each target is absolute or outside the checkpoint root. Make the link relative "
+            "and inside the root, remove it, or leave it out with --paths."
+        )
+
+
 def _content_digest(path: Path) -> bytes:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").digest()
