@@ -321,7 +321,7 @@ pub(crate) fn try_resident_execution(
 
     if !resp.success {
         Ok(Some(1))
-    } else if resp.utf16_warning.is_some() {
+    } else if resp.utf16_warning.is_some() || resp.oversized_files.is_some_and(|count| count > 0) {
         Ok(Some(2))
     } else {
         Ok(Some(0))

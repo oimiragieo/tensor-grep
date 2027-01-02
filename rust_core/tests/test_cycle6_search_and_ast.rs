@@ -760,7 +760,7 @@ fn c6_06_multi_pattern_only_matching_preserves_original_line_boundaries_for_anch
 }
 
 #[test]
-fn c6_13_ast_scan_discloses_oversized_file_and_retains_exit_zero() {
+fn c6_13_ast_scan_discloses_oversized_file_and_exits_two() {
     let dir = tempdir().unwrap();
     fs::create_dir_all(dir.path().join("rules")).unwrap();
     fs::write(
@@ -785,7 +785,7 @@ fn c6_13_ast_scan_discloses_oversized_file_and_retains_exit_zero() {
     let scan_out = run_tg(&["scan"], dir.path());
     assert_eq!(
         scan_out.status.code(),
-        Some(0),
+        Some(2),
         "stdout={}\nstderr={}",
         String::from_utf8_lossy(&scan_out.stdout),
         String::from_utf8_lossy(&scan_out.stderr)
@@ -800,6 +800,30 @@ fn c6_13_ast_scan_discloses_oversized_file_and_retains_exit_zero() {
         stderr.contains("tg: skipped 1 AST source file(s) exceeding 100 MiB size limit"),
         "stderr={stderr}"
     );
+
+    // The same scan through the resident worker.
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .args(["worker", "--port", "0"])
+        .spawn()
+        .unwrap();
+    let port_file = dir.path().join(".tg_cache/ast/worker_port.txt");
+    for _ in 0..200 {
+        if port_file.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let resident = Command::new(env!("CARGO_BIN_EXE_tg"))
+        .current_dir(dir.path())
+        .env("TG_RESIDENT_AST", "1")
+        .arg("scan")
+        .output();
+    let served = port_file.exists();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    assert!(served, "the worker did not start");
+    assert_eq!(resident.unwrap().status.code(), Some(2));
 
     // Negative control: removing the oversized file emits no 100 MiB warning and exits 0
     fs::remove_file(&big).unwrap();
@@ -845,7 +869,7 @@ fn c6_13_ast_scan_deduplicates_oversized_file_across_native_and_wrapper_rules() 
     let scan_out = run_tg(&["scan"], dir.path());
     assert_eq!(
         scan_out.status.code(),
-        Some(0),
+        Some(2),
         "stdout={}\nstderr={}",
         String::from_utf8_lossy(&scan_out.stdout),
         String::from_utf8_lossy(&scan_out.stderr)
