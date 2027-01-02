@@ -1433,3 +1433,14 @@ fn audit_signing_key_reader_rejects_symlink() {
         "unexpected symlink error: {message}"
     );
 }
+
+#[test]
+fn a_file_name_holding_a_placeholder_is_substituted_once() {
+    for name in ["d{file}.py", "d$file.py"] {
+        let argv = validation_command_argv("lint {file} --also=$file", Some(name));
+        assert_eq!(argv, ["lint", name, &format!("--also={name}")]);
+        let shown = expand_validation_command_template("lint {file} $file", name);
+        let full = validation_template_file_path(name);
+        assert_eq!(shown, format!("lint {full} {full}"));
+    }
+}

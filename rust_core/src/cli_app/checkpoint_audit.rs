@@ -963,9 +963,7 @@ pub(crate) fn validation_command_argv(template: &str, file_path: Option<&str>) -
     let mut argv = split_validation_command_argv(template);
     if let Some(path) = file_path {
         for token in &mut argv {
-            if token.contains("$file") || token.contains("{file}") {
-                *token = token.replace("$file", path).replace("{file}", path);
-            }
+            *token = substitute_file_placeholders(token, path);
         }
     }
     argv
@@ -1374,13 +1372,16 @@ pub(crate) fn validation_template_file_path(path: &str) -> String {
 }
 
 pub(crate) fn expand_validation_command_template(command: &str, path: &str) -> String {
-    if !validation_command_uses_file_placeholder(command) {
-        return command.to_string();
-    }
-    let file_path = validation_template_file_path(path);
-    command
-        .replace("$file", &file_path)
-        .replace("{file}", &file_path)
+    substitute_file_placeholders(command, &validation_template_file_path(path))
+}
+
+/// Replaces `$file` and `{file}` in one pass: the text of the path is never searched.
+fn substitute_file_placeholders(template: &str, path: &str) -> String {
+    template
+        .split("$file")
+        .map(|part| part.replace("{file}", path))
+        .collect::<Vec<_>>()
+        .join(path)
 }
 
 pub(crate) fn validation_command_uses_file_placeholder(command: &str) -> bool {
