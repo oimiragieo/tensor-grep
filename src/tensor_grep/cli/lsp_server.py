@@ -1320,6 +1320,7 @@ def _resolve_native_rename_plan(
         symbol=symbol,
         open_buffers=open_buffers,
         new_name=new_name,
+        notify=partial(lsp_rename_spans.show_rename_refusal, ls),
         request_doc_key=lsp_rename_spans.doc_key(target_doc.resolved_path),
         request_line=req_line,
         request_span=req_span,

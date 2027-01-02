@@ -1113,6 +1113,51 @@ def _payload_has_blocking_coverage_gap(
     return False
 
 
+def show_rename_refusal(ls: Any, message: str) -> None:
+    from lsprotocol.types import MessageType, ShowMessageParams
+
+    ls.window_show_message(ShowMessageParams(type=MessageType.Warning, message=message))
+
+
+def _rust_mentions(text: str, symbol: str) -> tuple[int | None, int | None]:
+    """1-based lines of the first attribute string naming *symbol*, and of the first other mention.
+
+    Ordinary string literals and definitions' own names count as neither.
+    """
+    spec = _spec_for_path_ensured("lib.rs")
+    parser = spec.parser_for_path(Path("lib.rs")) if spec and spec.parser_for_path else None
+    if parser is None:
+        return None, None
+    source = text.encode("utf-8", "replace")
+    word = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
+    named: list[int] = []
+    mentioned: list[int] = []
+    pending = [(parser.parse(source).root_node, False)]
+    while pending:
+        node, in_attribute = pending.pop()
+        kind = node.type
+        is_string = kind in {"string_literal", "raw_string_literal"}
+        children = [] if is_string or kind.endswith("_comment") else node.children
+        if not children:
+            if word.search(source[node.start_byte : node.end_byte].decode("utf-8", "replace")):
+                if not is_string:
+                    mentioned.append(node.start_point[0] + 1)
+                elif in_attribute:
+                    named.append(node.start_point[0] + 1)
+            continue
+        if kind.endswith(("_item", "_definition")):
+            name = node.child_by_field_name("name")
+            children = [child for child in children if name is None or child.id != name.id]
+        in_attribute = in_attribute or kind in {"attribute_item", "inner_attribute_item"}
+        previous = ""
+        for child in children:
+            # Inside a macro call an attribute is just tokens: `#` then `[...]`.
+            tokens = previous == "#" and child.type == "token_tree"
+            pending.append((child, in_attribute or tokens))
+            previous = child.type
+    return min(named, default=None), min(mentioned, default=None)
+
+
 def build_native_rename_plan(
     *,
     workspace_root: Path,
@@ -1127,6 +1172,7 @@ def build_native_rename_plan(
     request_doc_key: str | None = None,
     request_line: int | None = None,
     request_span: tuple[int, int] | None = None,
+    notify: Callable[[str], None] | None = None,
 ) -> NativeRenamePlan | None:
     """Construct a single-open, TOCTOU-free, binding-sound, byte-bounded native rename plan."""
     if not symbol:
@@ -1219,6 +1265,39 @@ def build_native_rename_plan(
         "trait",
     }:
         return None
+
+    def _refuse(reason: str) -> NativeRenamePlan | None:
+        if notify is not None:
+            notify(f"tensor-grep did not rename `{symbol}`: {reason}")
+        return None
+
+    # Rename rewrites neither attribute strings nor comments, so look for both first.
+    mention: str | None = None
+    if str(def_rec.get("file", "")).endswith(".rs"):
+        scan_docs: dict[str, ConfinedDocument] = {}
+        scan_budget = [total_limit]
+        candidates = [*current_repo_map.get("files", []), *current_repo_map.get("tests", [])]
+        candidates += [d.resolved_path for d in norm_open_buffers.values()]
+        for other in sorted({str(path) for path in candidates if str(path).endswith(".rs")}):
+            scanned, failed = _load_confined_doc(
+                other,
+                workspace_root=workspace_root,
+                root_resolved=root_resolved,
+                open_buffers=norm_open_buffers,
+                docs_by_resolved=scan_docs,
+                file_limit=file_limit,
+                remaining_bytes=scan_budget,
+            )
+            if failed:
+                return _refuse(f"{other} could not be read to check for other mentions")
+            if scanned is None or symbol not in scanned.text:
+                continue
+            attribute_line, other_line = _rust_mentions(scanned.text, symbol)
+            shown = os.path.relpath(scanned.resolved_path, root_resolved).replace(os.sep, "/")
+            if attribute_line is not None:
+                return _refuse(f"{shown}:{attribute_line} names it in an attribute string")
+            if other_line is not None and mention is None:
+                mention = f"{shown}:{other_line} "
     def_key = def_rec["resolved_file"]
     if len(entries_by_file) != 1 or next(iter(entries_by_file)) != def_key:
         return None
@@ -1256,6 +1335,8 @@ def build_native_rename_plan(
         or not classification.binding_spans
     ):
         return None
+    if mention and sum(len(cols) for cols in classification.binding_spans.values()) == 1:
+        return _refuse(f"{mention}also mentions it, and only the definition would change")
     if def_key not in norm_open_buffers:
         doc_lines = doc.text.split("\n")
         for entry in entries_by_file[def_key]:
