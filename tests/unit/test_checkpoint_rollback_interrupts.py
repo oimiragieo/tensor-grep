@@ -53,6 +53,8 @@ def test_tg011_interrupts(tmp_path, monkeypatch, case):
 
         def interrupt(*args, _atomic=checkpoint_undo_io.atomic_write_bytes_confined, **kwargs):
             nonlocal calls
+            if "after_publish" not in kwargs:  # the copy undo keeps, not a restore
+                return _atomic(*args, **kwargs)
             calls += 1
             if calls == (1 if case == "commit" else 2):
                 published = kwargs["after_publish"]

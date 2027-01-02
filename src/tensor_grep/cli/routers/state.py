@@ -1331,6 +1331,8 @@ def checkpoint_undo(
             "divergence_unchecked_paths",
             "kept_paths",
             "removed_files",
+            "saved_folder",
+            "saved_files",
         ):
             if not undo_payload.get(_conditional):
                 undo_payload.pop(_conditional, None)
@@ -1350,32 +1352,34 @@ def checkpoint_undo(
             err=True,
         )
     if payload.kept_paths:
-        shown = ", ".join(payload.kept_paths[:5])
-        more = f" (+{len(payload.kept_paths) - 5} more)" if len(payload.kept_paths) > 5 else ""
         typer.echo(
-            f"Kept {len(payload.kept_paths)} file(s) that this checkpoint did not save: {shown}{more}",
+            f"Kept {len(payload.kept_paths)} file(s) that this checkpoint did not save: "
+            f"{_shown_names(payload.kept_paths)}",
             err=True,
         )
     if payload.removed_files:
-        shown = ", ".join(payload.removed_files[:5])
-        more = (
-            f" (+{len(payload.removed_files) - 5} more)" if len(payload.removed_files) > 5 else ""
-        )
         typer.echo(
             f"Removed {len(payload.removed_files)} file(s) created after the checkpoint: "
-            f"{shown}{more}",
+            f"{_shown_names(payload.removed_files)}",
             err=True,
         )
     if payload.diverged_paths:
-        shown = ", ".join(payload.diverged_paths[:5])
-        more = (
-            f" (+{len(payload.diverged_paths) - 5} more)" if len(payload.diverged_paths) > 5 else ""
-        )
         typer.echo(
             f"Discarded changes made after the checkpoint in {len(payload.diverged_paths)} file(s): "
-            f"{shown}{more}",
+            f"{_shown_names(payload.diverged_paths)}",
             err=True,
         )
+    if payload.saved_files:
+        typer.echo(
+            f"Saved the current content of {len(payload.saved_files)} file(s) that undo replaced "
+            f"or removed in {printable(str(payload.saved_folder))}: {_shown_names(payload.saved_files)}",
+            err=True,
+        )
+
+
+def _shown_names(names: list[str]) -> str:
+    more = f" (+{len(names) - 5} more)" if len(names) > 5 else ""
+    return ", ".join(printable(name) for name in names[:5]) + more
 
 
 def freshness(

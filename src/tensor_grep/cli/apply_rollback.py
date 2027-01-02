@@ -80,6 +80,8 @@ def roll_back_failed_apply(
             payload["rollback"] = {"performed": False, "checkpoint_id": checkpoint_id}
         else:
             note = f"Rolled back: restored {undone.restored_files} file(s)."
+            if undone.saved_folder:
+                note += f" What they held is kept in {undone.saved_folder}."
             payload["rollback"] = {
                 "performed": True,
                 "checkpoint_id": checkpoint_id,

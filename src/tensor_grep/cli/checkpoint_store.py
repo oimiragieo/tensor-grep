@@ -45,13 +45,19 @@ from tensor_grep.cli.checkpoint_retention import (
     validate_checkpoint_storage_confined,
 )
 from tensor_grep.cli.checkpoint_scope import (
+    SavedCopies,
+    linked_parent,
     matches_scoped_paths,
     paths_added_since,
+    prune_emptied_folders,
     resolved_rel_within,  # noqa: F401 -- used by checkpoint_create through this facade
+    save_current,
     scope_violation,
-    undo_prune_candidates,
     unsaved_paths,
     validate_scoped_paths,
+)
+from tensor_grep.cli.checkpoint_scope import (
+    paths_modified_since_checkpoint as _paths_modified_since_checkpoint,
 )
 from tensor_grep.cli.checkpoint_undo_io import (
     PriorContent,
@@ -332,6 +338,9 @@ class CheckpointUndoResult:
     # Files undo left alone because git ignored them at create time, so no copy exists.
     kept_paths: list[str] = field(default_factory=list)
     removed_files: list[str] = field(default_factory=list)
+    # Copies of what undo overwrote or removed that differed from the checkpoint.
+    saved_folder: str | None = None
+    saved_files: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1134,42 +1143,6 @@ def load_checkpoint_metadata(checkpoint_id: str, path: str = ".") -> dict[str, A
     return {**payload, "label": checkpoint_labels.stored_checkpoint_label(payload.get("label"))}
 
 
-def _paths_modified_since_checkpoint(
-    created_at: str, resolved_targets: dict[str, Path]
-) -> tuple[list[str], list[str]]:
-    """Which targets were modified AFTER the checkpoint was taken (task #308).
-
-    `created_at` is an ISO time, or whole epoch seconds from a native `tg run --checkpoint`;
-    there the fraction is unknown, so files from that same second are not claimed.
-
-    mtime, not content hashing, is the discriminator on purpose. "Differs from the snapshot" is
-    the NORMAL case for undo and would flag every file every time, which is noise rather than
-    signal. "Changed since the checkpoint was taken" is the thing a caller cannot otherwise see.
-
-    Fails OPEN, deliberately and narrowly: an unparseable timestamp or an unstattable file yields
-    NO claim rather than a false one. This function only ever adds disclosure -- it gates no
-    behaviour, so a missing entry costs a caller information, while a fabricated entry would tell
-    them a file was clobbered when it was not. Under-claiming is the safer error here, and it is
-    the opposite of the fail-closed rule that applies to completeness fields.
-    """
-    known, threshold, raw_time = _created_at_sort_key(created_at)
-    if not known:
-        return [], []
-    if raw_time.isdigit():
-        threshold += 1
-
-    diverged: list[str] = []
-    unchecked: list[str] = []
-    for rel_path, target in resolved_targets.items():
-        try:
-            if target.is_file() and target.stat().st_mtime > threshold:
-                diverged.append(rel_path)
-        except OSError:
-            # Record unreadable files so missing mtime evidence is disclosed instead of dropped.
-            unchecked.append(rel_path)
-    return sorted(diverged), sorted(unchecked)
-
-
 def undo_checkpoint(
     checkpoint_id: str,
     path: str = ".",
@@ -1282,6 +1255,32 @@ def undo_checkpoint(
                 missing_files=missing,
             )
         staging_pairs = drop_unchanged(staging_pairs, only_rewritten)
+        # `.tg-saved-`: see save_unrestored.
+        added = sorted(new_paths.difference(kept_paths), reverse=True)
+        removals = [(rel, root / rel) for rel in added if ".tg-saved-" not in rel] + [
+            (rel, resolved_targets[rel]) for rel, exists in entries.items() if not exists
+        ]
+        removals = [] if only_rewritten is not False else removals
+        writes = [(s.relative_to(staging_root).as_posix(), t, s) for s, t, _ in staging_pairs]
+        touched = [rel for rel, *_ in writes] + [rel for rel, _ in removals]
+        if folder := linked_parent(root, touched):
+            raise CheckpointUndoUnsafeError(
+                f"Undo was refused: {folder!r} is now a symlink or junction, so restoring would "
+                "change files elsewhere. Move it away and retry. No files were modified.",
+                path=str(root / folder),
+            )
+        # With a mapping, only bytes that the caller wrote itself are ever overwritten.
+        saved = SavedCopies()
+        if not isinstance(only_rewritten, dict):
+            doomed = writes + [(rel, path, None) for rel, path in removals]
+            try:
+                saved = save_current(root, _checkpoint_storage_dir(root), doomed)
+            except (OSError, ValueError) as exc:
+                raise CheckpointUndoUnsafeError(
+                    f"Undo was refused: a copy of the current files could not be kept ({exc}). "
+                    "No files were modified.",
+                    path=str(getattr(exc, "filename", None) or root),
+                ) from exc
 
         # --- COMMIT PHASE (mutate working tree only after all copies succeed) ---
         # At this point every file to be restored lives in the staging dir.
@@ -1307,12 +1306,7 @@ def undo_checkpoint(
         ] = []
 
         try:
-            removal_targets = [
-                root / Path(rel_path)
-                for rel_path in sorted(new_paths.difference(kept_paths), reverse=True)
-                if ".tg-saved-" not in rel_path  # see save_unrestored
-            ] + [resolved_targets[rel_path] for rel_path, exists in entries.items() if not exists]
-            for remove_path in [] if only_rewritten is not False else removal_targets:
+            for _, remove_path in removals:
                 current = remove_path
                 if os.path.lexists(remove_path):
                     # Task #297: fail CLOSED if rollback capture fails, rolling back already
@@ -1323,6 +1317,7 @@ def undo_checkpoint(
                     )
                     if (removed_info.st_dev, removed_info.st_ino) != removed_leaf:
                         raise OSError("checkpoint removal target changed during rollback read")
+                    saved.check(remove_path, removed_bytes)
                     committed_removes.append((
                         remove_path,
                         removed_bytes,
@@ -1356,6 +1351,7 @@ def undo_checkpoint(
                         raise OSError("checkpoint restore target changed during rollback read")
                 if not still_ours(only_rewritten, target, prior_bytes):
                     continue
+                saved.check(target, prior_bytes)
                 published_identity: list[tuple[int, int] | None] = [None, None]
                 publication_state = [False]
                 committed_overwrites.append((
@@ -1465,25 +1461,8 @@ def undo_checkpoint(
         staging_dir_obj.cleanup()
 
     if scope_kind != "file" and mode != "git-worktree-snapshot":
-        storage_parent = _checkpoint_storage_dir(root).parent
-        for directory in undo_prune_candidates(root, [entry[0] for entry in committed_removes]):
-            # Never follow/remove symlinks: is_dir() follows links to dirs.
-            if directory.is_symlink() or not directory.is_dir() or directory == storage_parent:
-                continue
-            try:
-                relative = directory.relative_to(root)
-            except ValueError:
-                continue
-            if any(part in {".git", _CHECKPOINT_DIRNAME} for part in relative.parts):
-                continue
-            rel = relative.as_posix()
-            if scoped_paths is not None and not matches_scoped_paths(rel, scoped_paths):
-                continue
-            try:
-                if not any(directory.iterdir()):
-                    directory.rmdir()
-            except OSError:
-                pass
+        removed = [entry[0] for entry in committed_removes]
+        prune_emptied_folders(root, removed, _checkpoint_storage_dir(root).parent, scoped_paths)
 
     _refresh_bounded_discovery_caches_for_root(root)
 
@@ -1497,4 +1476,6 @@ def undo_checkpoint(
         diverged_paths=diverged_paths,
         divergence_unchecked_paths=divergence_unchecked_paths,
         kept_paths=kept_paths,
+        saved_folder=str(saved.folder) if saved.folder else None,
+        saved_files=saved.files,
     )
