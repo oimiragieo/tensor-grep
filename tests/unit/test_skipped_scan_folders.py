@@ -161,3 +161,42 @@ def test_globs_override_ignore_files_as_rg_does(tmp_path, globs, expected):
     (tmp_path / ".ignore").write_text("*.log\ngen/\n", encoding="utf-8")
 
     assert [name for name in _walk(tmp_path, glob=globs) if not name.startswith(".")] == expected
+
+
+def test_subfolder_search_reads_parent_ignore_files(tmp_path):
+    repo = tmp_path / "repo"
+    _write(repo, "pkg/k.py", "pkg/gen/s.py", "pkg/a.tmp", "pkg/b.dat", "pkg/c.out", "pkg/d.up")
+    (repo / ".git").mkdir()
+    (repo / ".gitignore").write_text("gen/\n/pkg/*.tmp\n", encoding="utf-8")
+    (repo / ".ignore").write_text("*.dat\n", encoding="utf-8")
+    (repo / ".rgignore").write_text("*.out\n", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text("*.py\n", encoding="utf-8")  # above the repository
+    (tmp_path / ".ignore").write_text("*.up\n", encoding="utf-8")  # .ignore has no such limit
+
+    assert _walk(repo, "pkg") == ["k.py"]
+    assert _walk(repo, "pkg", no_ignore_vcs=True) == ["a.tmp", "gen/s.py", "k.py"]
+    assert _walk(repo, "pkg", no_ignore_parent=True) == [
+        "a.tmp",
+        "b.dat",
+        "c.out",
+        "d.up",
+        "gen/s.py",
+        "k.py",
+    ]
+
+
+def test_an_ignored_folder_given_as_path_is_still_searched(tmp_path):
+    _write(tmp_path, "gen/s.py")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".gitignore").write_text("gen/\n", encoding="utf-8")
+
+    assert _walk(tmp_path, "gen") == ["s.py"]
+
+
+def test_gitignore_above_a_folder_outside_a_repository_is_not_read(tmp_path):
+    _write(tmp_path, "pkg/k.py")
+    (tmp_path / ".gitignore").write_text("*.py\n", encoding="utf-8")
+    if any((parent / ".git").exists() for parent in (tmp_path, *tmp_path.parents)):
+        pytest.skip("the temporary folder is inside a repository")
+
+    assert _walk(tmp_path, "pkg") == ["k.py"]
