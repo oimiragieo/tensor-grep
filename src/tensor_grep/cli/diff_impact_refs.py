@@ -244,7 +244,8 @@ def _getattr_call_reference(
     if isinstance(node.args[0], ast.Name) and node.args[0].id in bindings.typed_module_aliases:
         return False, False
     if not _bound_module_expr(node.args[0], bindings):  # not visibly the changed module
-        if bindings.reaches_module and not isinstance(node.args[1], ast.Constant):
+        name = node.args[1]
+        if bindings.reaches_module and (not isinstance(name, ast.Constant) or name.value == symbol):
             return False, False  # but `import_module(x)` or a parameter could be it
         return None
     attribute_node = node.args[1]
