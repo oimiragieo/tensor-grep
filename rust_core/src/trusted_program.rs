@@ -456,18 +456,48 @@ const CODE_CHARACTERS: &[char] = &[
     '$', '`', '"', '\'', ';', '&', '|', '<', '>', '(', ')', '\r', '\n',
 ];
 
-/// Whether a space in the name would split it: the placeholder stands outside quotes in an
-/// argument of several words, as in `sh -c "eslint $file"`.
+/// Whether a space in the name would split it: the placeholder stands outside quotes, as a shell
+/// counts them, in an argument of several words such as `sh -c "eslint $file"`.
 fn stands_bare_in_code(argument: &str) -> bool {
-    argument.contains(char::is_whitespace)
-        && ["$file", "{file}"].iter().any(|placeholder| {
-            argument.match_indices(placeholder).any(|(at, _)| {
-                let before = &argument[..at];
-                ['"', '\'']
-                    .iter()
-                    .all(|quote| before.matches(*quote).count() % 2 == 0)
-            })
-        })
+    if !argument.contains(char::is_whitespace) {
+        return false;
+    }
+    let at_placeholder = |text: &str| text.starts_with("$file") || text.starts_with("{file}");
+    let mut quote = None;
+    let mut outer = Vec::new(); // what closes each open substitution, and the quote around it
+    let mut rest = argument;
+    while let Some(c) = rest.chars().next() {
+        let mut next = &rest[c.len_utf8()..];
+        match (c, quote) {
+            _ if at_placeholder(rest) => {
+                if quote.is_none() {
+                    return true;
+                }
+            }
+            (_, Some('\'')) => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            ('\\', _) if !at_placeholder(next) => {
+                next = next.strip_prefix(|_: char| true).unwrap_or_default();
+            }
+            ('"', Some(_)) => quote = None,
+            ('"' | '\'', None) => quote = Some(c),
+            (')' | '`', None) if outer.last().is_some_and(|(closes, _)| *closes == c) => {
+                quote = outer.pop().and_then(|(_, around)| around);
+            }
+            ('`', _) => outer.push(('`', quote.take())),
+            ('(', None) => outer.push((')', None)),
+            ('$', _) if next.starts_with('(') => {
+                outer.push((')', quote.take()));
+                next = &next[1..];
+            }
+            _ => {}
+        }
+        rest = next;
+    }
+    false
 }
 
 /// Why the edited file `inserted` must not go into the command split as `template`, or `None`.
