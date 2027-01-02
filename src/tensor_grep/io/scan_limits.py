@@ -22,6 +22,9 @@ its input in the same zero-dependency module avoids a second, driftable copy of 
 NAMES`` living in ``directory_scanner.py`` just to feed a value re-exported from here.
 """
 
+# First bytes of a real CACHEDIR.TAG (https://bford.info/cachedir/).
+CACHEDIR_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+
 # Directory names structural walks skip as generated; text search follows ignore
 # files only. `io/directory_scanner.py`'s
 # `DirectoryScanner._should_descend_dir` imports this back (it is the walker's own skip-list, not

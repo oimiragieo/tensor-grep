@@ -5,7 +5,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +26,7 @@ from tensor_grep.io.file_types import TYPE_ALIASES, TYPE_BASENAMES, TYPE_EXTENSI
 # pin it).
 from tensor_grep.io.scan_limits import (
     _GENERATED_DIR_NAMES,
+    CACHEDIR_TAG_SIGNATURE,
 )
 from tensor_grep.io.scan_limits import (
     BROAD_WORKSPACE_MARKED_ROOT_CHILD_THRESHOLD as BROAD_WORKSPACE_MARKED_ROOT_CHILD_THRESHOLD,
@@ -457,6 +458,26 @@ def _expand_glob_braces(
     return [f"{prefix}{item}" for item in expanded]
 
 
+def is_cache_folder(folder: Path) -> bool:
+    """A CACHEDIR.TAG with its signature; the file name alone says nothing."""
+    tag = folder / "CACHEDIR.TAG"
+    try:
+        if not tag.is_file():
+            return False
+        with tag.open("rb") as handle:
+            return handle.read(len(CACHEDIR_TAG_SIGNATURE)) == CACHEDIR_TAG_SIGNATURE
+    except OSError:
+        return False
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
 class DirectoryScanner:
     def __init__(
         self,
@@ -564,7 +585,7 @@ class DirectoryScanner:
                 last_newline = raw.rfind(b"\n")
                 raw = raw[:last_newline] if last_newline != -1 else b""
 
-        return raw.decode("utf-8", errors="replace").splitlines()
+        return raw.decode("utf-8-sig", errors="replace").splitlines()
 
     def _compile_ignore_spec(self, patterns: list[str]) -> "GitIgnoreSpec":
         import pathspec
@@ -643,9 +664,13 @@ class DirectoryScanner:
 
     def _load_parent_ignore_specs(self, base_path: Path) -> "list[tuple[Path, int, GitIgnoreSpec]]":
         # rg reads .ignore/.rgignore from every parent, .gitignore only up to the repository root.
+        # A structural scan takes only the latter: a file outside the repository must not hide code.
         if self.config.no_ignore_parent:
             return []
         directory = Path(os.path.abspath(base_path))
+        # An MCP private copy: what is above it is the temp folder, not the user's project.
+        if any(d.name.startswith("tensor-grep-mcp-scan-") for d in (directory, *directory.parents)):
+            return []
         repo_root = next(
             (d for d in (directory, *directory.parents) if (d / ".git").exists()), None
         )
@@ -655,7 +680,11 @@ class DirectoryScanner:
             specs.extend(
                 (parent, priority, spec)
                 for priority, spec in self._load_ignore_spec(parent)
-                if priority != _IGNORE_SOURCE_NAMES.index(".gitignore") or in_repo
+                if (
+                    in_repo
+                    if priority == _IGNORE_SOURCE_NAMES.index(".gitignore")
+                    else not self.config.ast
+                )
             )
         return specs
 
@@ -721,17 +750,21 @@ class DirectoryScanner:
                 continue
             if is_dir:
                 rel = f"{rel}/"
+            # Without the folder slash, so that `x/**` can match a parent of `rel` but not `rel`.
+            bare = rel.removesuffix("/")
             for pat in spec.patterns:
                 regex = getattr(pat, "regex", None)
                 if pat.include is None or regex is None:
                     continue
                 # `x/**` (a regex ending in a bare slash) matches inside x, not x itself.
-                inside_only = regex.pattern.endswith("/")
-                if any(
-                    not (inside_only and found.end() == len(rel))
-                    and (found.groupdict().get("ps_d") is None or found.end("ps_d") == len(rel))
-                    for found in regex.finditer(rel)
-                ):
+                if regex.pattern.endswith("/"):
+                    matched = regex.search(bare) is not None
+                else:
+                    matched = any(
+                        found.groupdict().get("ps_d") is None or found.end("ps_d") == len(rel)
+                        for found in regex.finditer(rel)
+                    )
+                if matched:
                     decision = pat.include
         return bool(decision)
 
@@ -779,12 +812,14 @@ class DirectoryScanner:
             offending_path = getattr(exc, "filename", None) or str(exc)
             self.unreadable_path_sample.append(str(offending_path))
 
-    def skipped_folders_with_files(self, names: frozenset[str]) -> list[Path]:
+    def skipped_folders_with_files(
+        self, names: frozenset[str], counts: "Callable[[Path], bool]"
+    ) -> list[Path]:
         """Folders named in `names` that the walk skipped by name and that hold files in scope."""
         config = dataclasses.replace(self.config, glob=None, file_type=None, type_not=None)
         found: list[Path] = []
         for folder, base_path, rules, depth_left in self._name_skipped:
-            if folder.name.lower() not in names or (folder / "CACHEDIR.TAG").is_file():
+            if folder.name.lower() not in names or is_cache_folder(folder):
                 continue
             probe = DirectoryScanner(
                 dataclasses.replace(config, max_depth=depth_left),
@@ -793,11 +828,15 @@ class DirectoryScanner:
             )
             # Filter here: path globs are relative to the scanned root, not to this folder.
             holds_files = any(
-                self._should_include_file(path, path.relative_to(base_path))
+                self._should_include_file(path, path.relative_to(base_path)) and counts(path)
                 for path in map(Path, probe.walk(str(folder), inherited=rules))
             )
             # A folder that cannot be read through is not proven empty.
-            if holds_files or probe.scan_truncated or probe.skipped_folders_with_files(names):
+            if (
+                holds_files
+                or probe.scan_truncated
+                or probe.skipped_folders_with_files(names, counts)
+            ):
                 found.append(folder)
         return found
 
@@ -950,6 +989,9 @@ class DirectoryScanner:
                 ):
                     continue
                 if not self._should_descend_dir(base_path, root_path, directory):
+                    # A link that would not be followed anyway is not looked into.
+                    if not follow_symlinks and _is_link_or_junction(candidate):
+                        continue
                     depth_left = None if max_depth is None else max_depth - current_depth - 1
                     self._name_skipped.append((candidate, base_path, spec_stack, depth_left))
                     continue
@@ -1106,10 +1148,14 @@ class DirectoryScanner:
         for is_exclude, compiled_re in self._ensure_compiled_globs():
             # A `name/` glob matches folders only, which it can only see with the slash.
             dir_only = is_dir and compiled_re.pattern.endswith("(?P<ps_d>/)")
+            # A folder is matched as itself: a match on a parent was already decided there.
             if any(
-                (match := compiled_re.search(f"{candidate}/" if dir_only else candidate))
+                (match := compiled_re.search(text := f"{candidate}/" if dir_only else candidate))
                 is not None
-                and (is_exclude or dir_only or match.groupdict().get("ps_d") is None)
+                and (
+                    match.groupdict().get("ps_d") is None
+                    or (match.end("ps_d") == len(text) if is_dir else is_exclude)
+                )
                 for candidate in candidates
             ):
                 decision = not is_exclude

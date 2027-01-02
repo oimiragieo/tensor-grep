@@ -618,6 +618,7 @@ def tg_search(
         )
         normalized_max_repo_files = max(1, int(max_repo_files))
         config = SearchConfig(
+            no_ignore_parent=True,  # every search runs on a private copy
             case_sensitive=case_sensitive,
             ignore_case=ignore_case,
             fixed_strings=fixed_strings,
