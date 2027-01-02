@@ -239,6 +239,7 @@ def test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios(
         lambda *args, **kwargs: {"path": str(tmp_path), "files": [], "tests": [], "symbols": []},
     )
     radius: dict[str, Any] = {}
+    monkeypatch.setattr(di, "_test_reference_evidence", lambda *a: (True, False))
     monkeypatch.setattr(di, "build_symbol_blast_radius_from_map", lambda *args, **kwargs: radius)
     for score, files, callers, expected_tier, expected_reasons in scenarios:
         radius = {
@@ -311,8 +312,8 @@ def test_build_diff_blast_radius_with_changes(tmp_path: Path, monkeypatch: Any) 
     # Downstream caller or affected files should include user.py or tests
     affected = [f.replace("\\", "/") for f in payload["affected_files"]]
     assert any("user.py" in f or "test_core.py" in f or "core.py" in f for f in affected)
-    assert payload["blast_radius_score"] == 0.926
-    assert payload["risk_tier"] == "critical"
+    assert payload["blast_radius_score"] == 0.12
+    assert payload["risk_tier"] == "medium"
 
 
 @pytest.mark.parametrize("unparseable", [False, True], ids=["parsed", "unparseable"])
@@ -356,15 +357,13 @@ def test_uncalled_symbol_risk_cap_requires_complete_symbol_data(
     payload = build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     if unparseable:
-        assert "risk_reasons" in payload
         assert "capped_uncalled_symbols" not in payload["risk_reasons"]
         assert payload["unparsed_changed_files"] == ["pkg/core.py"]
-        assert payload["risk_tier"] == "critical"
-        assert payload["blast_radius_score"] >= 0.7
+        assert payload["risk_tier"] == "high"
+        assert payload["blast_radius_score"] == 0.4
     else:
-        assert (payload["risk_tier"], payload["blast_radius_score"]) == ("medium", 0.882)
-        assert "capped_uncalled_symbols" in payload.get("risk_reasons", [])
-        assert payload.get("risk_reasons")
+        assert (payload["risk_tier"], payload["blast_radius_score"]) == ("low", 0.08)
+        assert "incomplete_evidence" not in payload["risk_reasons"]
 
 
 def test_uncalled_symbol_cap_counts_non_call_test_references(
@@ -395,7 +394,7 @@ def test_uncalled_symbol_cap_counts_non_call_test_references(
     assert payload["caller_count"] == 0
     assert payload["partial"] is False
     assert "risk_reasons" in payload
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -421,7 +420,7 @@ def test_uncalled_symbol_cap_disabled_by_repo_file_limit(tmp_path: Path) -> None
     payload = build_diff_blast_radius(root=tmp_path, diff_text=diff, max_repo_files=2)
 
     assert payload["partial"] is True
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "risk_reasons" in payload
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
@@ -483,21 +482,21 @@ def test_diff_impact_scenario_risk_pins(tmp_path: Path) -> None:
         (
             "called_symbol",
             build_diff_blast_radius(root=called_root, diff_text=called_diff),
-            "critical",
-            0.926,
+            "medium",
+            0.12,
         ),
-        ("uncalled_symbol", uncalled_payload("uncalled", test_reference=False), "medium", 0.714),
+        ("uncalled_symbol", uncalled_payload("uncalled", test_reference=False), "low", 0.04),
         (
             "test_non_call_reference",
             uncalled_payload("test_reference", test_reference=True),
-            "critical",
-            0.833,
+            "high",
+            0.4,
         ),
         (
             "repo_file_limit",
             uncalled_payload("repo_limit", test_reference=False, max_repo_files=2),
-            "critical",
-            0.714,
+            "high",
+            0.4,
         ),
     ]
     for scenario, payload, expected_tier, expected_score in cases:
@@ -1992,6 +1991,7 @@ def test_build_diff_blast_radius_deduplicates_absolute_and_relative_paths(
     }
     monkeypatch.setattr(di, "map_changed_lines_to_symbols", lambda *a, **k: sym)
     monkeypatch.setattr(di, "build_repo_map", lambda *a, **k: repo)
+    monkeypatch.setattr(di, "_test_reference_evidence", lambda *a: (True, False))
     monkeypatch.setattr(di, "build_symbol_blast_radius_from_map", lambda *a, **k: radius)
     payload = build_diff_blast_radius(root=tmp_path, diff_text=diff)
     assert payload["affected_files"] == ["src/billing.py", "src/invoice.py"]

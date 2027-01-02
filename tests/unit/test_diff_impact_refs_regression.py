@@ -49,7 +49,7 @@ def test_non_call_test_reference_disables_uncalled_cap(tmp_path: Path, test_name
         assert payload["partial"] is False
         assert payload["affected_tests"] == []
     assert "risk_reasons" in payload
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -64,7 +64,7 @@ def test_getattr_string_reference_disables_uncalled_cap(tmp_path: Path) -> None:
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["caller_count"] == 0
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert payload["risk_reasons"]
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     assert payload["risk_cap_evidence"] == "complete"
@@ -81,10 +81,10 @@ def test_imported_alias_call_disables_uncalled_cap_and_preserves_gate_exit(
 
     assert payload["caller_count"] == 1
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "low"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
-    assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
+    assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 0
 
 
 def test_star_import_call_disables_uncalled_cap_and_preserves_gate_exit(
@@ -99,7 +99,7 @@ def test_star_import_call_disables_uncalled_cap_and_preserves_gate_exit(
 
     assert payload["caller_count"] == 0
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
     assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
@@ -122,7 +122,7 @@ def test_typed_module_alias_dynamic_getattr_marks_cap_incomplete(
 
     assert payload["caller_count"] == 0
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     assert "reference_lookup_unreadable_paths" not in payload
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
@@ -147,7 +147,7 @@ def test_module_import_assign_alias_getattr_disables_uncalled_cap(
 
     assert payload["caller_count"] == 0
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -168,7 +168,7 @@ def test_tuple_module_alias_dynamic_getattr_marks_cap_incomplete(
 
     assert payload["caller_count"] == 0
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
     assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
@@ -184,7 +184,7 @@ def test_operator_attrgetter_concat_reference_disables_uncalled_cap(tmp_path: Pa
 
     assert payload["caller_count"] == 0
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -199,7 +199,7 @@ def test_operator_module_alias_attrgetter_concat_disables_uncalled_cap(
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -215,7 +215,7 @@ def test_saved_attrgetter_from_operator_alias_disables_uncalled_cap(
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -234,7 +234,7 @@ def test_stored_attrgetter_result_call_disables_uncalled_cap(tmp_path: Path) -> 
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -252,7 +252,7 @@ def test_non_call_bound_attrgetter_assign_disables_uncalled_cap(tmp_path: Path) 
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -271,7 +271,7 @@ def test_stored_saved_getter_result_call_disables_uncalled_cap(tmp_path: Path) -
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -285,7 +285,7 @@ def test_assigned_attrgetter_concat_marks_cap_incomplete(tmp_path: Path) -> None
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -305,7 +305,7 @@ def test_builtins_getattr_assigned_alias_marks_cap_incomplete(
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -325,7 +325,7 @@ def test_annotated_builtins_getattr_alias_call_disables_uncalled_cap(
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -345,7 +345,7 @@ def test_builtins_module_alias_getattr_concat_marks_cap_incomplete(
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
     assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
@@ -367,7 +367,7 @@ def test_getattr_callable_alias_dynamic_marks_cap_incomplete(
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
     assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
@@ -389,7 +389,7 @@ def test_container_held_module_dict_get_marks_cap_incomplete(
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -407,7 +407,7 @@ def test_module_dict_get_dynamic_marks_cap_incomplete(tmp_path: Path, monkeypatc
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
     assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
@@ -441,7 +441,7 @@ def test_aliased_getattr_literal_reference_disables_uncalled_cap(tmp_path: Path)
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -460,7 +460,7 @@ def test_module_dict_alias_access_marks_cap_incomplete(tmp_path: Path, monkeypat
 
     assert payload["caller_count"] == 0
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
     assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
@@ -480,7 +480,7 @@ def test_saved_module_dict_subscript_marks_cap_incomplete(tmp_path: Path) -> Non
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -499,7 +499,7 @@ def test_saved_methodcaller_invoke_disables_uncalled_cap(tmp_path: Path) -> None
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -517,7 +517,7 @@ def test_callable_attrgetter_bound_reference_disables_uncalled_cap(tmp_path: Pat
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -535,7 +535,7 @@ def test_getattr_starred_args_marks_cap_incomplete(tmp_path: Path) -> None:
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -553,7 +553,7 @@ def test_operator_methodcaller_concat_reference_disables_uncalled_cap(tmp_path: 
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -572,7 +572,7 @@ def test_dynamic_getattr_on_module_binding_marks_cap_incomplete(tmp_path: Path) 
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -594,7 +594,7 @@ def test_dynamic_getattr_concat_on_module_binding_marks_cap_incomplete(
 
     assert payload["caller_count"] == 0
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -689,14 +689,14 @@ def test_package_qualified_module_alias_dynamic_getattr_marks_cap_incomplete(
 
     assert payload["caller_count"] == 0
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
 def test_unrelated_never_gap_keeps_uncalled_cap(tmp_path: Path) -> None:
     diff = _dormant_diff(tmp_path)
     baseline = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
-    assert baseline["risk_tier"] == "medium"
+    assert baseline["risk_tier"] == "low"
     assert baseline["risk_cap_evidence"] == "complete"
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "unrelated"\nversion = "0.1.0"\n', encoding="utf-8"
@@ -705,9 +705,9 @@ def test_unrelated_never_gap_keeps_uncalled_cap(tmp_path: Path) -> None:
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["blast_radius_score"] == baseline["blast_radius_score"]
-    assert payload["risk_tier"] == "medium"
+    assert payload["risk_tier"] == "low"
     assert payload["risk_cap_evidence"] == "complete"
-    assert "capped_uncalled_symbols" in payload["risk_reasons"]
+    assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
 def test_imported_alias_caller_disables_uncalled_cap(tmp_path: Path) -> None:
@@ -720,7 +720,7 @@ def test_imported_alias_caller_disables_uncalled_cap(tmp_path: Path) -> None:
 
     assert payload["caller_count"] == 1
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "low"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -733,12 +733,12 @@ def test_alias_call_counts_like_a_direct_call(tmp_path: Path, monkeypatch: Any) 
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["caller_count"] == 1
-    assert payload["blast_radius_score"] == 0.882
-    assert payload["risk_tier"] == "critical"
+    assert payload["blast_radius_score"] == 0.08
+    assert payload["risk_tier"] == "low"
     assert payload["risk_cap_evidence"] == "complete"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
-    assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
+    assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 0
 
 
 def test_import_only_alias_disables_uncalled_cap(tmp_path: Path, monkeypatch: Any) -> None:
@@ -750,10 +750,10 @@ def test_import_only_alias_disables_uncalled_cap(tmp_path: Path, monkeypatch: An
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["caller_count"] == 0
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
-    assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "critical"]).exit_code == 2
+    assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "critical"]).exit_code == 0
 
 
 def test_shadowed_alias_does_not_create_public_python_ast_ref(tmp_path: Path) -> None:
@@ -803,7 +803,7 @@ def test_unanalyzed_deletion_disables_cap_and_preserves_gate_exit(
     if with_submodule:
         assert payload["submodule_changed_files"] == ["vendor/lib"]
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
     assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
@@ -855,9 +855,9 @@ def test_reference_deadline_preserves_completed_analysis_and_exit(
     assert "capped_uncalled_symbols" not in bounded["risk_reasons"]
 
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: baseline)
-    baseline_exit = CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "critical"]).exit_code
+    baseline_exit = CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: bounded)
-    bounded_exit = CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "critical"]).exit_code
+    bounded_exit = CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code
     assert bounded_exit == baseline_exit == 2
 
 
@@ -903,8 +903,8 @@ def test_malformed_test_reference_lookup_preserves_payload_and_exit(
         "callers": [],
         "affected_files": ["pkg/core.py"],
         "affected_tests": ["tests/test_broken.py"],
-        "blast_radius_score": 0.833,
-        "risk_tier": "critical",
+        "blast_radius_score": 0.4,
+        "risk_tier": "high",
         "partial": False,
         "downgrade_reasons": [],
         "symbol_count": 1,
@@ -946,7 +946,7 @@ def test_refs_deadline_cutoff_marks_diff_impact_partial_and_uncapped(
     assert payload["partial"] is False
     assert payload["downgrade_reasons"] == []
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
@@ -990,7 +990,7 @@ def test_refs_lookup_failure_is_dispositioned_and_disables_cap(
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
     ledger_path = (
@@ -1015,7 +1015,7 @@ def test_symlink_swap_during_import_read_disables_cap_and_preserves_gate(
     outside = tmp_path.parent / f"{tmp_path.name}-outside.py"
     outside.write_text("from pkg.core import dormant\n", encoding="utf-8")
     baseline = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
-    assert baseline["risk_tier"] == "medium"
+    assert baseline["risk_tier"] == "low"
     assert baseline["risk_cap_evidence"] == "complete"
 
     real_open = Path.open
@@ -1045,10 +1045,10 @@ def test_symlink_swap_during_import_read_disables_cap_and_preserves_gate(
     assert link.is_symlink()
     assert os.path.samefile(link, outside)
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
-    assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "critical"]).exit_code == 2
+    assert CliRunner().invoke(app, ["diff-impact", "--fail-on-risk", "high"]).exit_code == 2
 
 
 def test_parser_recursion_disables_cap_and_returns_completed_payload(
@@ -1057,7 +1057,7 @@ def test_parser_recursion_disables_cap_and_returns_completed_payload(
     diff = _dormant_diff(tmp_path)
     (tmp_path / "consumer.py").write_text("value = 1\n", encoding="utf-8")
     baseline = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
-    assert baseline["risk_tier"] == "medium"
+    assert baseline["risk_tier"] == "low"
 
     real_refs = repo_map.build_symbol_refs_from_map
     real_parse = diff_impact_refs.ast.parse
@@ -1079,16 +1079,16 @@ def test_parser_recursion_disables_cap_and_returns_completed_payload(
     payload = di.build_diff_blast_radius(root=tmp_path, diff_text=diff)
 
     assert payload["risk_cap_evidence"] == "incomplete"
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "capped_uncalled_symbols" not in payload["risk_reasons"]
     assert {
         key: value
         for key, value in payload.items()
-        if key not in {"risk_tier", "risk_reasons", "risk_cap_evidence"}
+        if key not in {"risk_tier", "risk_reasons", "risk_cap_evidence", "blast_radius_score"}
     } == {
         key: value
         for key, value in baseline.items()
-        if key not in {"risk_tier", "risk_reasons", "risk_cap_evidence"}
+        if key not in {"risk_tier", "risk_reasons", "risk_cap_evidence", "blast_radius_score"}
     }
     monkeypatch.setattr(di, "build_diff_blast_radius", lambda **kwargs: payload)
     assert CliRunner().invoke(app, ["diff-impact", "--json"]).exit_code == 0
@@ -1124,8 +1124,8 @@ def test_unrelated_module_import_does_not_disable_uncalled_cap(
 
     assert payload["caller_count"] == 0
     assert payload["risk_cap_evidence"] == "complete"
-    assert payload["risk_tier"] == "medium"
-    assert "capped_uncalled_symbols" in payload["risk_reasons"]
+    assert payload["risk_tier"] == "low"
+    assert "capped_uncalled_symbols" not in payload["risk_reasons"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor path lookup")

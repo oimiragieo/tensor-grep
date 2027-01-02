@@ -1866,8 +1866,8 @@ def test_blast_radius_json_returns_transitive_symbol_radius(tmp_path):
     assert payload["files"][0] == str(module_path.resolve())
     assert payload["affected_files"] == payload["files"]
     assert payload["blast_radius_score"] is not None
-    # H6 audit: pin the exact value this deterministic fixture produces: n / (n + 0.4), n = 5.
-    assert payload["blast_radius_score"] == 0.926
+    # H6 audit: pin the exact value this deterministic fixture produces: 3 of the 25 files that make a symbol critical.
+    assert payload["blast_radius_score"] == 0.12
     assert str(service_path.resolve()) in payload["files"]
     assert str(api_path.resolve()) in payload["files"]
     assert payload["tests"][0] == str(test_path.resolve())
