@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from tensor_grep.cli import checkpoint_store, signal_cleanup
+from tensor_grep.cli import checkpoint_store, checkpoint_undo_io, signal_cleanup
 
 SNAPSHOT = {"a.txt": b"snapshot-a\n", "b.txt": b"snapshot-b\n", "gone/c.txt": b"snapshot-c\n"}
 WORKING = {"a.txt": b"working-a\n", "b.txt": b"working-b\n", "extra.txt": b"working-x\n"}
@@ -133,3 +133,45 @@ def test_ctrl_c_inside_one_file_operation_puts_everything_back(tmp_path: Path, p
 
     assert sent, "the chosen point was not reached"
     assert _left(root) == WORKING
+
+
+def test_ctrl_c_does_not_hide_an_incomplete_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, checkpoint_id = _project(tmp_path)
+
+    def failing(name: str, publish: Callable[..., None]) -> Callable[..., None]:
+        def wrapper(root_arg: Path, path: Path, *args: Any, **kwargs: Any) -> None:
+            if path.name == name:
+                raise OSError("controlled failure")
+            publish(root_arg, path, *args, **kwargs)
+
+        return wrapper
+
+    # The undo fails at b.txt, and a.txt, already written, cannot be put back.
+    monkeypatch.setattr(
+        checkpoint_store,
+        "publish_restored_file",
+        failing("b.txt", checkpoint_store.publish_restored_file),
+    )
+    monkeypatch.setattr(
+        checkpoint_undo_io,
+        "publish_restored_file",
+        failing("a.txt", checkpoint_undo_io.publish_restored_file),
+    )
+    save = checkpoint_store.save_unrestored
+
+    def ctrl_c_then_save(*args: Any) -> str:
+        signal.raise_signal(signal.SIGINT)
+        return save(*args)
+
+    monkeypatch.setattr(checkpoint_store, "save_unrestored", ctrl_c_then_save)
+
+    with pytest.raises(checkpoint_store.CheckpointUndoUnsafeError, match="was saved as"):
+        try:
+            checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+        except KeyboardInterrupt:  # would end the whole test run
+            pytest.fail("the interruption replaced the incomplete-rollback error")
+
+    assert signal_cleanup.signalled()
+    assert signal_cleanup._held is False, "the hold must end with the undo"
