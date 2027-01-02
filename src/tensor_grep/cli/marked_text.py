@@ -12,6 +12,7 @@ import io
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -183,12 +184,35 @@ def _parses(file_path: str, languages: set[str]) -> bool:
     )
 
 
+def _unnamed_beyond_parserless(folders: list[str], missing: int, languages: set[str]) -> int:
+    """How many of the ``missing`` files in ``folders`` have a parser, at least.
+
+    ast-grep names every file it parses, so unnamed files are only news beyond the ones it has no
+    parser for. The walk stops once those explain them all.
+    """
+    from tensor_grep.cli.ast_scan import _ast_grep_language_applies
+
+    parsers = languages - {"markdown"}  # ast-grep before 0.43 has none for Markdown
+    for top in folders:
+        for _, below, names in os.walk(top):
+            below[:] = [name for name in below if not name.startswith(".")]  # as ast-grep does
+            missing -= sum(
+                not name.startswith(".") and not _ast_grep_language_applies(parsers, name)
+                for name in names
+            )
+            if missing <= 0:
+                return 0
+    return missing
+
+
 def disclose_unsearched_sources(
     result: SearchResult,
     backend: object,
     named_paths: list[str],
     candidate_files: list[str] | None,
     config: SearchConfig,
+    *,
+    text_mode: bool = True,
 ) -> bool:
     """Mark a structural result incomplete for files the engine did not search.
 
@@ -197,7 +221,9 @@ def disclose_unsearched_sources(
     hides text from it. True means this is the only cause of incompleteness.
     """
     from tensor_grep.backends.ast_backend import normalize_ast_language
+    from tensor_grep.backends.ast_wrapper_backend import _PLAN_ONLY_SUFFIXES
     from tensor_grep.cli.ast_scan import _AST_GREP_LANGUAGE_SUFFIXES, _ast_grep_language_applies
+    from tensor_grep.cli.terminal_output import sanitize_terminal_controls
 
     if config.ast_stdin:
         return False
@@ -207,14 +233,21 @@ def disclose_unsearched_sources(
     )
     found: dict[str, set[str]] = {}
     notes: list[str] = []
+    quiet: list[str] = []  # worth saying, but no reason to call the result incomplete
     roots = [os.path.normcase(os.path.abspath(path)) for path in named_paths]
     counted: Counter[str] = Counter()
 
     asked_for = {os.path.abspath(path) for path in named_paths if os.path.isfile(path)}
 
+    plan_only = set().union(*(_PLAN_ONLY_SUFFIXES.get(name, set()) for name in languages))
+
     def report_file(kind: str, path: str) -> None:
-        # Another language's file was never going to be searched, unless the user named it.
-        if os.path.abspath(path) in asked_for or _ast_grep_language_applies(languages, path):
+        # Another language's file was never going to be searched, unless tg was given it by name.
+        if (
+            os.path.abspath(path) in asked_for
+            or _ast_grep_language_applies(languages, path)
+            or Path(path).suffix.lower() in plan_only
+        ):
             found.setdefault(kind, set()).add(path)
 
     def check(path: str) -> tuple[bool, str | None]:
@@ -235,8 +268,6 @@ def disclose_unsearched_sources(
         except OSError:
             report_file(_UNCHECKED, path)
             return False
-        if why == "error":  # the pattern does not parse in this file's language
-            return True
         if size == 0 or why == "emptyFile":
             return size == 0 and why in (None, "emptyFile")
         if why == "fileTooLarge":
@@ -244,11 +275,13 @@ def disclose_unsearched_sources(
                 return False
             report_file("too large", path)
             return True
-        if why not in (None, "invalidUtf8", "ioError", "permissionDenied"):
+        if why not in (None, "error", "invalidUtf8", "ioError", "permissionDenied"):
             return False
         explained, kind = check(path)
         if why in ("ioError", "permissionDenied"):
             return kind == _UNCHECKED
+        if why == "error" and not config.lang:  # the pattern does not parse in its language
+            return explained or _ast_grep_language_applies(languages, path)
         return explained
 
     for path in named_paths:  # a file the user named counts whatever its suffix
@@ -260,6 +293,7 @@ def disclose_unsearched_sources(
                 check(path)
     elif report := getattr(backend, "scan_report", None):
         cast(Any, backend).scan_report = None
+        asked_for.update(os.path.abspath(path) for path in report.piped)
         for path in report.piped:
             check(path)
         if report.unsupported:
@@ -288,22 +322,28 @@ def disclose_unsearched_sources(
                 "(for example, too large)"
             )
             # Without a language ast-grep also counts files the pattern simply does not fit.
-            if config.lang:
-                notes.append(unexplained)
-            else:
-                result.skipped_files_note = unexplained
+            (notes if config.lang else quiet).append(unexplained)
         missing = report.missing - sum(
             os.path.isfile(path) and not _parses(path, languages) for path in report.unlisted
         )
         # Without a language, ast-grep counts files it has no parser for and does not name them.
-        if config.lang and missing > 0:
-            notes.append(
+        if missing > 0 and not config.lang:
+            folders = [path for path in report.unlisted if os.path.isdir(path)]
+            missing = _unnamed_beyond_parserless(folders, missing, languages)
+        if missing > 0:
+            (notes if config.lang else quiet).append(
                 f"ast-grep scanned {missing} file(s) that it did not name, so they were not checked"
             )
         if report.unusable:
             notes.append(
                 "skipped files could not be checked: ast-grep's file report does not add up"
             )
+
+    if quiet:
+        result.skipped_files_note = "; ".join(quiet)
+        if text_mode and not config.json_mode:
+            note = sanitize_terminal_controls(result.skipped_files_note)
+            sys.stderr.write(f"tg: note: {note}\n")
 
     parts = [
         f"{len(paths)} file(s) "

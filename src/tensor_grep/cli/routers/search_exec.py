@@ -839,7 +839,12 @@ def _execute_search_command(
 
             reason_before = all_results.incomplete_reason
             disclose_unsearched_sources(
-                all_results, backend, paths_to_search, candidate_files_ordered, config
+                all_results,
+                backend,
+                paths_to_search,
+                candidate_files_ordered,
+                config,
+                text_mode=not (json or ndjson),
             )
             if all_results.incomplete_reason != reason_before:
                 sys.stderr.write(f"tg: {all_results.incomplete_reason}\n")

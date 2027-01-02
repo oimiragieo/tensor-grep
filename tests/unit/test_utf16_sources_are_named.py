@@ -645,12 +645,29 @@ def _complete(payload: dict) -> None:
 
 def test_without_a_language_unnamed_files_are_not_missing(tmp_path, capsys, monkeypatch):
     _files(tmp_path, app=b"x = 1\n")
+    for name in ("README.md", "Makefile", "LICENSE"):
+        (tmp_path / name).write_bytes(b"text\n")
     _ast_grep(monkeypatch, ["app.py"], unlisted=3)
 
     code, payload = _run(capsys, monkeypatch, tmp_path, lang=None)
 
     assert code == 1
     _complete(payload)
+    assert "skipped_files_note" not in payload
+
+
+def test_without_a_language_unnamed_files_of_a_parsed_kind_are_a_note(
+    tmp_path, capsys, monkeypatch
+):
+    _files(tmp_path, app=b"x = 1\n")
+    (tmp_path / "LICENSE").write_bytes(b"text\n")
+    _ast_grep(monkeypatch, ["app.py"], unlisted=3)
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, lang=None)
+
+    assert code == 1
+    _complete(payload)
+    assert "scanned 2 file(s) that it did not name" in payload["skipped_files_note"]
 
 
 def test_without_a_language_an_unexplained_skip_is_only_a_note(tmp_path, capsys, monkeypatch):
@@ -789,3 +806,93 @@ def test_real_ast_grep_reports_only_files_it_would_have_searched(
     else:
         assert result.exit_code == 1, result.output
         _complete(payload)
+
+
+def _searched_suffixes() -> list[tuple[str, str]]:
+    from tensor_grep.backends import ast_wrapper_backend as wrapper
+
+    return [
+        (lang, suffix)
+        for lang, known in sorted(wrapper._AST_GREP_SUFFIXES.items())
+        for suffix in sorted(known | wrapper._PLAN_ONLY_SUFFIXES.get(lang, set()))
+    ]
+
+
+@pytest.mark.parametrize(("lang", "suffix"), _searched_suffixes())
+def test_every_suffix_tg_searches_is_reported(tmp_path, capsys, monkeypatch, lang, suffix):
+    (tmp_path / f"wide{suffix}").write_bytes(_U16)
+    counts = "sg: summary|file: scannedFileCount=1,skippedFileCount=1\n"
+    record = f"sg: entity|file|wide{suffix}: skipped=invalidUtf8\n"
+    _ast_grep(monkeypatch, [], trace=record + counts)
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, lang=lang)
+
+    assert code == 2
+    assert f"wide{suffix}" in payload["incomplete_reason"]
+
+
+def test_the_two_suffix_tables_are_one():
+    from tensor_grep.backends.ast_wrapper_backend import _AST_GREP_SUFFIXES
+    from tensor_grep.cli.ast_scan import _AST_GREP_LANGUAGE_SUFFIXES
+
+    for lang, suffixes in _AST_GREP_SUFFIXES.items():
+        assert _AST_GREP_LANGUAGE_SUFFIXES[lang] == suffixes
+
+
+def test_a_file_tg_passed_by_name_is_always_reported(tmp_path, capsys, monkeypatch):
+    (tmp_path / "wide.txt").write_bytes(_U16)
+    _ast_grep(monkeypatch, [])
+    monkeypatch.setattr(
+        AstGrepWrapperBackend, "_select_files", lambda self, p, c: ([], [], ["wide.txt"])
+    )
+    monkeypatch.setattr(
+        AstGrepWrapperBackend,
+        "_search_piped",
+        lambda self, *_: SearchResult(matches=[], total_files=0, total_matches=0),
+    )
+
+    code, payload = _run(capsys, monkeypatch, tmp_path)
+
+    assert code == 2
+    assert "wide.txt" in payload["incomplete_reason"]
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "lang", "code", "noted"),
+    [
+        ("web.js", b"function a() {}\n", "javascript", 2, False),
+        ("web.js", b"", None, 1, True),
+        ("LICENSE", b"text\n", None, 1, True),
+        ("web.js", _U16, None, 2, False),
+    ],
+    ids=["with-a-language", "empty", "no-parser", "utf-16"],
+)
+def test_a_parse_error_record_explains_only_a_readable_source_without_a_language(
+    tmp_path, capsys, monkeypatch, name, data, lang, code, noted
+):
+    (tmp_path / name).write_bytes(data)
+    counts = "sg: summary|file: scannedFileCount=1,skippedFileCount=1\n"
+    _ast_grep(monkeypatch, [], trace=f"sg: entity|file|{name}: skipped=error\n{counts}")
+
+    got, payload = _run(capsys, monkeypatch, tmp_path, lang=lang)
+
+    assert got == code
+    assert ("skipped_files_note" in payload) is noted
+
+
+@pytest.mark.parametrize("output", [[], ["--json"]], ids=["text", "json"])
+@pytest.mark.parametrize("command", [["run"], ["search", "--ast"]], ids=["run", "search"])
+def test_the_note_reaches_a_person_reading_text(tmp_path, monkeypatch, command, output):
+    from typer.testing import CliRunner
+
+    from tensor_grep.cli.main import app
+
+    _files(tmp_path, app=b"x = 1\n")
+    _ast_grep(monkeypatch, [str(tmp_path / "app.py")], skipped=1)
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(app, [*command, *output, "hidden_fn($A)", str(tmp_path)])
+
+    assert result.exit_code == 1, result.output
+    assert ("tg: note: " in result.stderr) is not bool(output), result.stderr
