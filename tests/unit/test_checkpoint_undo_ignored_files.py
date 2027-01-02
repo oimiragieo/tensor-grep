@@ -347,3 +347,46 @@ def test_an_ignore_file_replaced_by_a_link_is_not_read_through_the_link(
 
     assert "new.py" in result.kept_paths  # same text behind the link, but the ignore file differs
     assert outside.exists() and not (root / ".gitignore").is_symlink()
+
+
+@pytest.mark.parametrize("in_git", [True, False], ids=["git-subfolder", "no-git"])
+@requires_checkpoint_creation
+def test_undo_outside_a_repository_top_keeps_a_renamed_folder_it_never_saved(
+    tmp_path: Path, in_git: bool
+) -> None:
+    sub = tmp_path / "proj" / "sub"
+    unsaved = sub / ("build" if in_git else ".venv")
+    unsaved.mkdir(parents=True)
+    if in_git:
+        _git(tmp_path, "init", "-q", str(sub.parent))
+    (sub.parent / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (sub / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    (unsaved / "model.bin").write_bytes(b"never saved")
+    (sub / "a.py").write_text("a = 1\n", encoding="utf-8")
+    time.sleep(0.05)
+    checkpoint_id = checkpoint_store.create_checkpoint(str(sub)).checkpoint_id
+    time.sleep(0.05)
+    unsaved.rename(sub / "keep_model")
+    (sub / ".gitignore").write_text("*.tmp\n", encoding="utf-8")  # must not keep new files
+    (sub / "new.py").write_text("new\n", encoding="utf-8")
+
+    result = CliRunner().invoke(app, ["checkpoint", "undo", checkpoint_id, str(sub), "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert (sub / "keep_model" / "model.bin").read_bytes() == b"never saved"
+    assert payload["kept_paths"] == ["keep_model/model.bin"]
+    assert payload["removed_files"] == ["new.py"]
+    assert payload["removed_paths"] == 1
+    assert not (sub / "new.py").exists()
+
+
+@requires_checkpoint_creation
+def test_the_command_names_the_files_it_removed(root: Path) -> None:
+    checkpoint_id = _create(root, old_format=False)
+    (root / "new.py").write_text("new\n", encoding="utf-8")
+
+    result = CliRunner().invoke(app, ["checkpoint", "undo", checkpoint_id, str(root)])
+
+    assert result.exit_code == 0, result.output
+    assert "Removed 1 file(s) created after the checkpoint: new.py" in result.output

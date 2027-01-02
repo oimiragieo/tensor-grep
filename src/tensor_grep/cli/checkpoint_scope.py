@@ -108,8 +108,11 @@ def unsaved_paths(
         return _content_digest(path) if path.is_file() else None
 
     rules = [p for p in {*entries, *new_paths} if p.split("/")[-1] == ".gitignore"]
-    if not isinstance(ignored, list) and any(
-        content(root / p) != content(snapshot_dir / p) for p in rules
+    # Only a Git snapshot leaves files out by ignore rule.
+    if (
+        metadata.get("mode") != "filesystem-snapshot"
+        and not isinstance(ignored, list)
+        and any(content(root / p) != content(snapshot_dir / p) for p in rules)
     ):
         kept = new_paths
     else:

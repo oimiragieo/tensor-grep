@@ -322,16 +322,15 @@ class CheckpointUndoResult:
     # whose post-checkpoint content undo then discarded. Defaults to an empty list so an ordinary
     # undo payload is unchanged; the CLI/JSON surface emits it only when non-empty.
     # Undo ALWAYS discards post-checkpoint work -- that is what it is for -- so this is not a
-    # warning that something went wrong. It is the answer to "what did I just lose?", which the
-    # result previously could not express at all: it carried counts and no paths. That gap is the
-    # concurrent-agent hazard, because a second agent's edits are reverted with the same silent
-    # success as your own.
+    # warning that something went wrong. It is the answer to "what did I just lose?", also for a
+    # second agent whose edits are reverted by the same undo.
     diverged_paths: list[str] = field(default_factory=list)
     # Paths whose mtime could not be read, so divergence is UNKNOWN for them -- distinct from
     # "checked and unchanged". Empty by default; the CLI emits it only when non-empty.
     divergence_unchecked_paths: list[str] = field(default_factory=list)
     # Files undo left alone because git ignored them at create time, so no copy exists.
     kept_paths: list[str] = field(default_factory=list)
+    removed_files: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1250,7 +1249,7 @@ def undo_checkpoint(
                 raise CheckpointCorruptError(msg)
     new_paths = paths_added_since(entries, current_entries)
     kept_paths: list[str] = []
-    if mode == "git-worktree-snapshot" and only_rewritten is False:
+    if only_rewritten is False:
         kept_paths = unsaved_paths(root, snapshot_dir, metadata, new_paths)
 
     staging_pairs: list[tuple[Path, Path, bool]] = []  # staged, target, is_dir_symlink
@@ -1288,7 +1287,7 @@ def undo_checkpoint(
         # Now we perform the actual working-tree mutations.  If any step fails
         # here we attempt a best-effort revert of already-committed changes.
 
-        current, removed_paths = root, 0
+        current = root
         created_folders: dict[Path, tuple[int, int]] = {}
         # round-7 rank-6: store (path, prior_content) -- NOT just the path -- so a commit-phase
         # failure can recreate a file it already unlinked. Previously the revert had only the path
@@ -1336,7 +1335,6 @@ def undo_checkpoint(
                         removed_leaf,
                         allow_reparse_leaf=stat.S_ISLNK(removed_info.st_mode),
                     )
-                    removed_paths += 1
 
             # Swap staged copies into the working tree.
             for staged, target, is_dir_symlink in staging_pairs:
@@ -1493,7 +1491,8 @@ def undo_checkpoint(
         mode=mode,
         root=str(root),
         restored_files=len(committed_overwrites),
-        removed_paths=removed_paths,
+        removed_paths=len(committed_removes),
+        removed_files=sorted(p.relative_to(root).as_posix() for p, *_ in committed_removes),
         diverged_paths=diverged_paths,
         divergence_unchecked_paths=divergence_unchecked_paths,
         kept_paths=kept_paths,

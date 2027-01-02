@@ -1320,7 +1320,12 @@ def checkpoint_undo(
         # reasoning that keeps `unreadable_paths`/`deadline_limit` absent when they have nothing
         # to say. Present means "these paths had post-checkpoint edits that undo discarded".
         undo_payload = dict(payload.__dict__)
-        for _conditional in ("diverged_paths", "divergence_unchecked_paths", "kept_paths"):
+        for _conditional in (
+            "diverged_paths",
+            "divergence_unchecked_paths",
+            "kept_paths",
+            "removed_files",
+        ):
             if not undo_payload.get(_conditional):
                 undo_payload.pop(_conditional, None)
         typer.echo(json.dumps(_with_schema_version(undo_payload, version=1), indent=2))
@@ -1343,6 +1348,16 @@ def checkpoint_undo(
         more = f" (+{len(payload.kept_paths) - 5} more)" if len(payload.kept_paths) > 5 else ""
         typer.echo(
             f"Kept {len(payload.kept_paths)} file(s) that this checkpoint did not save: {shown}{more}",
+            err=True,
+        )
+    if payload.removed_files:
+        shown = ", ".join(payload.removed_files[:5])
+        more = (
+            f" (+{len(payload.removed_files) - 5} more)" if len(payload.removed_files) > 5 else ""
+        )
+        typer.echo(
+            f"Removed {len(payload.removed_files)} file(s) created after the checkpoint: "
+            f"{shown}{more}",
             err=True,
         )
     if payload.diverged_paths:
