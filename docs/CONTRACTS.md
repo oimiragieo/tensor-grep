@@ -564,7 +564,7 @@ typed path as it is, a relative one read from the current folder. A bare name co
 activated environment, else from PATH under the rule above, and never from below the current folder
 or the target. On Windows the command runs with
 `NoDefaultCurrentDirectoryInExePath=1`, and `python -m MODULE` for a checking module other than
-`pytest`, wherever the `-m` stands, with `PYTHONSAFEPATH=1` on every system (Python 3.11 or newer reads it; not with `-E` or `-I`, which ignore it).
+`pytest`, wherever the `-m` stands, with `PYTHONSAFEPATH=1` on every system (Python 3.11 or newer reads it; not with `-E`, which ignores it; use `-I` instead).
 A file name put in for `$file`/`{file}` can hold any characters only where the placeholder is a
 complete argument, not the program, with no option (`python -m` before a checking module aside),
 `eval`, or program that runs its arguments (PowerShell, `cmd`, `ssh`, `wsl`, make, `parallel`,
