@@ -19,6 +19,14 @@ from tensor_grep.cli import apply_policy
 _WINDOWS = pytest.mark.skipif(os.name != "nt", reason="Windows command lines")
 
 
+@pytest.fixture(autouse=True)
+def _outside_the_project(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """These tests run this Python, which is refused when it is inside the current folder."""
+    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+
+
 def _record_spawns(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     started: list[object] = []
 

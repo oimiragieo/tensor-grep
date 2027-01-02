@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from tensor_grep.cli import apply_rollback, checkpoint_store, mcp_server
+from tensor_grep.cli import apply_rollback, checkpoint_store, mcp_server, signal_cleanup
 from tensor_grep.io import checkpoint_directory
 
 mcp_rewrite_tools = importlib.import_module("tensor_grep.cli.mcp_rewrite_tools")
@@ -22,6 +22,13 @@ _POLICY = {
     "ruleset_scan": None,
     "on_failure": "rollback",
 }
+
+
+@pytest.fixture(autouse=True)
+def _own_signal_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A policy apply holds signals until its process ends; the next test is the same process."""
+    monkeypatch.setattr(signal_cleanup, "_held", False)
+    monkeypatch.setattr(signal_cleanup, "_restoring", False)
 
 
 def _apply_that_fails_part_way(
