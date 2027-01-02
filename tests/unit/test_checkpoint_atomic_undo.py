@@ -631,16 +631,13 @@ def test_undo_rollback_refuses_reused_published_identity(
 
                 def record_reused_identity(identity):
                     # Model an inode number reused for the unrelated replacement deterministically.
-                    if hasattr(identity, "_descriptor") and identity._descriptor is not None:
-                        from tensor_grep.cli.checkpoint_undo_io import _PinnedFileIdentity
+                    from tensor_grep.cli.checkpoint_undo_io import _PublishedFileIdentity
 
-                        reused = _PinnedFileIdentity(
-                            (replacement_info.st_dev, replacement_info.st_ino),
-                            os.dup(identity._descriptor),
+                    record_identity(
+                        _PublishedFileIdentity(
+                            (replacement_info.st_dev, replacement_info.st_ino), b"snapshot a"
                         )
-                    else:
-                        reused = (replacement_info.st_dev, replacement_info.st_ino)
-                    record_identity(reused)
+                    )
 
                 kwargs["on_new_file_identity"] = record_reused_identity
             publish(root_arg, path, *args, **kwargs)

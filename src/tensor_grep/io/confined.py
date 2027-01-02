@@ -689,7 +689,7 @@ def publish_confined(
                 temp_ready,
                 before_publish,
                 on_published,
-                getattr(expected_file_identity, "_descriptor", None) is not None,
+                getattr(expected_file_identity, "replace_open_target", False),
                 running_program,
             )
         else:
