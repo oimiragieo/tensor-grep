@@ -77,6 +77,11 @@ impl SignalForward {
     }
 
     /// Call once the child has been waited for. Ends `tg` with the signal it got, if any.
+    /// Whether a signal arrived, so that `finish` will end `tg`.
+    pub(crate) fn signalled(&self) -> bool {
+        COUNT.load(Ordering::SeqCst) > 0
+    }
+
     pub(crate) fn finish(self) {
         drop(self); // from here on a signal has its usual effect
         let signal = SEEN.load(Ordering::SeqCst);

@@ -9,6 +9,11 @@ static SEEN: AtomicBool = AtomicBool::new(false);
 static CUT: AtomicBool = AtomicBool::new(false);
 static SAY: AtomicBool = AtomicBool::new(false);
 
+// A native check rollback keeps the old content in memory, so there is no folder to name.
+#[cfg(unix)]
+const MESSAGE: &[u8] = b"tensor-grep: interrupted; putting files back, please wait. \
+Ending the process now can leave a mixed state. Ctrl+\\ ends it now.\n";
+#[cfg(windows)]
 const MESSAGE: &[u8] = b"tensor-grep: interrupted; putting files back, please wait. \
 Ending the process now can leave a mixed state.\n";
 
@@ -150,7 +155,42 @@ pub(crate) fn for_python(pid: u32, command: &str, shares_group: bool) -> ChildGu
     }
 }
 
+/// The error for a Python command that reached its time limit.
+pub(crate) fn timed_out_message(
+    command: &str,
+    args: &[String],
+    limit: std::time::Duration,
+) -> String {
+    let writes = match command {
+        "checkpoint" => args.first().is_some_and(|arg| arg == "undo"),
+        "run" => args.iter().any(|arg| arg == "--apply"),
+        _ => false,
+    };
+    let left = if writes {
+        "; files may still be changed. Copies saved by an undo are in \
+         .tensor-grep/checkpoints/saved/"
+    } else {
+        ""
+    };
+    let ms = limit.as_millis();
+    format!(
+        "Python passthrough command `{command}` timed out after {ms} ms and was terminated{left}"
+    )
+}
+
 impl ChildGuard {
+    /// After a signal `finish` ends `tg`, so an error has to be said before it.
+    pub(crate) fn report(&self, error: &str) {
+        #[cfg(unix)]
+        if self.forward.as_ref().is_some_and(|f| f.signalled()) {
+            // Not eprintln: after a closed terminal it would panic.
+            let _ =
+                std::io::Write::write_all(&mut std::io::stderr(), format!("{error}\n").as_bytes());
+        }
+        #[cfg(not(unix))]
+        let _ = error;
+    }
+
     /// Call once the child has been waited for.
     pub(crate) fn finish(self) {
         #[cfg(unix)]
