@@ -161,6 +161,14 @@ def test_a_name_defined_in_two_files_stays_doubtful_with_a_caller(tmp_path: Path
     assert "incomplete_evidence" in payload["risk_reasons"]
 
 
+def test_a_rust_module_of_the_same_name_is_not_a_second_definition(tmp_path: Path) -> None:
+    run = "pub fn run() -> u8 {\n    1\n}\n"
+    files: dict[str, str | bytes] = {"src/run.rs": run, "src/lib.rs": "pub mod run;\n"}
+    payload = _impact(tmp_path, files, {"src/run.rs": 2})
+
+    assert "incomplete_evidence" not in payload["risk_reasons"]
+
+
 _LITERAL = {
     "import_module": "import importlib\nm = importlib.import_module(input())\ngetattr(m, 'run')()\n",
     "module_passed_on": "import core\n\ndef call(m):\n    return getattr(m, 'run')()\n\ncall(core)\n",
