@@ -94,6 +94,7 @@ def _shrink_protected_subfields(bounded: dict[str, Any], max_str: int) -> None:
             k: floor[k]
             for k in (
                 "callers_count",
+                "callers_count_note",
                 "source",
                 "truncated",
                 "partial",
@@ -366,7 +367,7 @@ def format_prepare_text(payload: dict[str, Any]) -> str:
         f"primary={primary.get('file')}#L{primary.get('line')} {primary.get('symbol')}",
         f"confidence={payload.get('confidence', {}).get('overall', 0)}",
         f"ask_required={bool(payload.get('ask_user_before_editing', {}).get('required'))}",
-        f"blast_radius_floor={floor.get('callers_count', 0)} callers (source={floor.get('source')})",
+        f"blast_radius_floor={floor.get('callers_count_note') or str(floor.get('callers_count', 0)) + ' callers'} (source={floor.get('source')})",
         f"validation={len(payload.get('validation_commands', []))} commands",
         f"claim_submitted={bool(claim_hook.get('submitted'))}",
     ]
