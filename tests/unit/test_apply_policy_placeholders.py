@@ -81,6 +81,45 @@ def test_each_edited_file_of_a_folder_apply_reaches_the_command_once(
     assert recorded == [_join([sys.executable, str(checker), *argv]) for argv in expected]
 
 
+def test_a_name_that_starts_with_a_symbol_is_passed_as_a_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = ["@x.py", "@scope/x.py", "-x.py", "+x.py", "~x.py", "=x.py", "(g)/x.py"]
+    unchanged = ["plain.py", "_x.py", ".x.py", "\u00e9.py", "a/@x.py"]
+    for name in names + unchanged:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x\n", encoding="utf-8")
+    checker = tmp_path.parent / f"{tmp_path.name}.py"
+    checker.write_text("import sys\nprint(sys.argv[1:])\nsys.exit(3)\n", encoding="utf-8")
+    command = f"{_join([sys.executable, str(checker)])} $file"
+    policy_path = tmp_path.parent / f"{tmp_path.name}.json"
+    policy_path.write_text(
+        json.dumps({
+            "version": 1,
+            "lint_cmd": command,
+            "test_cmd": None,
+            "ruleset_scan": None,
+            "on_failure": "warn",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    payload, _ = evaluate_apply_policy(
+        {"edits": [{"file": name} for name in names + unchanged]},
+        load_apply_policy(str(policy_path)),
+        path=".",
+    )
+
+    expected = [f"./{name}" for name in names] + unchanged
+    results = payload["lint_result"]["results"]
+    assert [result["file"] for result in results] == expected
+    # What the program printed, and what the record says it got.
+    for result, argument in zip(results, expected, strict=True):
+        assert repr([argument]) in result["detail"].encode("utf-8", "replace").decode(), result
+        assert result["command"] == _join([sys.executable, str(checker), argument])
+
+
 _CODE_TEMPLATES = [
     'sh -c "cat $file"',
     'env sh -c "cat {file}"',

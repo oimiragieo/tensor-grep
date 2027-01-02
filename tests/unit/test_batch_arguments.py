@@ -98,6 +98,19 @@ def test_web_project_names_reach_a_batch_wrapper(
     assert file_name in (tmp_path / "tools" / "got.txt").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("file_name", ["@x.py", "@scope/x.py", "+x.py"])
+def test_a_name_that_starts_with_a_symbol_reaches_a_batch_wrapper_as_a_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_name: str
+) -> None:
+    repo = _project(tmp_path, monkeypatch)
+    (repo / file_name).parent.mkdir(parents=True, exist_ok=True)
+
+    results = _lint(repo, "lint {file}", file_name)
+
+    assert results[0]["passed"], results
+    assert (tmp_path / "tools" / "got.txt").read_text(encoding="utf-8").strip() == f"./{file_name}"
+
+
 def test_what_the_user_wrote_is_not_checked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
