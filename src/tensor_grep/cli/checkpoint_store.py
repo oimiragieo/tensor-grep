@@ -1278,7 +1278,7 @@ def undo_checkpoint(
             except (OSError, ValueError) as exc:
                 raise CheckpointUndoUnsafeError(
                     f"Undo was refused: a copy of the current files could not be kept ({exc}). "
-                    "No files were modified.",
+                    + " ".join(["No files were modified.", *getattr(exc, "__notes__", ())]),
                     path=str(getattr(exc, "filename", None) or root),
                 ) from exc
 
@@ -1429,6 +1429,7 @@ def undo_checkpoint(
                     rollback_interruptions.append(phase_interruption)
                 except (KeyboardInterrupt, SystemExit):
                     continue
+            saved.name_in(original_error, overwrite_error, *rollback_interruptions)
             if rollback_failures:
                 failed_path = rollback_failures[0]
                 cause = overwrite_error if overwrite_error is not None else original_error
@@ -1437,7 +1438,8 @@ def undo_checkpoint(
                     f"restored safely; check {failed_path} before retrying."
                     + save_unrestored(
                         root, rollback_failures, committed_removes, committed_overwrites
-                    ),
+                    )
+                    + saved.where(),
                     path=str(failed_path),
                 ) from cause
             if overwrite_error is not None:
