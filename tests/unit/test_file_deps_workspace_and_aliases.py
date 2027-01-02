@@ -838,7 +838,7 @@ def test_python_imports_with_lines_merges_dynamic_walk_into_single_ast_walk_pass
     assert walk_calls == 1, f"expected exactly 1 ast.walk call, got {walk_calls}"
     assert entries == [
         {"module": "os", "line": 1, "level": 0},
-        {"module": "typing", "line": 2, "level": 0},
+        {"module": "typing", "line": 2, "level": 0, "names": ["TYPE_CHECKING"]},
         {"module": "importlib", "line": 3, "level": 0},
         {"module": "collections.abc", "line": 12, "level": 0},
         {

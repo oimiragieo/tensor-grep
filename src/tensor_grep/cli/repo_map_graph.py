@@ -121,7 +121,15 @@ def confirm_edges(
     cache_key: tuple[Any, ...] | None = None
     if memo is not None:
         raw_sig = (
-            tuple((str(e.get("module", "")), int(e.get("line", 0) or 0)) for e in raw_entries)
+            tuple(
+                (
+                    str(e.get("module", "")),
+                    int(e.get("line", 0) or 0),
+                    tuple(e.get("names") or ()),
+                    bool(e.get("from_package")),
+                )
+                for e in raw_entries
+            )
             if raw_entries is not None
             else None
         )
@@ -181,13 +189,22 @@ def confirm_edges(
                         path_provenance = list(found["provenance"])
                         confidence = float(found["confidence"])
         else:
+            level = int(raw_entry.get("level", 0) or 0)
             details = owner._python_module_match_details(
-                candidate_importer,
-                module,
-                target_file,
-                repo_root,
-                level=int(raw_entry.get("level", 0) or 0),
+                candidate_importer, module, target_file, repo_root, level=level
             )
+            # `from app import core` also imports app/core.py; only a name that can be the
+            # target file is worth resolving.
+            target = Path(target_file)
+            wanted = target.parent.name if target.name == "__init__.py" else target.stem
+            if not details.get("matched") and wanted in (raw_entry.get("names") or ()):
+                details = owner._python_module_match_details(
+                    candidate_importer, f"{module}.{wanted}", target_file, repo_root, level=level
+                )
+            if not details.get("matched") and raw_entry.get("from_package"):
+                package = owner._python_relative_base_dir(candidate_importer, level)
+                if str(owner._resolved_input_path(package / "__init__.py")) == target_file:
+                    details = {"matched": True, "provenance": ["relative"], "confidence": 1.0}
             matched = bool(details.get("matched"))
             path_provenance = list(details.get("provenance", []))
             confidence = float(details.get("confidence", 0.0))
@@ -376,7 +393,13 @@ def test_import_evidence(
         if not candidate_modules:
             continue
         candidate_entries = [
-            entry for entry in raw_entries if str(entry.get("module", "")) in candidate_modules
+            entry
+            for entry in raw_entries
+            if str(entry.get("module", "")) in candidate_modules
+            or any(
+                f"{entry.get('module')}.{name}" in candidate_modules
+                for name in entry.get("names") or ()
+            )
         ]
         raw_modules = {str(entry.get("module", "")) for entry in candidate_entries}
         if candidate_entries:
