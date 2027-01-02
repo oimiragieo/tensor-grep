@@ -137,6 +137,7 @@ fn test_rewrite_source_with_edits_refuses_original_text_mismatch_even_without_di
             metavar_env: HashMap::new(),
         }],
         rejected_overlaps: Vec::new(),
+        unparsed: None,
     };
 
     fs::write(&a_path, "x = bar()\n").unwrap();
@@ -277,6 +278,7 @@ fn test_verify_rewrite_edits_preserves_offset_delta_after_out_of_bounds_or_misma
             },
         ],
         rejected_overlaps: Vec::new(),
+        unparsed: None,
     };
 
     let backend = AstBackend::new();
@@ -674,6 +676,7 @@ fn test_apply_rewrites_refuses_aliased_paths_to_same_physical_file() {
             },
         ],
         rejected_overlaps: Vec::new(),
+        unparsed: None,
     };
 
     let error = AstBackend::apply_rewrites(&plan)

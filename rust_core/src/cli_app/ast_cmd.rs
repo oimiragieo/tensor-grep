@@ -881,7 +881,19 @@ pub(crate) fn handle_ast_rewrite(
     let pattern = run_pattern(args)?;
     let plan = backend.plan_rewrites(pattern, replacement, &args.lang, path)?;
     let plan = filter_rewrite_plan(&plan, args)?;
+    print_rewrite_preview(args, &plan)?;
+    if let Some(unparsed) = &plan.unparsed {
+        eprintln!("{}", unparsed.warning());
+        io::stdout().flush()?;
+        std::process::exit(2);
+    }
+    Ok(())
+}
 
+fn print_rewrite_preview(
+    args: &RunArgs,
+    plan: &tensor_grep_rs::backend_ast::RewritePlan,
+) -> anyhow::Result<()> {
     if !plan.rejected_overlaps.is_empty() {
         eprintln!(
             "[rewrite] {} overlapping edit(s) rejected",
@@ -896,7 +908,7 @@ pub(crate) fn handle_ast_rewrite(
                 routing_backend: plan.routing_backend,
                 routing_reason: plan.routing_reason,
                 sidecar_used: plan.sidecar_used,
-                plan: &plan,
+                plan,
                 diff: String::new(),
             };
             println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -906,8 +918,10 @@ pub(crate) fn handle_ast_rewrite(
             println!("{}", serde_json::to_string_pretty(&plan)?);
             return Ok(());
         }
-        eprintln!("[rewrite] no matches found, nothing to rewrite");
-        args.note_assumed_python();
+        if plan.unparsed.is_none() {
+            eprintln!("[rewrite] no matches found, nothing to rewrite");
+            args.note_assumed_python();
+        }
         return Ok(());
     }
 
@@ -923,7 +937,7 @@ pub(crate) fn handle_ast_rewrite(
                 routing_backend: plan.routing_backend,
                 routing_reason: plan.routing_reason,
                 sidecar_used: plan.sidecar_used,
-                plan: &plan,
+                plan,
                 diff,
             };
             println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -933,7 +947,7 @@ pub(crate) fn handle_ast_rewrite(
         return Ok(());
     }
 
-    let files_written = AstBackend::apply_rewrites(&plan)?;
+    let files_written = AstBackend::apply_rewrites(plan)?;
     eprintln!(
         "[rewrite] applied {} edit(s) across {} file(s)",
         plan.edits.len(),
@@ -1023,6 +1037,8 @@ pub(crate) fn handle_ast_rewrite_apply(
             filter_rewrite_plan(&plan, args)?
         }
     };
+
+    tensor_grep_rs::backend_ast::UnparsedFiles::refuse_apply(&plan.unparsed)?;
 
     if plan.edits.is_empty() {
         args.note_assumed_python();
@@ -1206,7 +1222,16 @@ pub(crate) fn handle_ast_batch_rewrite(
 
     let plan = backend.plan_batch_rewrites(&config.rewrites, path)?;
     let plan = filter_batch_rewrite_plan(&plan, args)?;
+    print_batch_rewrite_preview(args, &plan)?;
+    if let Some(unparsed) = &plan.unparsed {
+        eprintln!("{}", unparsed.warning());
+        io::stdout().flush()?;
+        std::process::exit(2);
+    }
+    Ok(())
+}
 
+fn print_batch_rewrite_preview(args: &RunArgs, plan: &BatchRewritePlan) -> anyhow::Result<()> {
     if !plan.rejected_overlaps.is_empty() {
         eprintln!(
             "[rewrite] {} overlapping edit(s) rejected",
@@ -1221,7 +1246,7 @@ pub(crate) fn handle_ast_batch_rewrite(
                 routing_backend: plan.routing_backend,
                 routing_reason: plan.routing_reason,
                 sidecar_used: plan.sidecar_used,
-                plan: &plan,
+                plan,
                 diff: String::new(),
             };
             println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -1255,7 +1280,7 @@ pub(crate) fn handle_ast_batch_rewrite(
                 routing_backend: plan.routing_backend,
                 routing_reason: plan.routing_reason,
                 sidecar_used: plan.sidecar_used,
-                plan: &plan,
+                plan,
                 diff,
             };
             println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -1270,7 +1295,7 @@ pub(crate) fn handle_ast_batch_rewrite(
         return Ok(());
     }
 
-    let files_written = AstBackend::apply_batch_rewrites(&plan)?;
+    let files_written = AstBackend::apply_batch_rewrites(plan)?;
     eprintln!(
         "[rewrite] applied {} edit(s) across {} file(s)",
         plan.edits.len(),
@@ -1292,6 +1317,8 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
 
     let plan = backend.plan_batch_rewrites(&config.rewrites, path)?;
     let plan = filter_batch_rewrite_plan(&plan, args)?;
+
+    tensor_grep_rs::backend_ast::UnparsedFiles::refuse_apply(&plan.unparsed)?;
 
     if plan.edits.is_empty() {
         if args.json {

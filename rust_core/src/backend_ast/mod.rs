@@ -192,6 +192,8 @@ pub struct RewritePlan {
     pub edits: Vec<RewriteEdit>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rejected_overlaps: Vec<OverlapRejection>,
+    #[serde(flatten)]
+    pub unparsed: Option<UnparsedFiles>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +215,8 @@ pub struct BatchRewritePlan {
     pub edits: Vec<RewriteEdit>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rejected_overlaps: Vec<OverlapRejection>,
+    #[serde(flatten)]
+    pub unparsed: Option<UnparsedFiles>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -656,14 +660,15 @@ impl AstBackend {
         let language = resolve_language(lang)?;
         let (compiled_pattern, tsx_pattern, tsx_only) =
             compile_rewrite_pattern_with_tsx_fallback(pattern, replacement, language)?;
-        let (total_files_scanned, prepared_files) = Self::collect_prepared_single_rewrite_files(
-            &compiled_pattern,
-            tsx_pattern.as_ref(),
-            tsx_only,
-            replacement,
-            language,
-            Path::new(path),
-        )?;
+        let (total_files_scanned, prepared_files, unparsed) =
+            Self::collect_prepared_single_rewrite_files(
+                &compiled_pattern,
+                tsx_pattern.as_ref(),
+                tsx_only,
+                replacement,
+                language,
+                Path::new(path),
+            )?;
         let mut merged_by_file: BTreeMap<PathBuf, PreparedRewriteFile> = BTreeMap::new();
         for prepared in prepared_files {
             merge_prepared_rewrite_file(&mut merged_by_file, prepared)?;
@@ -692,6 +697,7 @@ impl AstBackend {
             total_edits: valid_edits.len(),
             edits: valid_edits,
             rejected_overlaps,
+            unparsed: UnparsedFiles::from_paths(unparsed),
         })
     }
 
@@ -705,7 +711,7 @@ impl AstBackend {
         }
 
         let compiled_by_lang = compile_batch_rewrites_by_lang(rewrites)?;
-        let (total_files_scanned, prepared_files) =
+        let (total_files_scanned, prepared_files, unparsed) =
             Self::collect_prepared_batch_rewrite_files(Path::new(path), &compiled_by_lang)?;
         let mut merged_by_file: BTreeMap<PathBuf, PreparedRewriteFile> = BTreeMap::new();
         for prepared in prepared_files {
@@ -733,6 +739,7 @@ impl AstBackend {
             total_edits: valid_edits.len(),
             edits: valid_edits,
             rejected_overlaps,
+            unparsed: UnparsedFiles::from_paths(unparsed),
         })
     }
 
@@ -789,8 +796,12 @@ impl AstBackend {
                 prepare_apply_file(prepared, false)
             })
             .collect();
-        let prepared_files: Vec<Option<PreparedApplyFile>> =
-            planned_results.into_iter().collect::<Result<Vec<_>>>()?;
+        let mut unparsed = Vec::new();
+        let prepared_files = UnparsedFiles::split(planned_results, &mut unparsed)?
+            .into_iter()
+            .map(Some)
+            .collect();
+        UnparsedFiles::refuse_apply(&UnparsedFiles::from_paths(unparsed))?;
 
         #[cfg(test)]
         invoke_before_rewrite_apply_hook();
@@ -814,6 +825,7 @@ impl AstBackend {
             total_edits: valid_edits.len(),
             edits: valid_edits,
             rejected_overlaps,
+            unparsed: None,
         })
     }
 
@@ -841,17 +853,17 @@ impl AstBackend {
         invoke_after_rewrite_preflight_hook();
 
         let mut merged_by_file: BTreeMap<PathBuf, PreparedRewriteFile> = BTreeMap::new();
+        let mut unparsed = Vec::new();
         for (language, rules, files) in batch_groups {
             let planned_results: Vec<Result<Option<PreparedRewriteFile>>> = files
                 .par_iter()
                 .map(|file| Self::plan_file_batch_rewrites_prepared(rules, language, file))
                 .collect();
-            for planned in planned_results {
-                if let Some(prepared) = planned? {
-                    merge_prepared_rewrite_file(&mut merged_by_file, prepared)?;
-                }
+            for prepared in UnparsedFiles::split(planned_results, &mut unparsed)? {
+                merge_prepared_rewrite_file(&mut merged_by_file, prepared)?;
             }
         }
+        UnparsedFiles::refuse_apply(&UnparsedFiles::from_paths(unparsed))?;
 
         let merged_files: Vec<PathBuf> = merged_by_file.keys().cloned().collect();
         let prepared_results: Vec<Result<Option<PreparedApplyFile>>> = merged_by_file
@@ -884,6 +896,7 @@ impl AstBackend {
             total_edits: valid_edits.len(),
             edits: valid_edits,
             rejected_overlaps,
+            unparsed: None,
         })
     }
 
@@ -894,7 +907,7 @@ impl AstBackend {
         replacement: &str,
         lang: SupportLang,
         path: &Path,
-    ) -> Result<(usize, Vec<PreparedRewriteFile>)> {
+    ) -> Result<(usize, Vec<PreparedRewriteFile>, Vec<PathBuf>)> {
         let files = collect_source_files(path, lang)?;
         let total_files_scanned = files.len();
 
@@ -912,22 +925,19 @@ impl AstBackend {
             })
             .collect();
 
-        let mut prepared_files = Vec::new();
-        for result in file_results {
-            if let Some(prepared) = result? {
-                prepared_files.push(prepared);
-            }
-        }
+        let mut unparsed = Vec::new();
+        let prepared_files = UnparsedFiles::split(file_results, &mut unparsed)?;
 
-        Ok((total_files_scanned, prepared_files))
+        Ok((total_files_scanned, prepared_files, unparsed))
     }
 
     fn collect_prepared_batch_rewrite_files(
         search_root: &Path,
         compiled_by_lang: &BTreeMap<String, Vec<CompiledBatchRewrite>>,
-    ) -> Result<(usize, Vec<PreparedRewriteFile>)> {
+    ) -> Result<(usize, Vec<PreparedRewriteFile>, Vec<PathBuf>)> {
         let mut seen_files = std::collections::BTreeSet::new();
         let mut prepared_files = Vec::new();
+        let mut unparsed = Vec::new();
 
         for (lang_name, rules) in compiled_by_lang {
             let language = resolve_language(lang_name)?;
@@ -939,14 +949,10 @@ impl AstBackend {
                 .map(|file| Self::plan_file_batch_rewrites_prepared(rules, language, file))
                 .collect();
 
-            for result in file_results {
-                if let Some(prepared) = result? {
-                    prepared_files.push(prepared);
-                }
-            }
+            prepared_files.extend(UnparsedFiles::split(file_results, &mut unparsed)?);
         }
 
-        Ok((seen_files.len(), prepared_files))
+        Ok((seen_files.len(), prepared_files, unparsed))
     }
 
     fn plan_file_rewrites_prepared(
@@ -1309,7 +1315,7 @@ pub(super) fn compile_rewrite_pattern_with_tsx_fallback(
     }
 }
 #[doc(hidden)]
-pub use rewrite::{refresh_expected_file_sha256, refresh_filtered_expected_sha256};
+pub use rewrite::{refresh_expected_file_sha256, refresh_filtered_expected_sha256, UnparsedFiles};
 
 #[cfg(test)]
 mod discovery_parity_tests {
