@@ -72,6 +72,7 @@ from tensor_grep.cli.checkpoint_undo_io import (
     save_unrestored,
     stage_snapshot_entry,
     still_ours,
+    unchanged_check,
     unlink_with_pinned_parent,
 )
 from tensor_grep.cli.diff_impact_git import git_cmd, git_env
@@ -1231,10 +1232,15 @@ def undo_checkpoint(
         staging_root = Path(staging_dir_obj.name)
 
         missing: list[str] = []
+        unchanged = unchanged_check()
         for rel_path, exists in entries.items():
             target = resolved_targets[rel_path]
             if exists:
                 source = resolved_sources[rel_path]
+                # Not even staged. Links are staged, which checks where they point.
+                if not isinstance(only_rewritten, dict) and not source.is_symlink():
+                    if unchanged(source, target):
+                        continue
                 staged = staging_root / Path(rel_path)
                 staged.parent.mkdir(parents=True, exist_ok=True)
                 staged_ok, is_dir_symlink = stage_snapshot_entry(
@@ -1263,7 +1269,7 @@ def undo_checkpoint(
         writes = [(s.relative_to(staging_root).as_posix(), t, s) for s, t, _ in staging_pairs]
         touched = [rel for rel, *_ in writes] + [rel for rel, _ in removals]
         diverged_paths = sorted(set(diverged_paths).intersection(touched))
-        if folder := linked_parent(root, touched):
+        if folder := linked_parent(root, [*entries, *touched]):
             raise CheckpointUndoUnsafeError(
                 f"Undo was refused: {folder!r} is now a symlink or junction, so restoring would "
                 "change files elsewhere. Move it away and retry. No files were modified.",

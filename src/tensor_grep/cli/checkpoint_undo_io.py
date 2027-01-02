@@ -1011,6 +1011,20 @@ def is_unchanged(saved: Path, target: Path) -> bool:
         return False
 
 
+def unchanged_check() -> Callable[[Path, Path], bool]:
+    """A test for "the target already is what the snapshot holds" that lists each folder once."""
+    listed: dict[Path, set[str]] = {}
+
+    def unchanged(saved: Path, target: Path) -> bool:
+        if not is_unchanged(saved, target):
+            return False
+        if target.parent not in listed:
+            listed[target.parent] = set(os.listdir(target.parent))
+        return target.name in listed[target.parent]  # a change of case only is a change
+
+    return unchanged
+
+
 def drop_unchanged(
     staged: list[tuple[Path, Path, bool]], only: bool | dict[str, bytes]
 ) -> list[tuple[Path, Path, bool]]:
@@ -1024,14 +1038,8 @@ def drop_unchanged(
         staged = [pair for pair in staged if os.path.normcase(str(pair[1])) in only]
         for key in set(only) - {os.path.normcase(str(pair[1])) for pair in staged}:
             del only[key]
-    listed: dict[Path, set[str]] = {}
-
-    def same_name(target: Path) -> bool:  # a rename that changed only the case is a change
-        if target.parent not in listed:
-            listed[target.parent] = set(os.listdir(target.parent))
-        return target.name in listed[target.parent]
-
-    return [pair for pair in staged if not (is_unchanged(pair[0], pair[1]) and same_name(pair[1]))]
+    unchanged = unchanged_check()
+    return [pair for pair in staged if not unchanged(pair[0], pair[1])]
 
 
 def still_ours(only: bool | dict[str, bytes], target: Path, prior: PriorContent | None) -> bool:
