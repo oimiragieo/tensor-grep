@@ -65,6 +65,8 @@ fn validate_and_load_target_sources(
         let target = targets
             .get(*file)
             .with_context(|| format!("no retained rewrite target for {}", file.display()))?;
+        // An atomic replace would split the link, so refuse like the in-place write does.
+        target.require_single_link()?;
         let identity = target.authorization_identity().with_context(|| {
             format!(
                 "failed to resolve physical file identity for {}",

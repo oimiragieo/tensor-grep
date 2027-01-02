@@ -547,7 +547,7 @@ pub fn load_search_source_status(file: &Path) -> Result<AstSourceLoad> {
 pub fn load_search_source_status_with_limit(file: &Path, max_bytes: u64) -> Result<AstSourceLoad> {
     let target = crate::safe_write::open_target_or_mcp_primary(file)
         .with_context(|| format!("failed to anchor source file {}", file.display()))?;
-    // Reading through a second hard link changes nothing; writes refuse it in `safe_write`.
+    // Reading through a second hard link changes nothing; every write route refuses it.
     let read_failed = || format!("failed to read source file {}", file.display());
     if crate::safe_write::mcp_primary_target_for(file).is_some() {
         target.require_single_link()?;
