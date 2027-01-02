@@ -71,15 +71,14 @@ _SERDE_PATH_KEYS = {
 
 def _is_serde_path_string(source_bytes: bytes, node: Any, symbol: str) -> bool:
     """`#[serde(default = "a::symbol")]` names code: a rename that skipped it would not build."""
+    # The text test first: parent and sibling lookups rescan from the start.
+    if _repo_map._tree_sitter_node_text(source_bytes, node).split("::")[-1] != symbol:
+        return False
     literal = node.parent
-    if node.type != "string_content" or literal is None or literal.prev_sibling is None:
+    if literal is None or literal.prev_sibling is None:
         return False
     key = literal.prev_sibling.prev_sibling
-    if (
-        key is None
-        or _repo_map._tree_sitter_node_text(source_bytes, key) not in _SERDE_PATH_KEYS
-        or _repo_map._tree_sitter_node_text(source_bytes, node).split("::")[-1] != symbol
-    ):
+    if key is None or _repo_map._tree_sitter_node_text(source_bytes, key) not in _SERDE_PATH_KEYS:
         return False
     while literal is not None and literal.type != "attribute_item":
         literal = literal.parent
@@ -103,7 +102,7 @@ def _parsed_tree_mentions(
     while pending:
         node = pending.pop()
         pending.extend(reversed(node.children))
-        if _is_serde_path_string(source_bytes, node, symbol):
+        if node.type == "string_content" and _is_serde_path_string(source_bytes, node, symbol):
             text = symbol
         elif node.type.endswith(("identifier", "identifier_pattern")):
             text = _repo_map._tree_sitter_node_text(source_bytes, node)
@@ -143,6 +142,28 @@ def _parsed_tree_mentions(
     return [references[line] for line in sorted(references)], [
         calls[line] for line in sorted(calls)
     ]
+
+
+def _scan_file(
+    current: _repo_map.Path,
+    symbol: str,
+    repo_root: Any,
+    definition_dirs: frozenset[str] | None,
+    deadline_monotonic: float | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """One file's references and calls, and whether the deadline cut the scan short."""
+    from tensor_grep.cli import repo_map_rust_modules as rust_scan
+
+    flag = _repo_map._DeadlineBreakFlag()
+    limit = None if deadline_monotonic is None else (deadline_monotonic, flag)
+    token = rust_scan._SCAN_DEADLINE.set(limit)
+    try:
+        references, calls = _repo_map._references_and_calls_for_path(
+            current, symbol, repo_root, definition_dirs=definition_dirs
+        )
+    finally:
+        rust_scan._SCAN_DEADLINE.reset(token)
+    return references, calls, flag.hit
 
 
 def _references_and_calls_when_extractor_found_none(
@@ -371,9 +392,12 @@ def build_symbol_refs_from_map(
         # chain). As of Task 10E (C++, the final wave) no registered language has
         # references_and_calls is None any more -- only an UNREGISTERED suffix hits the
         # EXPLICIT `_regex_references_and_calls` fallback inside `_references_and_calls_for_path`.
-        current_refs, current_calls = _repo_map._references_and_calls_for_path(
-            current, symbol, repo_root, definition_dirs=go_definition_dirs
+        current_refs, current_calls, cut_short = _scan_file(
+            current, symbol, repo_root, go_definition_dirs, deadline_monotonic
         )
+        if cut_short:
+            refs_scan_deadline_hit = True
+            break
         if current_spec is not None and current_spec.references_and_calls is not None:
             # Secondary degrade for parser-backed languages that advertise regex-heuristic
             # missing-provenance (JS/TS/Rust today): try provider-alias, then regex. Gated on
@@ -770,9 +794,12 @@ def build_symbol_callers_from_map(
             # if/elif chain). Foundational languages (references_and_calls is None) and
             # unregistered suffixes hit the EXPLICIT `_regex_references_and_calls`
             # fallback inside `_references_and_calls_for_path`.
-            _, current_calls = _repo_map._references_and_calls_for_path(
-                current, symbol, repo_root, definition_dirs=go_definition_dirs
+            _, current_calls, cut_short = _scan_file(
+                current, symbol, repo_root, go_definition_dirs, deadline_monotonic
             )
+            if cut_short:
+                caller_scan_deadline_hit = True
+                break
             # Rust `name!(...)` rows count only for a macro symbol.
             current_calls = [
                 {
