@@ -670,9 +670,10 @@ class DirectoryScanner:
         is_dir: bool,
         spec_stack: "list[tuple[Path, int, GitIgnoreSpec]]",
     ) -> bool:
-        # Apply lower-priority sources first, then shallowest-first within each source. pathspec's tri-state
-        # check_file returns include=True (matched an ignore) / False (negated re-include) / None
-        # (no match), so a deeper `!keep.log` correctly overrides a parent's `*.log` ignore.
+        # Apply lower-priority sources first, then shallowest-first within each source, so a
+        # deeper `!keep.log` overrides a parent's `*.log`. A pattern counts only when it matches
+        # the entry itself, as in rg: the walk has already pruned ignored folders, and a folder
+        # above the search path (or one a -g glob selected) must not hide what is inside it.
         decision: bool | None = None
         for spec_dir, _, spec in spec_stack:
             try:
@@ -702,9 +703,18 @@ class DirectoryScanner:
                 continue
             if is_dir:
                 rel = f"{rel}/"
-            result = spec.check_file(rel)
-            if result.include is not None:
-                decision = result.include
+            for pat in spec.patterns:
+                regex = getattr(pat, "regex", None)
+                if pat.include is None or regex is None:
+                    continue
+                # `x/**` (a regex ending in a bare slash) matches inside x, not x itself.
+                inside_only = regex.pattern.endswith("/")
+                if any(
+                    not (inside_only and found.end() == len(rel))
+                    and (found.groupdict().get("ps_d") is None or found.end("ps_d") == len(rel))
+                    for found in regex.finditer(rel)
+                ):
+                    decision = pat.include
         return bool(decision)
 
     def _should_descend_dir(self, base_path: Path, root: Path, directory: str) -> bool:
@@ -903,7 +913,23 @@ class DirectoryScanner:
             kept_dirs: list[str] = []
             for directory in dirs:
                 candidate = root_path / directory
-                if spec_stack and self._path_ignored_by_stack(candidate, True, spec_stack):
+                selected = (
+                    self._glob_decision(
+                        candidate,
+                        Path(_relative_posix(candidate)),
+                        _walk_extra_candidates(
+                            base_path, candidate, Path(_relative_posix(candidate)), cwd
+                        ),
+                        is_dir=True,
+                    )
+                    if self.config.glob
+                    else None
+                )
+                if selected is False or (
+                    selected is None
+                    and spec_stack
+                    and self._path_ignored_by_stack(candidate, True, spec_stack)
+                ):
                     continue
                 if not self._should_descend_dir(base_path, root_path, directory):
                     depth_left = None if max_depth is None else max_depth - current_depth - 1
@@ -978,7 +1004,14 @@ class DirectoryScanner:
                         continue
                 relative_path = Path(_relative_posix(file_path))
                 extra_candidates = _walk_extra_candidates(base_path, file_path, relative_path, cwd)
-                if spec_stack and self._path_ignored_by_stack(file_path, False, spec_stack):
+                if (
+                    spec_stack
+                    and not (
+                        self.config.glob
+                        and self._glob_decision(file_path, relative_path, extra_candidates)
+                    )
+                    and self._path_ignored_by_stack(file_path, False, spec_stack)
+                ):
                     continue
                 if self._should_include_file(
                     file_path, relative_path, extra_candidates=extra_candidates
@@ -1026,6 +1059,44 @@ class DirectoryScanner:
         self._compiled_globs = compiled
         return compiled
 
+    def _glob_decision(
+        self,
+        path: Path,
+        relative_path: Path | None,
+        extra_candidates: tuple[str, ...],
+        *,
+        is_dir: bool = False,
+    ) -> bool | None:
+        """The last -g glob that matches: True selects, False excludes, None matches nothing."""
+        candidates: list[str] = []
+        if relative_path is not None:
+            rel_posix = _strip_dot_slash(relative_path.as_posix())
+            if rel_posix:
+                candidates.append(rel_posix)
+        elif not path.is_absolute():
+            rel_posix = _strip_dot_slash(path.as_posix())
+            if rel_posix:
+                candidates.append(rel_posix)
+        elif path.name:
+            candidates.append(path.name)
+        for extra in extra_candidates:
+            cleaned = _strip_dot_slash(extra)
+            if cleaned and cleaned not in candidates:
+                candidates.append(cleaned)
+
+        decision: bool | None = None
+        for is_exclude, compiled_re in self._ensure_compiled_globs():
+            # A `name/` glob matches folders only, which it can only see with the slash.
+            dir_only = is_dir and compiled_re.pattern.endswith("(?P<ps_d>/)")
+            if any(
+                (match := compiled_re.search(f"{candidate}/" if dir_only else candidate))
+                is not None
+                and (is_exclude or dir_only or match.groupdict().get("ps_d") is None)
+                for candidate in candidates
+            ):
+                decision = not is_exclude
+        return decision
+
     def _should_include_file(
         self,
         file_path: Path,
@@ -1036,32 +1107,7 @@ class DirectoryScanner:
         # Check explicit globs with ripgrep-compatible boundary, brace, and case rules
         if self.config.glob:
             saw_include = any(not glob.startswith("!") for glob in self.config.glob)
-            compiled_globs = self._ensure_compiled_globs()
-            matched_glob: bool | None = None
-            candidates: list[str] = []
-            if relative_path is not None:
-                rel_posix = _strip_dot_slash(relative_path.as_posix())
-                if rel_posix:
-                    candidates.append(rel_posix)
-            elif not file_path.is_absolute():
-                rel_posix = _strip_dot_slash(file_path.as_posix())
-                if rel_posix:
-                    candidates.append(rel_posix)
-            elif file_path.name:
-                candidates.append(file_path.name)
-            for extra in extra_candidates:
-                cleaned = _strip_dot_slash(extra)
-                if cleaned and cleaned not in candidates:
-                    candidates.append(cleaned)
-
-            for is_exclude, compiled_re in compiled_globs:
-                if any(
-                    (match := compiled_re.search(candidate)) is not None
-                    and (is_exclude or match.groupdict().get("ps_d") is None)
-                    for candidate in candidates
-                ):
-                    matched_glob = not is_exclude
-
+            matched_glob = self._glob_decision(file_path, relative_path, extra_candidates)
             if matched_glob is False or (matched_glob is None and saw_include):
                 return False
 
