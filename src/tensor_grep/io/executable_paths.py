@@ -12,7 +12,8 @@ from tensor_grep.io.trusted_paths import (
 
 _reported: set[str] = set()  # a skipped program is mentioned once per run
 
-_CMD_SPECIAL = frozenset('&|<>^%!"\r\n')
+# What cmd.exe or a batch file does not pass on unchanged as part of one argument.
+_CMD_SPECIAL = frozenset('&|<>^%!"\r\n;,=')
 
 
 def is_batch_file(program: str) -> bool:
@@ -38,8 +39,8 @@ def batch_argument_refusal(program: str, values: Iterable[tuple[str, str]]) -> s
     for role, text in values:
         if _CMD_SPECIAL.intersection(text):
             return (
-                f"{program} runs through cmd.exe, which would read part of the {role} "
-                f"{text!r} as a command; rename it or use a program that is not a batch file"
+                f"{program} runs through cmd.exe, which would not read the {role} {text!r} "
+                "as one plain argument; rename it or use a program that is not a batch file"
             )
     return None
 

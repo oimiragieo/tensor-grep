@@ -73,6 +73,18 @@ def test_an_ordinary_file_name_still_runs(
     assert file_name in (tmp_path / "tools" / "got.txt").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("file_name", ["a;b.py", "a,b.py", "a=b.py"])
+def test_a_name_a_batch_file_would_split_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_name: str
+) -> None:
+    repo = _project(tmp_path, monkeypatch)
+
+    results = _lint(repo, "lint {file}", file_name)
+
+    assert not results[0]["passed"] and "cmd.exe" in str(results[0]["detail"]), results
+    assert not (tmp_path / "tools" / "got.txt").exists()
+
+
 @pytest.mark.parametrize("file_name", ["app/(group)/[id]/page.tsx", "$slug.tsx"])
 def test_web_project_names_reach_a_batch_wrapper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_name: str
@@ -91,7 +103,7 @@ def test_what_the_user_wrote_is_not_checked(
 ) -> None:
     repo = _project(tmp_path, monkeypatch)
 
-    assert _lint(repo, 'lint "--rule=a^b" {file}', "plain.py")[0]["passed"]
+    assert _lint(repo, 'lint "--rule=a^b" "--mode=a,b;c" {file}', "plain.py")[0]["passed"]
 
 
 def test_an_apply_policy_run_passes_the_file_name_to_the_check(
