@@ -1407,7 +1407,7 @@ def undo_checkpoint(
                         on_new_file_identity=record_published_identity,
                         on_publication=mark_publication,
                     )
-
+            signal_cleanup.hold()  # all files are written: finish the tidying
         except BaseException as original_error:
             try:  # a signal from a call that failed is delivered at this one
                 signal_cleanup.hold()  # a signal must not cut the rollback or replace its result
