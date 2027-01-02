@@ -427,7 +427,7 @@ fn a_git_folder_inside_a_crafted_folder_does_not_hide_its_name() {
 #[test]
 fn a_space_above_the_project_must_not_split_a_name_inside_code() {
     let projects = tempfile::tempdir().unwrap();
-    let project = projects.path().join("p --config=x ").join("repo");
+    let project = projects.path().join("p --config=x y").join("repo");
     std::fs::create_dir_all(&project).unwrap();
     let file = project.join("a.py");
     let refused = |template: &str| {
@@ -443,11 +443,17 @@ fn a_space_above_the_project_must_not_split_a_name_inside_code() {
         r##"sh -c "eslint $file""##,
         r##"env sh -c "x '' {file}""##,
         r##"sh -c "eslint '$file' $file""##,
+        r##"sh -c 'test -z "$(gofmt -l $file)"'"##,
+        r##"sh -c 'test -z "`gofmt -l $file`"'"##,
+        r##"sh -c 'echo "it'"'"'s" $file'"##,
     ] {
         assert!(refused(template), "{template}");
     }
     for template in [
         r##"sh -c "eslint '$file'""##,
+        r##"sh -c 'test -z "$(gofmt -l "$file")"'"##,
+        r##"sh -c 'test -z "`gofmt -l "$file"`"'"##,
+        r##"sh -c '(x "a"); echo "$(x (y) "b") $file"'"##,
         "eslint --config c.js $file",
         "eslint --stdin-filename=$file",
         "eslint --fix $file",
