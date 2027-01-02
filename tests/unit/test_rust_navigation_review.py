@@ -289,3 +289,29 @@ def test_a_named_mod_declaration_is_still_not_the_edit_target(tmp_path):
     )
 
     assert picked is None
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    ['default = "port"', 'rename = "p", default = "port"', 'serialize_with = "crate::a::port"'],
+)
+def test_serde_path_string_is_a_reference_and_blocks_rename(tmp_path, attribute):
+    _write(
+        tmp_path,
+        "lib.rs",
+        f"fn port() -> u16 {{ 1 }}\nstruct S {{\n    #[serde({attribute})]\n    p: u16,\n}}\n",
+    )
+
+    assert _lines(_refs(tmp_path, "port")) == [3]
+    assert _callers(tmp_path, "port") == []
+    assert _rename_plan(tmp_path, "port") is None
+
+
+def test_serde_rename_string_is_not_a_reference(tmp_path):
+    _write(
+        tmp_path,
+        "lib.rs",
+        'fn port() {}\nstruct S {\n    #[serde(rename = "port")]\n    p: u16,\n}\n',
+    )
+
+    assert _refs(tmp_path, "port") == []
