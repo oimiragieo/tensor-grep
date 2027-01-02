@@ -604,8 +604,14 @@ def build_file_importers_from_map(
         )
         if _repo_map._rust_has_unresolved_local_use(_repo_map.Path(candidate), repo_root):
             unresolved_rust.append(candidate)
-        if _js_ts_has_unresolved_relative_import(_repo_map.Path(candidate)):
-            unresolved_js_ts.append(candidate)
+    # Only an empty JS/TS answer can be made unknown by an unresolved import.
+    if not edges and resolved_file.suffix.lower() in _repo_map._JS_TS_SUFFIXES:
+        for candidate in bounded_candidates:
+            if deadline_monotonic is not None and _repo_map.time.monotonic() >= deadline_monotonic:
+                deadline_hit = True
+                break
+            if _js_ts_has_unresolved_relative_import(_repo_map.Path(candidate), resolved_file):
+                unresolved_js_ts.append(candidate)
     edges.sort(key=lambda item: (str(item["file"]), int(item.get("line", 0) or 0)))
 
     _fast_cache.finalize_importers_payload(payload, edges, _repo_map._is_test_file)

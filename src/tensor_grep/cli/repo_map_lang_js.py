@@ -13,6 +13,7 @@ monkeypatches them there, so a moved copy would be the unpatched one.
 from __future__ import annotations
 
 import importlib
+import os
 import re
 import sys
 from pathlib import Path
@@ -260,15 +261,65 @@ def _js_ts_module_candidates(
     return {"paths": [], "provenance": [], "confidence": 0.0}
 
 
-def _js_ts_has_unresolved_relative_import(path: Path) -> bool:
+def _js_ts_lines_inside_text(path: Path) -> set[int]:
+    """1-based lines that begin inside a comment or a template string."""
+    parsed = _self._parsed_source_and_tree(str(path))
+    if parsed is None:
+        return set()
+    lines: set[int] = set()
+    stack = [parsed[2].root_node]
+    while stack:
+        node = stack.pop()
+        if node.type in {"comment", "template_string"}:
+            lines.update(range(node.start_point[0] + 2, node.end_point[0] + 2))
+        else:
+            stack.extend(node.children)
+    return lines
+
+
+def _js_ts_import_name(path: Path) -> str:
+    """The last segment an import uses for `path`: no extension; an index goes by its folder."""
+    name = path.name
+    if path.suffix.lower() in _self._JS_TS_SUFFIXES:
+        name = path.stem.removesuffix(".d")
+    return os.path.normcase(path.parent.name if name == "index" else name)
+
+
+def _js_ts_declaration_or_data_files(written: Path) -> list[Path]:
+    """Files that satisfy an import of `written` but are not JS/TS sources."""
+    declaration = {".js": ".d.ts", ".mjs": ".d.mts", ".cjs": ".d.cts"}.get(written.suffix.lower())
+    if declaration:
+        return [written.with_name(written.stem + declaration)]
+    endings = (".d.ts", ".d.mts", ".d.cts", ".json")
+    return [
+        *(written.with_name(written.name + ending) for ending in endings),
+        *(written / f"index{ending}" for ending in endings),
+        written / "package.json",
+    ]
+
+
+def _js_ts_has_unresolved_relative_import(path: Path, target: Path) -> bool:
+    """Whether `path` has an import that resolves to no file and could have meant `target`."""
+    wanted = _js_ts_import_name(target)
+    inside_text: set[int] | None = None
     for entry in _js_ts_imports_with_lines(path):
-        module = str(entry.get("module", ""))
-        if not module.startswith("."):
+        module = str(entry.get("module", "")).split("?", 1)[0]
+        joined = join_project_path(path.parent, module) if module.startswith(".") else None
+        if not joined:
             continue
-        written = join_project_path(path.parent, module)
-        candidates = [Path(written)] if written else []
-        candidates += _js_ts_module_candidates(path, module)["paths"]
-        if not any(_self._is_file_with_receipt(candidate) for candidate in candidates):
+        written = Path(_resolved_path_str(str(joined)))
+        if _js_ts_import_name(written) != wanted:
+            continue
+        candidates = [
+            written,
+            *_js_ts_module_candidates(path, module)["paths"],
+            *_js_ts_declaration_or_data_files(written),
+        ]
+        if any(_self._is_file_with_receipt(candidate) for candidate in candidates):
+            continue
+        if inside_text is None:
+            inside_text = _js_ts_lines_inside_text(path)
+        if entry["line"] not in inside_text:
             return True
     return False
 

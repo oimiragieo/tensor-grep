@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from tensor_grep.cli import repo_map as _repo_map
+from tensor_grep.cli.repo_map_lang_js import _js_ts_lines_inside_text
 
 
 def _js_ts_classify_ref_kind(node: Any) -> str:
@@ -133,15 +135,27 @@ def _extract_braced_block(lines: list[str], start_index: int) -> tuple[int, str]
     return end_index + 1, "\n".join(block_lines) + "\n"
 
 
+_EXPORTED_BINDING = re.compile(r"\s*export\s+(?:const|let|var)\b")
+
+
 def _js_ts_imports_and_symbols(path: _repo_map.Path) -> tuple[list[str], list[dict[str, Any]]]:
     current_imports, regex_symbols = _repo_map._regex_imports_and_symbols(path)
     parsed = _repo_map._js_ts_parser_symbols(path)
     # The regex tier ends a block by counting braces, so its end line can differ from the parser's.
     seen = {(symbol["name"], symbol["line"]) for symbol in parsed}
-    current_symbols = _repo_map._dedupe_symbol_records([
-        *parsed,
-        *(symbol for symbol in regex_symbols if (symbol["name"], symbol["line"]) not in seen),
-    ])
+    extra = [symbol for symbol in regex_symbols if (symbol["name"], symbol["line"]) not in seen]
+    if extra:  # drop commented-out or quoted `export const`; the parser knows which lines are
+        inside_text = _js_ts_lines_inside_text(path)
+        lines = _repo_map.lang_registry.split_source_lines(
+            _repo_map._read_source_text_cached(str(path))
+        )
+        extra = [
+            symbol
+            for symbol in extra
+            if symbol["line"] not in inside_text
+            or not _EXPORTED_BINDING.match(lines[symbol["line"] - 1])
+        ]
+    current_symbols = _repo_map._dedupe_symbol_records([*parsed, *extra])
     return current_imports, current_symbols
 
 
