@@ -493,14 +493,21 @@ fn validate_prepared_rewrite_files(
         .into_par_iter()
         .map(|item| match item {
             None => Ok(None),
-            Some(item) => anchored_apply::validate_prepared_rewrite_file(
-                item.file,
-                item.original_source,
-                item.original_sha256,
-                item.original_mtime_ns,
-                item.valid_edits,
-                item.rejected_overlaps,
-            ),
+            Some(item) => {
+                // Refused here, before any file is written.
+                if !item.valid_edits.is_empty() {
+                    crate::safe_write::open_target_or_mcp_primary(&item.file)?
+                        .require_single_link()?;
+                }
+                anchored_apply::validate_prepared_rewrite_file(
+                    item.file,
+                    item.original_source,
+                    item.original_sha256,
+                    item.original_mtime_ns,
+                    item.valid_edits,
+                    item.rejected_overlaps,
+                )
+            }
         })
         .collect();
     results.into_iter().collect()
