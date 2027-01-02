@@ -88,27 +88,41 @@ impl Fixture {
 }
 
 #[test]
-fn no_program_named_or_given_relatively_comes_from_the_current_folder() {
-    let relative = if cfg!(windows) {
-        "bin\\tool.cmd"
-    } else {
-        "bin/tool"
-    };
-    // Found on PATH, then typed as a relative path: the target is a subfolder.
-    for command in ["tool", relative] {
+fn a_bare_name_is_not_answered_from_the_current_folder() {
+    // The target is a subfolder, and PATH holds a folder of the project.
+    let f = Fixture::new("a.py");
+    let bin = f.project.join("bin");
+    f.program(&bin, "tool", "ran");
+    let command = if cfg!(windows) { "tool.cmd" } else { "tool" };
+    let result = f.lint(command, &[&bin]);
+    assert_eq!(result["success"], false, "{result}");
+    assert!(!f.ran("ran"), "{result}");
+}
+
+#[test]
+fn a_typed_relative_path_runs_the_program_it_names_from_the_current_folder() {
+    let typed = [
+        "./bin/tool",
+        "bin/tool",
+        "node_modules/.bin/tool",
+        "../tools/tool",
+        "src/../bin/tool",
+    ];
+    for path in typed {
         let f = Fixture::new("a.py");
-        let bin = f.project.join("bin");
-        f.program(&bin, "tool", "ran");
+        f.program(&f.project.join("bin"), "tool", "ran");
+        f.program(&f.project.join("node_modules").join(".bin"), "tool", "ran");
+        f.program(&f.tools, "tool", "ran");
         // Unix starts a relative program from the working folder, which is the target.
-        f.program(&f.project.join("src").join("bin"), "tool", "ran");
-        let command = if cfg!(windows) && command == "tool" {
-            "tool.cmd"
+        f.program(&f.project.join("src").join("bin"), "tool", "other");
+        let command = if cfg!(windows) {
+            format!("{}.cmd", path.replace('/', "\\"))
         } else {
-            command
+            path.to_string()
         };
-        let result = f.lint(command, &[&bin]);
-        assert_eq!(result["success"], false, "{command}: {result}");
-        assert!(!f.ran("ran"), "{command}: {result}");
+        let result = f.lint(&command, &[]);
+        assert_eq!(result["success"], true, "{command}: {result}");
+        assert!(f.ran("ran") && !f.ran("other"), "{command}: {result}");
     }
 }
 
