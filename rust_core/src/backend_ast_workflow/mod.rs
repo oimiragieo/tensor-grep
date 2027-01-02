@@ -347,7 +347,7 @@ pub fn handle_ast_scan(config_path: Option<&str>) -> Result<()> {
     if !outcome.success {
         std::process::exit(1);
     }
-    if outcome.utf16_warning.is_some() {
+    if outcome.utf16_warning.is_some() || outcome.oversized_files > 0 {
         std::process::exit(2);
     }
     Ok(())
