@@ -35,7 +35,7 @@ const SWHFOREST_SUBDIR_NAME: &str = "swhforest_v1";
 const GITIGNORE_NAME: &str = ".gitignore";
 const GITIGNORE_CONTENT: &[u8] = b"*\n";
 const SWHFOREST_MAGIC: &[u8; 8] = b"SWHF2\0\0\0";
-const SWHFOREST_FORMAT_VERSION: u32 = 2;
+const SWHFOREST_FORMAT_VERSION: u32 = 3;
 const SWHFOREST_HMAC_LEN: usize = 32;
 const SWHFOREST_HMAC_CONTEXT: &[u8] = b"tensor-grep-swhforest-v2\0";
 const MAX_SWHFOREST_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -658,6 +658,15 @@ fn compute_signature_and_stat_from_disk(file: &Path, lang: SupportLang) -> Cache
     }
     let actual_size = bytes.len() as u64;
     if actual_size > MAX_SIGNATURE_SOURCE_BYTES {
+        return CachedFileEntry {
+            mtime_ns,
+            change_time_ns,
+            size: actual_size,
+            bits: u64::MAX,
+        };
+    }
+    // UTF-16 must reach the loader, which reports it as not searched.
+    if crate::backend_ast::has_utf16_bom(&bytes) {
         return CachedFileEntry {
             mtime_ns,
             change_time_ns,

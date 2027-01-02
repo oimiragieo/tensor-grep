@@ -223,7 +223,8 @@ pub(crate) fn ast_match_to_search_json(
         {
             tensor_grep_rs::backend_ast::AstSourceLoad::Loaded(source) => source,
             tensor_grep_rs::backend_ast::AstSourceLoad::SkippedEmptyOrBinary
-            | tensor_grep_rs::backend_ast::AstSourceLoad::Oversized => anyhow::bail!(
+            | tensor_grep_rs::backend_ast::AstSourceLoad::Oversized
+            | tensor_grep_rs::backend_ast::AstSourceLoad::Utf16 => anyhow::bail!(
                 "AST source file {} is no longer readable for JSON serialization",
                 matched.file.display()
             ),

@@ -146,17 +146,6 @@ pub struct AstCliFileMatches {
     pub matches: Vec<AstCliMatch>,
 }
 
-pub fn format_oversized_ast_warning(oversized_files: usize) -> String {
-    format!("tg: skipped {oversized_files} AST source file(s) exceeding 100 MiB size limit")
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AstSearchStats<T> {
-    pub matches: Vec<T>,
-    pub oversized_files: usize,
-    pub oversized_paths: Vec<PathBuf>,
-}
-
 #[derive(Clone)]
 struct CompiledAstPattern {
     pattern: Pattern,
@@ -635,7 +624,7 @@ impl AstBackend {
             &scope_dir, language, files, query_bits,
         );
 
-        let per_file_matches: Result<Vec<(Vec<AstCliMatch>, bool)>> = candidate_files
+        let per_file_matches: Result<Vec<(Vec<AstCliMatch>, Option<AstSkip>)>> = candidate_files
             .par_iter()
             .map(|file| {
                 AstBackend::search_file_for_cli_static_with_status(
@@ -647,21 +636,14 @@ impl AstBackend {
             })
             .collect();
 
-        let mut matches_out = Vec::new();
-        let mut oversized_paths = Vec::new();
-        for (file, (matches, oversized)) in candidate_files.into_iter().zip(per_file_matches?) {
-            if oversized {
-                oversized_paths.push(file.clone());
-            }
+        let mut stats = AstSearchStats::default();
+        for (file, (matches, skip)) in candidate_files.into_iter().zip(per_file_matches?) {
+            stats.record_skip(&file, skip);
             if !matches.is_empty() {
-                matches_out.push(AstCliFileMatches { file, matches });
+                stats.matches.push(AstCliFileMatches { file, matches });
             }
         }
-        Ok(AstSearchStats {
-            matches: matches_out,
-            oversized_files: oversized_paths.len(),
-            oversized_paths,
-        })
+        Ok(stats)
     }
 
     pub fn plan_rewrites(
@@ -1124,19 +1106,20 @@ impl AstBackend {
         lang: SupportLang,
         prefilter_literal: Option<&str>,
         file: &Path,
-    ) -> Result<(Vec<AstMatch>, bool)> {
+    ) -> Result<(Vec<AstMatch>, Option<AstSkip>)> {
         let source = match load_search_source_status(file)? {
             AstSourceLoad::Loaded(source) => source,
-            AstSourceLoad::SkippedEmptyOrBinary => return Ok((Vec::new(), false)),
-            AstSourceLoad::Oversized => return Ok((Vec::new(), true)),
+            AstSourceLoad::SkippedEmptyOrBinary => return Ok((Vec::new(), None)),
+            AstSourceLoad::Oversized => return Ok((Vec::new(), Some(AstSkip::Oversized))),
+            AstSourceLoad::Utf16 => return Ok((Vec::new(), Some(AstSkip::Utf16))),
         };
         if prefilter_literal.is_some_and(|literal| !source.contains(literal)) {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), None));
         }
 
         let file_lang = ast_language_for_file(lang, file);
         if pattern.tsx_only && file_lang != SupportLang::Tsx {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), None));
         }
         let active_pattern = if file_lang == SupportLang::Tsx {
             pattern.tsx_pattern.as_ref().unwrap_or(&pattern.pattern)
@@ -1166,7 +1149,7 @@ impl AstBackend {
             }
         }
 
-        Ok((matches, false))
+        Ok((matches, None))
     }
 
     fn search_file_for_cli_static_with_status(
@@ -1174,19 +1157,20 @@ impl AstBackend {
         lang: SupportLang,
         prefilter_literal: Option<&str>,
         file: &Path,
-    ) -> Result<(Vec<AstCliMatch>, bool)> {
+    ) -> Result<(Vec<AstCliMatch>, Option<AstSkip>)> {
         let source = match load_search_source_status(file)? {
             AstSourceLoad::Loaded(source) => source,
-            AstSourceLoad::SkippedEmptyOrBinary => return Ok((Vec::new(), false)),
-            AstSourceLoad::Oversized => return Ok((Vec::new(), true)),
+            AstSourceLoad::SkippedEmptyOrBinary => return Ok((Vec::new(), None)),
+            AstSourceLoad::Oversized => return Ok((Vec::new(), Some(AstSkip::Oversized))),
+            AstSourceLoad::Utf16 => return Ok((Vec::new(), Some(AstSkip::Utf16))),
         };
         if prefilter_literal.is_some_and(|literal| !source.contains(literal)) {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), None));
         }
 
         let file_lang = ast_language_for_file(lang, file);
         if pattern.tsx_only && file_lang != SupportLang::Tsx {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), None));
         }
         let active_pattern = if file_lang == SupportLang::Tsx {
             pattern.tsx_pattern.as_ref().unwrap_or(&pattern.pattern)
@@ -1227,20 +1211,23 @@ impl AstBackend {
             }
         }
 
-        Ok((matches, false))
+        Ok((matches, None))
     }
 }
 
 mod helpers;
 mod render;
 mod rewrite;
+mod stats;
 use helpers::*;
-pub(crate) use helpers::{collect_source_files, file_matches_language};
+pub(crate) use helpers::{collect_source_files, file_matches_language, has_utf16_bom};
 pub use helpers::{
     load_search_source_status, load_search_source_status_with_limit, resolve_language,
     AstSourceLoad,
 };
 use rewrite::*;
+use stats::AstSkip;
+pub use stats::{format_oversized_ast_warning, format_utf16_ast_warning, AstSearchStats};
 
 /// The supported language of a single file, by its extension.
 pub fn language_of_file(path: &Path) -> Option<&'static str> {

@@ -303,6 +303,9 @@ pub(crate) fn try_resident_execution(
     if let Some(oversized_files) = resp.oversized_files.filter(|count| *count > 0) {
         warn_ast_oversized_files(oversized_files);
     }
+    if let Some(warning) = &resp.utf16_warning {
+        eprintln!("{warning}");
+    }
     copy_resident_response_body(
         &mut reader,
         &mut std::io::stdout(),
@@ -313,6 +316,8 @@ pub(crate) fn try_resident_execution(
 
     if !resp.success {
         Ok(Some(1))
+    } else if resp.utf16_warning.is_some() {
+        Ok(Some(2))
     } else {
         Ok(Some(0))
     }

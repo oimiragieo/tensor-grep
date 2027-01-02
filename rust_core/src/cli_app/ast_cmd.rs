@@ -760,6 +760,17 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
         let stats = backend.search_with_stats(pattern, &args.lang, path)?;
         let match_count = stats.matches.len();
         warn_ast_oversized_files(stats.oversized_files);
+        let skipped = stats.oversized_files + stats.utf16_paths.len();
+        // An unreadable file outranks a size limit: no budget makes it readable.
+        let reason_class = if stats.utf16_paths.is_empty() {
+            "scan_limit"
+        } else {
+            eprintln!(
+                "{}",
+                tensor_grep_rs::backend_ast::format_utf16_ast_warning(&stats.utf16_paths)
+            );
+            "unreadable_path"
+        };
         let mut source_contexts = BTreeMap::new();
         emit_ast_json_search_results(
             pattern,
@@ -769,11 +780,11 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
                 .iter()
                 .map(|matched| ast_match_to_search_json(matched, &mut source_contexts))
                 .collect::<anyhow::Result<Vec<_>>>()?,
-            stats.oversized_files,
+            (skipped, reason_class),
             path_was_implicit,
             (&args.lang, args.selector.as_deref()),
         )?;
-        if stats.oversized_files > 0 {
+        if skipped > 0 {
             std::process::exit(2);
         }
         if match_count == 0 {
@@ -790,6 +801,13 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
         .map(|file_matches| file_matches.matches.len())
         .sum();
     warn_ast_oversized_files(stats.oversized_files);
+    if !stats.utf16_paths.is_empty() {
+        eprintln!(
+            "{}",
+            tensor_grep_rs::backend_ast::format_utf16_ast_warning(&stats.utf16_paths)
+        );
+    }
+    let incomplete = stats.oversized_files > 0 || !stats.utf16_paths.is_empty();
 
     if args.verbose {
         emit_verbose_metadata(RoutingDecision::ast());
@@ -803,7 +821,7 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
         match_count,
     );
     if match_count == 0 {
-        std::process::exit(if stats.oversized_files > 0 { 2 } else { 1 });
+        std::process::exit(if incomplete { 2 } else { 1 });
     }
     // Without a match the advisory above already asks for --lang.
     if single_file {
@@ -818,7 +836,7 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
             }
         }
         stdout.flush()?;
-        if stats.oversized_files > 0 {
+        if incomplete {
             std::process::exit(2);
         }
         return Ok(());
@@ -836,7 +854,7 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
         }
     }
     stdout.flush()?;
-    if stats.oversized_files > 0 {
+    if incomplete {
         std::process::exit(2);
     }
 
