@@ -32,6 +32,119 @@ def _dedupe_symbol_references(references: list[dict[str, Any]]) -> list[dict[str
     return deduped
 
 
+_CALLEE_WRAPPER_FIELDS = {
+    "scoped_identifier": "name",
+    "generic_function": "function",
+    "field_expression": "field",
+    "member_expression": "property",
+}
+_DEFINITION_PARENT_SUFFIXES = (
+    "_item",
+    "_declaration",
+    "_definition",
+    "_declarator",
+    "_signature",
+    "_variant",
+)
+
+
+def _is_parsed_callee(node: Any) -> bool:
+    parent = node.parent
+    while parent is not None and parent.type in _CALLEE_WRAPPER_FIELDS:
+        if parent.child_by_field_name(_CALLEE_WRAPPER_FIELDS[parent.type]) != node:
+            return False
+        node, parent = parent, parent.parent
+    if parent is None:
+        return False
+    field = {"call_expression": "function", "new_expression": "constructor"}.get(parent.type)
+    return field is not None and parent.child_by_field_name(field) == node
+
+
+def _parsed_tree_mentions(
+    path: _repo_map.Path,
+    symbol: str,
+    parsed: tuple[str, bytes, Any],
+    alias_rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Code mentions of *symbol* that a language extractor does not walk (`new X()`, type names,
+    shorthand properties). Comments and strings hold no identifier nodes, so they never match."""
+    source, source_bytes, tree = parsed
+    lines = _repo_map.lang_registry.split_source_lines(source)
+    aliases = {str(row["alias"]): row for row in alias_rows if row.get("alias")}
+    references: dict[int, dict[str, Any]] = {}
+    calls: dict[int, dict[str, Any]] = {}
+    pending = [tree.root_node]
+    while pending:
+        node = pending.pop()
+        pending.extend(reversed(node.children))
+        if not node.type.endswith(("identifier", "identifier_pattern")):
+            continue
+        text = _repo_map._tree_sitter_node_text(source_bytes, node)
+        if text != symbol and text not in aliases:
+            continue
+        parent = node.parent
+        if parent is not None and (
+            (
+                parent.type.endswith(_DEFINITION_PARENT_SUFFIXES)
+                and parent.child_by_field_name("name") == node
+            )
+            or (
+                parent.type == "field_definition" and parent.child_by_field_name("property") == node
+            )
+        ):
+            continue
+        line = node.start_point[0] + 1
+        is_call = _is_parsed_callee(node)
+        row: dict[str, Any] = {
+            "name": symbol,
+            "kind": "reference",
+            "ref_kind": "call"
+            if is_call
+            else ("type" if node.type == "type_identifier" else "value"),
+            "file": str(path),
+            "line": line,
+            "text": lines[line - 1] if line <= len(lines) else "",
+        }
+        for key in ("resolution_provenance", "resolution_confidence"):
+            if key in aliases.get(text, {}):
+                row[key] = aliases[text][key]
+        references.setdefault(line, row)
+        if is_call:
+            calls.setdefault(line, {**row, "kind": "call"})
+    return [references[line] for line in sorted(references)], [
+        calls[line] for line in sorted(calls)
+    ]
+
+
+def _references_and_calls_when_extractor_found_none(
+    path: _repo_map.Path,
+    symbol: str,
+    repo_root: _repo_map.Path | str | None,
+    spec: Any,
+    *,
+    calls_only: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """JS/TS/Rust second look. A parsed file is answered from its tree; only a file that cannot
+    be parsed (no grammar, syntax errors) gets the text heuristics, labelled as such."""
+    alias_calls: list[dict[str, Any]] = []
+    if spec.provider_alias_calls is not None:
+        alias_calls = spec.provider_alias_calls(path, symbol, repo_root)
+    parsed = _repo_map._parsed_source_and_tree(str(path))
+    if parsed is not None and not parsed[2].root_node.has_error:
+        return _parsed_tree_mentions(path, symbol, parsed, alias_calls)
+    references: list[dict[str, Any]] = []
+    calls = alias_calls
+    if not calls:
+        references, calls = _repo_map._regex_references_and_calls(path, symbol)
+        if calls_only and not calls:
+            references = []
+    label = spec.provenance_when_missing
+    return (
+        [{**row, "provenance": label} for row in references],
+        [{**row, "provenance": label} for row in calls],
+    )
+
+
 def _classify_string_reference(line_text: str, match_start: int) -> str:
     """Classify a quoted-string occurrence of a symbol.
 
@@ -239,16 +352,11 @@ def build_symbol_refs_from_map(
             if (
                 not current_refs
                 and not current_calls
-                and current_spec.provider_alias_calls is not None
                 and current_spec.provenance_when_missing == "regex-heuristic"
             ):
-                current_calls = current_spec.provider_alias_calls(current, symbol, repo_root)
-            if (
-                not current_refs
-                and not current_calls
-                and current_spec.provenance_when_missing == "regex-heuristic"
-            ):
-                current_refs, current_calls = _repo_map._regex_references_and_calls(current, symbol)
+                current_refs, current_calls = _references_and_calls_when_extractor_found_none(
+                    current, symbol, repo_root, current_spec, calls_only=False
+                )
             # Merge call rows into the reference list for tree-sitter languages
             # (JS/TS/Rust/Go). Python keeps refs-only (the prior call site discarded calls
             # with `current_refs, _ = ...`); its provenance_when_parsed is "python-ast".
@@ -261,7 +369,7 @@ def build_symbol_refs_from_map(
                         "file": str(call["file"]),
                         "line": int(call["line"]),
                         "text": str(call["text"]),
-                        "provenance": current_provenance,
+                        "provenance": str(call.get("provenance", current_provenance)),
                         **(
                             {
                                 "resolution_provenance": list(
@@ -627,19 +735,17 @@ def build_symbol_callers_from_map(
                 # - Python keeps its prior loop behavior (alias applied later via
                 #   python_files, not here), even though provider_alias_calls is set
                 #   on its LanguageSpec.
-                if (
-                    not current_calls
-                    and current_spec.provider_alias_calls is not None
-                    and current_spec.provenance_when_missing == "regex-heuristic"
-                ):
-                    current_calls = current_spec.provider_alias_calls(current, symbol, repo_root)
                 if not current_calls and current_spec.provenance_when_missing == "regex-heuristic":
-                    _, current_calls = _repo_map._regex_references_and_calls(current, symbol)
+                    _, current_calls = _references_and_calls_when_extractor_found_none(
+                        current, symbol, repo_root, current_spec, calls_only=True
+                    )
             for current_call in current_calls:
                 call_payload = dict(current_call)
-                call_payload["provenance"] = _repo_map._symbol_navigation_provenance_for_path(
-                    str(current_call["file"])
-                )
+                # Text-heuristic rows arrive labelled; extractor rows take the file's label.
+                if call_payload.get("provenance") != "regex-heuristic":
+                    call_payload["provenance"] = _repo_map._symbol_navigation_provenance_for_path(
+                        str(current_call["file"])
+                    )
                 call_payload.setdefault("ref_kind", "call")
                 calls.append(call_payload)
 
