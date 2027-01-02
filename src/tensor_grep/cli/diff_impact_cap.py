@@ -17,7 +17,8 @@ def defining_files(symbols: list[dict[str, Any]]) -> dict[str, set[str]]:
     """The files that define each name, in one pass over the map."""
     files: dict[str, set[str]] = {}
     for symbol in symbols:
-        files.setdefault(str(symbol.get("name")), set()).add(str(symbol.get("file")))
+        if symbol.get("kind") != "module":  # Rust: `mod run;` only names the file
+            files.setdefault(str(symbol.get("name")), set()).add(str(symbol.get("file")))
     return files
 
 
@@ -29,7 +30,7 @@ def radius_is_doubtful(radius: dict[str, Any], files_defining: int) -> bool:
         or radius.get("partial")
         or radius.get("result_incomplete")
         or not isinstance(callers, list)
-        or len(radius.get("definitions") or []) > 1
+        or sum(d.get("kind") != "module" for d in radius.get("definitions") or []) > 1
         # A caller's import narrows `definitions`; the other file's callers stay uncertain.
         or files_defining > 1
         # One caller that was found does not show that an unread file holds no other.
