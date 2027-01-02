@@ -178,7 +178,7 @@ def test_changed_rust_constant_counts_its_users(tmp_path, keyword):
 
     assert [s["kind"] for s in payload["changed_symbols"]] == ["constant"]
     assert len(payload["callers"]) >= 12
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"  # 13 files: `high` from 10, `critical` from 25
 
 
 def test_changed_module_is_not_a_changed_symbol(tmp_path):
