@@ -403,7 +403,9 @@ def test_a_staging_folder_that_stays_does_not_hide_the_result(
         unlink(path, *args, **kwargs)
 
     if ending != "success":
-        edit = (lambda: (root / "held.txt").write_bytes(b"mine!")) if ending == "incomplete" else None
+        edit = (
+            (lambda: (root / "held.txt").write_bytes(b"mine!")) if ending == "incomplete" else None
+        )
         _fail_on(monkeypatch, "z.txt", edit or (lambda: None))
     with monkeypatch.context() as patched:
         patched.setattr(os, "unlink", held)
@@ -428,7 +430,9 @@ def test_a_failed_rollback_names_the_copies_folder(
     (root / "a.txt").write_bytes(b"edited")
     (root / "z.txt").write_bytes(b"edited")
     mine = (root / "a.txt").write_bytes
-    _fail_on(monkeypatch, "z.txt", (lambda: mine(b"mine!")) if ending == "incomplete" else lambda: None)
+    _fail_on(
+        monkeypatch, "z.txt", (lambda: mine(b"mine!")) if ending == "incomplete" else lambda: None
+    )
     payload = {"error": {"message": "apply failed."}}
 
     roll_back_failed_apply(payload, {"checkpoint_id": checkpoint_id}, str(root), set())
