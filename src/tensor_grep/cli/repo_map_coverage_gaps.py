@@ -742,18 +742,22 @@ def attach_importer_coverage(
     *,
     answer_empty: bool,
     unresolved_rust: list[str],
+    unresolved_js_ts: list[str],
 ) -> None:
     """`tg importers`: an EMPTY answer is unknown when a candidate importer was skipped or the
     target's language has no reverse-import resolver at all."""
     gaps = [*repo_map.get("resolution_gaps", []), *universe_gaps([Path(f) for f in files], root)]
-    if unresolved_rust:
+    for language, what, unresolved in (
+        ("rust", "a local `use` path", unresolved_rust),
+        ("javascript-typescript", "a relative import", unresolved_js_ts),
+    ):
+        if not unresolved:
+            continue
         gaps.append({
-            "language": "rust",
-            "reason": "a local `use` path could not be resolved to a file",
-            "files_affected": len(unresolved_rust),
-            "files_sample": [
-                _sample_name(Path(name), root) for name in unresolved_rust[:_SAMPLE_LIMIT]
-            ],
+            "language": language,
+            "reason": f"{what} could not be resolved to a file",
+            "files_affected": len(unresolved),
+            "files_sample": [_sample_name(Path(name), root) for name in unresolved[:_SAMPLE_LIMIT]],
             "remediation": "Search the sampled files for the module name (tg search).",
             "affects_completeness": "when_empty",
         })
