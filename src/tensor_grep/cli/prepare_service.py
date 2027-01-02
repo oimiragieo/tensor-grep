@@ -646,6 +646,9 @@ def _build_prepare_blast_radius_floor(
         }
         if error is not None:
             floor["error"] = error
+        elif not top_callers and target.get("kind") == "constant":  # 0 would read as unused
+            floor["callers_count_note"] = f"constant, not called: see `tg refs . {symbol}`"
+            floor["callers_count"] = None
         return floor, bool(deadline_partial)
 
     def _floor_from_radius_payload(radius_payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
