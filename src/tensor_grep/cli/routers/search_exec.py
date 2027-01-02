@@ -856,9 +856,11 @@ def _execute_search_command(
 
     matched_files = set(matched_file_paths)
     all_results.matched_file_paths = sorted(matched_files)
-    if not all_results.match_counts_by_file and all_results.matches:
+    if all_results.matches:
+        # Some backends report per-file counts and some do not: fill in only the missing files.
+        counted = set(all_results.match_counts_by_file)
         for match in all_results.matches:
-            if not is_context_match(match):
+            if match.file not in counted and not is_context_match(match):
                 all_results.match_counts_by_file[match.file] = (
                     all_results.match_counts_by_file.get(match.file, 0) + 1
                 )
