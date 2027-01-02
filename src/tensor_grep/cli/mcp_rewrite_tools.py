@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from tensor_grep.cli import signal_cleanup
 from tensor_grep.cli._index_lock import WriteAuthorization, file_identity
 from tensor_grep.cli.apply_rollback import (
     checkpoint_ids,
@@ -1376,6 +1377,8 @@ def execute_rewrite_apply_json(
             mode="apply",
         )
     else:
+        if rolls_back:
+            signal_cleanup.hold()  # finish the write; the checks' rollback takes the signal
         # A policy's commands run in this process after the apply, never in the native child.
         native_lint_cmd = None if loaded_policy is not None else lint_cmd
         native_test_cmd = None if loaded_policy is not None else test_cmd

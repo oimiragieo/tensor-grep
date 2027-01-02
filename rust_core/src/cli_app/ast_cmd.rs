@@ -1069,6 +1069,10 @@ pub(crate) fn handle_ast_rewrite_apply(
         None
     };
 
+    // Checks that fail are rolled back; a signal must not skip that.
+    let hold = (args.lint_cmd.is_some() || args.test_cmd.is_some())
+        .then(|| tensor_grep_rs::interrupt::hold(true));
+
     if apply_mode == RewriteApplyMode::PlanThenApply {
         match rollback_snapshots.as_ref() {
             Some(snapshots) => AstBackend::apply_rewrites_with_targets(
@@ -1116,6 +1120,7 @@ pub(crate) fn handle_ast_rewrite_apply(
     } else {
         None
     };
+    drop(hold); // ends tg here if a signal came
 
     let audit_manifest = if let Some(audit_manifest_path) = &args.audit_manifest {
         let write_result = write_audit_manifest_for_plan(AuditManifestWriteInput {
@@ -1330,6 +1335,10 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
         None
     };
 
+    // Checks that fail are rolled back; a signal must not skip that.
+    let hold = (args.lint_cmd.is_some() || args.test_cmd.is_some())
+        .then(|| tensor_grep_rs::interrupt::hold(true));
+
     match rollback_snapshots.as_ref() {
         Some(snapshots) => AstBackend::apply_batch_rewrites_with_targets(
             &plan,
@@ -1377,6 +1386,7 @@ pub(crate) fn handle_ast_batch_rewrite_apply(
     } else {
         None
     };
+    drop(hold); // ends tg here if a signal came
 
     let audit_manifest = if let Some(audit_manifest_path) = &args.audit_manifest {
         let write_result = write_audit_manifest_for_plan(AuditManifestWriteInput {

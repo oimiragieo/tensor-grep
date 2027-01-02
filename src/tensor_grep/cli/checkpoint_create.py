@@ -12,6 +12,7 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+from tensor_grep.cli import signal_cleanup
 from tensor_grep.cli.checkpoint_scope import scope_violation
 from tensor_grep.cli.git_project_config import GitRefused
 
@@ -218,10 +219,12 @@ def create_checkpoint_with_owner(
         _configured_checkpoint_max_file_bytes(), _configured_checkpoint_max_total_bytes()
     )
 
+    created: Path | None = None
     try:
         owner.ensure_storage(root, storage_dir)
         checkpoint_dir = storage_dir / checkpoint_id
         owner.create_directory(checkpoint_dir, owner_only=True)
+        created = checkpoint_dir
         snapshot_dir = checkpoint_dir / store._SNAPSHOT_SUBDIR
         owner.create_directory(snapshot_dir)
 
@@ -298,7 +301,14 @@ def create_checkpoint_with_owner(
                 record_evicted_checkpoint_ids(root, evicted_ids, parent_fd=parent_fd)
             store._write_index(root, records, owner=owner)
     except BaseException as exc:
-        if owner.created_paths:
+        if signal_cleanup.signalled() and created is not None:
+            # Only this run's folder, and only while the index does not list it.
+            with signal_cleanup.restoring(finish=True):
+                listed = {record.checkpoint_id for record in store._load_index(root)}
+                if checkpoint_id not in listed:
+                    owner.close()  # Windows cannot remove a folder that is held open
+                    shutil.rmtree(created, ignore_errors=True)
+        if owner.created_paths and (created is None or created.exists()):
             retained = owner.created_paths[0]
             reason = (
                 f"checkpoint directory tree retained under {retained}; inspect "

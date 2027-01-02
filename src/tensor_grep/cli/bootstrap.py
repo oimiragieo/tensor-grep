@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.cli import signal_cleanup
 from tensor_grep.cli.commands import KNOWN_COMMANDS as _KNOWN_COMMANDS
 from tensor_grep.cli.commands import PYTHON_FULL_HELP_COMMANDS as _PYTHON_FULL_HELP_COMMANDS
 from tensor_grep.cli.runtime_paths import (
@@ -933,17 +934,21 @@ def _effective_native_tg_search_args(search_args: list[str]) -> list[str]:
     return [*search_args[:at], "--cpu", *search_args[at:]]
 
 
-def _terminate_child(proc: subprocess.Popen[bytes]) -> None:
+def _terminate_child(proc: subprocess.Popen[bytes], *, patient: bool = False) -> None:
     """Best-effort: terminate the child process and wait briefly for it to exit.
+
+    ``patient`` is for a native ``tg run``, which may be putting files back: it is never killed.
+    On Windows it has the console's event already, and ``terminate`` would end it at once.
 
     Swallows all errors so that signal-handling paths cannot themselves raise.
     """
     try:
-        proc.terminate()
+        if not (patient and sys.platform == "win32"):
+            proc.terminate()
     except OSError:
         pass
     try:
-        proc.wait(timeout=5)
+        proc.wait(timeout=None if patient else 5)
     except (subprocess.TimeoutExpired, OSError):
         try:
             proc.kill()
@@ -1098,7 +1103,10 @@ def _streaming_passthrough_returncode(
     except (KeyboardInterrupt, SystemExit) as exc:
         # C3: Parent received Ctrl-C or an outer SystemExit.  Forward the signal to the
         # child so it terminates too, then re-raise so *this* process also exits cleanly.
-        _terminate_child(proc)
+        patient = argv[1:2] == ["run"]
+        if patient:
+            signal_cleanup.hold()  # a second signal must not get the child killed
+        _terminate_child(proc, patient=patient)
         atexit.unregister(_atexit_kill)
         raise exc
 
@@ -1268,6 +1276,7 @@ def main_entry() -> None:
 
     _force_utf8_streams()
     argv = sys.argv[1:]
+    signal_cleanup.install(argv)
     keep_distrusting_arguments(argv)
     if argv and len(argv) <= 3 and ("--version" in argv or "-V" in argv):
         from tensor_grep.cli.version_info import version_invocation_verbose

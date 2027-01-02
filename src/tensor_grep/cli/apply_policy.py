@@ -6,10 +6,13 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from tensor_grep.cli import signal_cleanup
 from tensor_grep.cli.checkpoint_store import undo_checkpoint
 from tensor_grep.cli.process_containment import run_contained_command
 from tensor_grep.cli.rustup_proxy import _which_in_dir
@@ -1027,6 +1030,53 @@ def evaluate_apply_policy(
     run_command_fn: CommandRunner | None = None,
     scan_runner_fn: ScanRunner | None = None,
 ) -> tuple[dict[str, object], int]:
+    """Run the policy's checks. An interrupted check rolls back like a failed one."""
+
+    def evaluate() -> tuple[dict[str, object], int]:
+        return _run_apply_policy(
+            rewrite_payload,
+            policy,
+            path=path,
+            run_command_fn=run_command_fn,
+            scan_runner_fn=scan_runner_fn,
+        )
+
+    if policy.on_failure != "rollback":
+        return evaluate()
+    applied = _applied_files(rewrite_payload, _resolved_path(path))  # before any check runs
+    with signal_cleanup.restoring():
+        try:
+            signal_cleanup.end_hold()  # a signal that came while the rewrite was being written
+            result = evaluate()
+        except (KeyboardInterrupt, SystemExit):
+            with signal_cleanup.restoring(finish=True):
+                _report_interrupted(
+                    _rollback_summary(payload=rewrite_payload, path=path, applied=applied)
+                )
+            raise
+        signal_cleanup.end_hold()  # a signal that came while failed checks were rolled back
+    return result
+
+
+def _report_interrupted(summary: dict[str, object]) -> None:
+    if summary.get("performed") and not summary.get("conflicts"):
+        note = f"rolled back: restored {summary['restored_files']} file(s)"
+    else:
+        note = "rollback incomplete; see `tg checkpoint list`"
+    if "checkpoint_id" in summary:
+        note += f" (checkpoint {summary['checkpoint_id']})"
+    with suppress(OSError):  # a closed terminal
+        print(f"tensor-grep: interrupted; {note}.", file=sys.stderr, flush=True)
+
+
+def _run_apply_policy(
+    rewrite_payload: dict[str, object],
+    policy: ApplyPolicy,
+    *,
+    path: str,
+    run_command_fn: CommandRunner | None = None,
+    scan_runner_fn: ScanRunner | None = None,
+) -> tuple[dict[str, object], int]:
     payload = dict(rewrite_payload)
     working_root = _policy_root(path, payload)
     target_path = _resolved_path(path)
@@ -1154,6 +1204,7 @@ def evaluate_apply_policy(
             action_taken = "warn"
             exit_code = 0
         elif policy.on_failure == "rollback":
+            signal_cleanup.hold()  # no interruption until the files are back
             rollback_summary = _rollback_summary(payload=payload, path=path, applied=applied)
             payload["rollback"] = rollback_summary
             # H8: only report "rollback" when a checkpoint actually restored the working

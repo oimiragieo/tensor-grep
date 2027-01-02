@@ -189,16 +189,7 @@ fn execute_python_passthrough_command_inner(
             .map_err(|err| map_python_spawn_error(&python, err))?;
 
     // Before the stdin write, which can block for as long as the child does not read.
-    #[cfg(unix)]
-    let forward = {
-        use crate::unix_signal_forward::SignalForward;
-        let pid = child.id() as libc::pid_t;
-        if is_daemon_launch {
-            SignalForward::to_shared_group_child(pid)
-        } else {
-            SignalForward::to_group(pid)
-        }
-    };
+    let guard = crate::interrupt::for_python(child.id(), command, is_daemon_launch);
 
     if let Some(stdin_bytes) = stdin_bytes {
         let mut stdin = child.stdin.take().ok_or_else(|| SidecarError {
@@ -227,10 +218,7 @@ fn execute_python_passthrough_command_inner(
     // bounded wait-or-kill machinery already proven for the sidecar and --help probe paths.
     if is_daemon_launch {
         let status = child.wait();
-        #[cfg(unix)]
-        if let Some(forward) = forward {
-            forward.finish();
-        }
+        guard.finish();
         let status = status.map_err(|err| SidecarError {
             exit_code: 1,
             message: format!(
@@ -245,10 +233,7 @@ fn execute_python_passthrough_command_inner(
 
     let timeout = resolve_passthrough_timeout();
     let wait_outcome = poll_process_or_kill(&mut child, timeout, "passthrough");
-    #[cfg(unix)]
-    if let Some(forward) = forward {
-        forward.finish();
-    }
+    guard.finish();
     let wait_outcome = wait_outcome?;
 
     if matches!(wait_outcome, SidecarWaitOutcome::TimedOut) {
@@ -640,7 +625,8 @@ fn wait_for_process_or_kill(
     process_name: &str,
 ) -> Result<SidecarWaitOutcome, SidecarError> {
     #[cfg(unix)]
-    let forward = crate::unix_signal_forward::SignalForward::to_group(child.id() as libc::pid_t);
+    let forward =
+        crate::unix_signal_forward::SignalForward::to_group(child.id() as libc::pid_t, true);
     let outcome = poll_process_or_kill(child, timeout, process_name);
     #[cfg(unix)]
     if let Some(forward) = forward {

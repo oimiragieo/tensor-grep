@@ -1046,7 +1046,7 @@ fn wait_validation_child(
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        if started.elapsed() >= timeout {
+        if started.elapsed() >= timeout || tensor_grep_rs::interrupt::take_cut() {
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -1112,6 +1112,9 @@ pub(crate) fn run_validation_command(
         );
     }
 
+    if tensor_grep_rs::interrupt::interrupted() {
+        return refuse("not run: interrupted".into());
+    }
     let argv = validation_command_argv(template, file_path);
     let Some((program, args)) = argv.split_first() else {
         return refuse("validation command is empty".into());
@@ -1147,19 +1150,11 @@ pub(crate) fn run_validation_command(
         // starts the child in a deny-breakaway kill-on-close job; Unix places the child in its own
         // process group (`pgid == child.id()`) so `killpg` terminates descendants on timeout, and
         // Linux also arms `PR_SET_PDEATHSIG` so the direct child receives SIGKILL if the parent dies.
-        // SENTINEL RETIREMENT (2026-08-01 backlog campaign, mirrors apply_policy.py): no `--`
-        // separator here either -- `program`/`args` are an operator-authored complete validation
-        // command, not our flags plus an untrusted positional, so the CWE-88 argv-sentinel census
-        // does not apply to this construction site. Adversarial gate note (corrected 2026-08-01: the
-        // prior comment overclaimed): `validation_template_file_path` (below) does NOT always
-        // absolutize the substituted `$file`/`{file}` token -- when `std::env::current_dir()` fails,
-        // its fallback joins the candidate against `PathBuf::from(".")`, which stays relative. The
-        // invariant that actually holds on BOTH arms is narrower but still sufficient: the result is
-        // either genuinely absolute or dot-PREFIXED (`./...`), and neither shape can ever lead with
-        // `-`, so the sibling Python bug (a repo file named e.g. `-cevil.ini` parsing as a flag,
-        // fixed in `apply_policy.py::_policy_file_arg`) cannot recur here either way. Do NOT
-        // "simplify" this by substituting a bare relative path with no dot-prefix guarantee -- the
-        // dot-prefix-or-absolute guarantee, not absolutization per se, is load-bearing.
+        // SENTINEL RETIREMENT (2026-08-01, mirrors apply_policy.py): no `--` separator here
+        // either -- `program`/`args` are an operator-authored complete validation command.
+        // `validation_template_file_path` (below) keeps a substituted `$file`/`{file}` either
+        // absolute or dot-PREFIXED (`./...`), also when `current_dir()` fails, so a repo file such
+        // as `-cevil.ini` cannot parse as a flag. That guarantee is load-bearing.
         let mut command = Command::new(program);
         command
             .args(args)
@@ -1267,6 +1262,9 @@ pub(crate) fn run_validation_command(
 
         if timed_out {
             let mut cleanup_details = Vec::new();
+            if tensor_grep_rs::interrupt::interrupted() {
+                cleanup_details.push("stopped by a signal".to_string());
+            }
             if let Err(error) = &termination_result {
                 cleanup_details.push(format!("process-tree cleanup failed: {error}"));
             }

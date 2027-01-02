@@ -30,7 +30,8 @@ fn run(dir: &Path, body: &str, command: &str, ignored: Option<i32>) -> Child {
             });
         }
     }
-    tg.arg(command)
+    tg.process_group(0)
+        .args(command.split(' '))
         .current_dir(dir)
         .env("TG_SIDECAR_PYTHON", &script)
         .env("T", dir)
@@ -103,7 +104,7 @@ fn a_third_ctrl_c_ends_a_child_that_ignores_it() {
     assert!(is_gone(child), "the child outlived tg");
 }
 
-/// A real Python with the real `tensor_grep/__main__.py`; the command behind it only waits,
+/// A real Python with the real entry and signal handlers; the command behind them only waits,
 /// and cleans up the way the checkpoint undo does: on an exception.
 fn start_real_python(dir: &Path, command: &str, ignored: Option<i32>) -> Child {
     let package = dir.join("tensor_grep");
@@ -112,10 +113,15 @@ fn start_real_python(dir: &Path, command: &str, ignored: Option<i32>) -> Child {
     fs::write(package.join("cli/__init__.py"), "").unwrap();
     let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/tensor_grep/__main__.py");
     fs::copy(entry, package.join("__main__.py")).unwrap();
+    let handlers =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/tensor_grep/cli/signal_cleanup.py");
+    fs::copy(handlers, package.join("cli/signal_cleanup.py")).unwrap();
     fs::write(
         package.join("cli/bootstrap.py"),
-        r#"import os, pathlib, time
+        r#"import os, pathlib, sys, time
+from tensor_grep.cli import signal_cleanup
 def main_entry():
+    signal_cleanup.install(sys.argv[1:])
     d = pathlib.Path(os.environ["T"])
     try:
         (d / "pid.new").write_text(str(os.getpid()))
@@ -177,4 +183,88 @@ fn sigterm_reaches_a_server_child_that_shares_the_group_of_tg() {
     unsafe { libc::kill(tg.id() as i32, libc::SIGTERM) };
     assert_eq!(ended(&mut tg).signal(), Some(libc::SIGTERM));
     until("the server child ends", || is_gone(child).then_some(()));
+}
+
+#[test]
+fn a_child_that_writes_files_is_never_killed_by_tg() {
+    let dir = tempfile::tempdir().unwrap();
+    let body =
+        "#!/bin/sh\ntrap '' INT TERM\necho $$ > \"$T/pid.new\"\nmv \"$T/pid.new\" \"$T/pid\"\n\
+                n=0\nwhile [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\n";
+    let mut tg = run(dir.path(), body, "checkpoint undo x", None);
+    let child = child_pid(dir.path());
+    for _ in 0..4 {
+        unsafe { libc::kill(tg.id() as i32, libc::SIGINT) };
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(tg.try_wait().unwrap().is_none() && !is_gone(child));
+    unsafe { libc::kill(tg.id() as i32, libc::SIGQUIT) };
+    assert_eq!(ended(&mut tg).signal(), Some(libc::SIGQUIT));
+    until("the child ends", || is_gone(child).then_some(()));
+}
+
+#[test]
+fn tg_waits_for_the_rollback_of_a_policy_run_after_a_terminal_signal() {
+    let command = "run --lang python --rewrite y --apply --policy p.json x .";
+    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tg = start_real_python(dir.path(), command, None);
+        let child = child_pid(dir.path());
+        // A terminal signals the whole group, which `run` leads here; SIGTERM goes to tg alone.
+        let target = tg.id() as i32;
+        let target = if signal == libc::SIGTERM {
+            target
+        } else {
+            -target
+        };
+        unsafe { libc::kill(target, signal) };
+        assert_eq!(ended(&mut tg).signal(), Some(signal));
+        assert!(
+            dir.path().join("cleaned").exists(),
+            "tg did not wait for the rollback"
+        );
+        until("the child ends", || is_gone(child).then_some(()));
+    }
+}
+
+/// The native `tg run --apply` with a check that is still running when the signal comes.
+#[test]
+fn an_interrupted_native_apply_is_rolled_back() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.py");
+        fs::write(&source, "def f(x):\n    return x\n").unwrap();
+        let check = dir.path().join("check.sh");
+        fs::write(&check, "#!/bin/sh\ntouch started\nexec sleep 30\n").unwrap();
+        let mut tg = Command::new(env!("CARGO_BIN_EXE_tg"))
+            .args([
+                "run",
+                "--lang",
+                "python",
+                "--rewrite",
+                "return 0",
+                "--apply",
+            ])
+            .args(["--lint-cmd", "sh check.sh", "return x", "."])
+            .current_dir(dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        until("the check starts", || {
+            dir.path().join("started").exists().then_some(())
+        });
+        assert!(fs::read_to_string(&source).unwrap().contains("return 0"));
+        unsafe { libc::kill(tg.id() as i32, signal) };
+        unsafe { libc::kill(tg.id() as i32, signal) };
+        assert_eq!(ended(&mut tg).signal(), Some(signal));
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "def f(x):\n    return x\n"
+        );
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut tg.stderr.take().unwrap(), &mut said).unwrap();
+        assert!(said.contains("putting files back"), "{said}");
+    }
 }
