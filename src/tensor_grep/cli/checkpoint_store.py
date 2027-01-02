@@ -61,7 +61,6 @@ from tensor_grep.cli.checkpoint_scope import (
 )
 from tensor_grep.cli.checkpoint_undo_io import (
     PriorContent,
-    close_published_identity,
     drop_unchanged,
     make_parents,
     publish_restored_file,
@@ -1451,11 +1450,6 @@ def undo_checkpoint(
                 )
             raise
         finally:
-            for _, _, _, _, published_identity, _ in committed_overwrites:
-                close_published_identity(published_identity[0])
-                close_published_identity(published_identity[1])
-            for restored_identity in restored_removes.values():
-                close_published_identity(restored_identity[0])
             remove_empty_directories(root, created_folders, [])
 
     finally:

@@ -21,6 +21,7 @@ from tensor_grep.cli._index_lock import (
     dir_identity,
     replace_with_retry,
 )
+from tensor_grep.cli.checkpoint_scope import _content_digest
 from tensor_grep.io.confined import (
     pin_confined_directory,
     read_confined,
@@ -43,144 +44,66 @@ class _PublishedSymlinkIdentity(tuple[int, int]):
     pass
 
 
-class _PinnedFileIdentity(tuple[int, int]):
-    _descriptor: int | None
+class _PublishedFileIdentity(tuple[int, int]):
+    """The number of a file that undo wrote, and what it wrote into it.
+
+    No handle is kept. A file system can give a deleted file's number to a new file, so a
+    rollback also compares the content: what it then overwrites is what undo itself wrote.
+    """
+
+    replace_open_target = True  # a rollback may replace a file that another program reads
+    _size: int
+    _digest: bytes
     _temporary: Path | None
 
-    def __new__(cls, identity: tuple[int, int], descriptor: int) -> _PinnedFileIdentity:
-        pinned = super().__new__(cls, identity)
-        pinned._descriptor = descriptor
-        return pinned
-
-    def close(self) -> None:
-        descriptor = self._descriptor
-        self._descriptor = None
-        if descriptor is not None:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-
-    def __del__(self) -> None:
-        self.close()
+    def __new__(
+        cls, identity: tuple[int, int], data: bytes, temporary: Path | None = None
+    ) -> _PublishedFileIdentity:
+        published = super().__new__(cls, identity)
+        published._size = len(data)
+        published._digest = hashlib.sha256(data).digest()
+        published._temporary = temporary
+        return published
 
 
-def close_published_identity(identity: tuple[int, int] | None) -> None:
-    if isinstance(identity, _PinnedFileIdentity):
-        identity.close()
-
-
-def _pin_published_file(path: Path, source_descriptor: int) -> int:
-    if os.name != "nt":
-        descriptor = os.dup(source_descriptor)
-    else:
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-        create = kernel.CreateFileW
-        create.argtypes = [
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.HANDLE,
-        ]
-        create.restype = wintypes.HANDLE
-        handle = create(
-            str(path),
-            0x80000000,
-            0x7,
-            None,
-            3,
-            0x00200000,
-            None,
-        )
-        if handle == ctypes.c_void_p(-1).value:
-            raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+def _drop_temporary(
+    root: Path, parent_identity: tuple[int, int] | None, identity: _PublishedFileIdentity
+) -> None:
+    """Remove what an interrupted publication left under its temporary name."""
+    if identity._temporary is not None:
         try:
-            descriptor = msvcrt.open_osfhandle(  # type: ignore[attr-defined]
-                handle, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            unlink_confined(
+                root,
+                identity._temporary,
+                expected_parent_identity=parent_identity,
+                expected_file_identity=identity,
             )
-        except BaseException:
-            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel.CloseHandle(handle)
-            raise
-
-    try:
-        pinned = os.fstat(descriptor)
-        published = os.fstat(source_descriptor)
-        if (pinned.st_dev, pinned.st_ino) != (published.st_dev, published.st_ino):
-            raise OSError(
-                "checkpoint restore target changed before its published handle was retained"
-            )
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
+        except FileNotFoundError:
+            pass
+        identity._temporary = None
 
 
-def _reopen_if_hidden(path: Path, pinned: _PinnedFileIdentity) -> None:
-    """Windows drives under WSL hide a renamed file while a handle from before is open."""
-    if pinned._descriptor is None:
-        return
-    try:
-        os.fstat(pinned._descriptor)
-        return
-    except FileNotFoundError:
-        pinned.close()
-    descriptor = os.open(
-        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    )
-    try:
-        info = os.fstat(descriptor)
-        if (info.st_dev, info.st_ino) != pinned:
-            raise OSError(
-                "checkpoint restore target changed before its published handle was retained"
-            )
-    except BaseException:
-        os.close(descriptor)
-        raise
-    pinned._descriptor = descriptor
-
-
-def _check_pinned_leaf(
+def _check_published_file(
     root: Path,
     path: Path,
     parent_identity: tuple[int, int] | None,
     file_identity: tuple[int, int] | None,
 ) -> None:
-    if not isinstance(file_identity, _PinnedFileIdentity):
+    if not isinstance(file_identity, _PublishedFileIdentity):
         return
-    if file_identity._descriptor is None:
-        raise OSError("checkpoint restore target's pinned handle is closed")
-    temporary = getattr(file_identity, "_temporary", None)
-    if temporary is not None:
-        try:
-            unlink_confined(
-                root,
-                temporary,
-                expected_parent_identity=parent_identity,
-                expected_file_identity=file_identity,
-            )
-        except FileNotFoundError:
-            pass
-        file_identity._temporary = None
+    _drop_temporary(root, parent_identity, file_identity)
     validate_confined_parent_prefix(root, path)
-    _reopen_if_hidden(path, file_identity)
     info = path.lstat()
-    pinned = os.fstat(file_identity._descriptor)
     if (
         (parent_identity is not None and dir_identity(path.parent) != parent_identity)
         or not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1
         or _is_link_or_junction(path)
-        or (info.st_dev, info.st_ino) != (pinned.st_dev, pinned.st_ino)
+        or (info.st_dev, info.st_ino) != file_identity
+        or info.st_size != file_identity._size
+        or _content_digest(path) != file_identity._digest
     ):
-        raise OSError("checkpoint restore target no longer names its pinned published file")
+        raise OSError("checkpoint restore target no longer is the file that undo wrote")
 
 
 def _check_published_leaf(
@@ -192,7 +115,7 @@ def _check_published_leaf(
     if isinstance(file_identity, _PublishedSymlinkIdentity):
         check_restore_target(root, path, parent_identity, file_identity, allow_symlink=True)
         return
-    _check_pinned_leaf(root, path, parent_identity, file_identity)
+    _check_published_file(root, path, parent_identity, file_identity)
 
 
 def _is_directory_symlink(info: os.stat_result) -> bool:
@@ -408,14 +331,6 @@ def make_parents(directory: Path, created: dict[Path, tuple[int, int]]) -> None:
     directory.mkdir(parents=True, exist_ok=True)  # fails if something else is in the way
 
 
-def _is_deleted(identity: tuple[int, int] | None) -> bool:
-    descriptor = getattr(identity, "_descriptor", None)
-    try:
-        return descriptor is None or os.fstat(descriptor).st_nlink == 0
-    except OSError:
-        return False  # unknown, so the handle stays open and the caller checks the file itself
-
-
 def save_unrestored(root: Path, failures: list[Path], *entries: Sequence[tuple[Any, ...]]) -> str:
     """Save what a rollback could not put back; return a sentence that names the copies."""
     notes = []
@@ -472,10 +387,7 @@ def remove_empty_directories(
     directories: dict[Path, tuple[int, int]],
     overwrites: Sequence[tuple[Any, ...]],
 ) -> None:
-    """Remove the folders an undo made. Windows keeps a folder while a handle below it is open."""
-    for *_, identities, _state in overwrites:
-        if _is_deleted(identities[0]):
-            close_published_identity(identities[0])
+    """Remove the folders an undo made."""
     for directory, made in reversed(directories.items()):
         try:
             # shortcut: Linux can give a new folder the number of a deleted one, so an empty
@@ -486,8 +398,7 @@ def remove_empty_directories(
         except (OSError, ValueError):
             continue  # an empty folder is harmless and must not hide how the undo ended
         for path, *_, identities, state in overwrites:
-            if path.parent == directory and _is_deleted(identities[0]):  # nothing left to do
-                close_published_identity(identities[0])
+            if path.parent == directory:  # it was empty, so there is nothing left to undo
                 identities[0], state[0] = None, False
 
 
@@ -552,7 +463,7 @@ def unlink_with_pinned_parent(
     """Remove only the undo-created leaf under the parent recorded in its journal."""
     if captured_parent is None or captured_file is None:
         raise OSError("Refusing to remove an undo target without captured file identities")
-    _check_pinned_leaf(root, path, captured_parent, captured_file)
+    _check_published_file(root, path, captured_parent, captured_file)
     if dir_identity(path.parent) != captured_parent:
         raise OSError("Refusing to remove an undo target whose parent directory changed")
     unlink_confined(
@@ -577,7 +488,7 @@ def publish_restored_symlink(
     on_publication: Callable[[], None] | None = None,
 ) -> None:
     """Restore a symlink atomically under the expected parent without following leaves."""
-    _check_pinned_leaf(root, path, expected_parent_identity, expected_file_identity)
+    _check_published_file(root, path, expected_parent_identity, expected_file_identity)
     validate_confined_parent_prefix(root, path)
     with pin_confined_directory(root, path.parent) as parent_fd:
 
@@ -737,7 +648,7 @@ def publish_restored_file(
     on_publication: Callable[[], None] | None = None,
 ) -> None:
     """Restore bytes atomically under the expected parent without writing through hardlinks."""
-    _check_pinned_leaf(root, path, expected_parent_identity, expected_file_identity)
+    _check_published_file(root, path, expected_parent_identity, expected_file_identity)
     effective_expect_absent = expect_absent
     effective_file_identity = expected_file_identity
     if not expect_absent and expected_file_identity is not None:
@@ -762,7 +673,6 @@ def publish_restored_file(
             effective_file_identity = None
     times = (metadata.st_atime_ns, metadata.st_mtime_ns)
     mode = stat.S_IMODE(metadata.st_mode)
-    pins: list[_PinnedFileIdentity] = []
 
     def preserve_metadata(descriptor: int, temporary: Path) -> None:
         if os.name == "nt":
@@ -776,16 +686,9 @@ def publish_restored_file(
             fchmod(descriptor, mode)
         if on_new_file_identity is not None:
             info = os.fstat(descriptor)
-            pinned = _PinnedFileIdentity(
-                (info.st_dev, info.st_ino), _pin_published_file(temporary, descriptor)
+            on_new_file_identity(
+                _PublishedFileIdentity((info.st_dev, info.st_ino), data, temporary)
             )
-            pinned._temporary = temporary
-            pins.append(pinned)
-            try:
-                on_new_file_identity(pinned)
-            except BaseException:
-                pinned.close()
-                raise
 
     def record_published_identity() -> None:
         if on_publication is not None:
@@ -801,8 +704,6 @@ def publish_restored_file(
         expected_file_identity=effective_file_identity,
         after_publish=record_published_identity,
     )
-    for pinned in pins:
-        _reopen_if_hidden(path, pinned)
 
 
 def rollback_overwrites(
@@ -892,12 +793,10 @@ def _rollback_overwrite(
                 allow_reparse_leaf=True,
             )
             return
-        descriptor = getattr(expected_file_identity, "_descriptor", None)
-        if descriptor is None or os.fstat(descriptor).st_nlink == 0:
-            close_published_identity(expected_file_identity)
-            if not os.path.lexists(path):
-                return
-            raise OSError("checkpoint restore target was replaced after rollback unlink")
+        if not os.path.lexists(path):
+            if isinstance(expected_file_identity, _PublishedFileIdentity):
+                _drop_temporary(root, parent_identity, expected_file_identity)
+            return
     restored = published_identity[1]
     if restored is not None:
         try:
@@ -928,9 +827,7 @@ def _rollback_overwrite(
             )
             return
         raise
-    if restored is not None:
-        close_published_identity(restored)
-        published_identity[1] = None
+    published_identity[1] = None
     if prior_content is None:
         unlink_with_pinned_parent(
             root,
@@ -952,7 +849,6 @@ def _rollback_overwrite(
             expected_file_identity=expected_file_identity,
             on_new_file_identity=partial(published_identity.__setitem__, 1),
         )
-        close_published_identity(expected_file_identity)
         return
     if isinstance(expected_file_identity, _PublishedSymlinkIdentity):
         unlink_with_pinned_parent(
@@ -1059,7 +955,6 @@ def _rollback_remove(
         except OSError:
             if os.path.lexists(path):
                 raise
-            close_published_identity(restored)
             restored_identity[0] = None
     if os.path.lexists(path):
         current = path.lstat()

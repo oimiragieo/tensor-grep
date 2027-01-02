@@ -76,7 +76,6 @@ def test_tg011_interrupts(tmp_path, monkeypatch, case):
 
         def interrupt(*args, _unlink=checkpoint_undo_io.unlink_with_pinned_parent, **kwargs):
             _unlink(*args, **kwargs)
-            checkpoint_undo_io.close_published_identity(args[3])
             first.write_bytes(b"unrelated\n")
             raise KeyboardInterrupt("unlink window")
 
