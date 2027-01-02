@@ -19,6 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.cli._ast_scan_paths import annotate_taint
 from tensor_grep.cli.ast_taint_flow import (
     _NESTED_FUNCTION_TYPES,
     MAX_AST_DEPTH,
@@ -843,6 +844,7 @@ def attach_taint_findings_to_scan_payload(
     ) = None,
     scanner_getter: Callable[[], Any] | None = None,
     fast_path_rules_present: bool = False,
+    sarif_inline_check: Callable[..., bool] | None = None,
 ) -> None:
     """Wire lightweight taint findings into ``_run_ast_scan_payload`` additively."""
     from tensor_grep.cli.rule_packs import get_taint_categories_for_pack
@@ -910,6 +912,10 @@ def attach_taint_findings_to_scan_payload(
     if taint_result.flows or ruleset_name:
         payload["taint_findings"] = [flow.to_dict() for flow in taint_result.flows]
         payload["taint_matches"] = len(taint_result.flows)
+        if sarif_inline_check is not None:
+            annotate_taint(
+                payload["taint_findings"], taint_result.flows, root_dir, sarif_inline_check
+            )
     if taint_result.skipped_files:
         payload["taint_skipped_files"] = list(taint_result.skipped_files)
     if taint_result.incomplete:
