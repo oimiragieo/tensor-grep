@@ -61,6 +61,11 @@ fn a_hard_linked_file_is_searched_but_never_rewritten() {
             format!("{out}{err}").contains("multiply-linked"),
             "{out}\n{err}"
         );
+        // The way forward is named.
+        assert!(
+            err.contains(".ignore") && err.contains("copy"),
+            "{out}\n{err}"
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join("second_name.py")).unwrap(),
             "foo(2)\n"

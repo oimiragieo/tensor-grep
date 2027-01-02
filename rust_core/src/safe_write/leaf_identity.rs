@@ -131,13 +131,21 @@ pub(super) fn require_single_link(file: &File, path: &Path) -> anyhow::Result<()
     {
         use std::os::unix::fs::MetadataExt;
         if file.metadata()?.nlink() != 1 {
-            anyhow::bail!("refusing multiply-linked target {}", path.display());
+            anyhow::bail!(
+                "refusing multiply-linked target {}; exclude it with a .ignore file, or replace \
+                 it with a copy",
+                path.display()
+            );
         }
     }
     #[cfg(windows)]
     {
         if windows_file_link_count(file)? != 1 {
-            anyhow::bail!("refusing multiply-linked target {}", path.display());
+            anyhow::bail!(
+                "refusing multiply-linked target {}; exclude it with a .ignore file, or replace \
+                 it with a copy",
+                path.display()
+            );
         }
     }
     #[cfg(not(any(unix, windows)))]
