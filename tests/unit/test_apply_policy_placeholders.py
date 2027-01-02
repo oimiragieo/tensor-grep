@@ -168,6 +168,14 @@ if os.name != "nt":  # a single quote is not a quoting character in a Windows co
     _TEMPLATES += ["'$file'", "'{file}'"]
 
 
+@pytest.fixture(autouse=True)
+def _outside_the_project(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """These tests run this Python, which is refused when it is inside the current folder."""
+    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+
+
 def _last_argument(command: object, anywhere: bool = False) -> str:
     """Of what was started: a command line when a name had to be quoted, else the arguments."""
     if isinstance(command, str):
@@ -243,7 +251,7 @@ def test_a_name_that_starts_with_a_symbol_is_passed_as_a_path(
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text("x\n", encoding="utf-8")
     checker = tmp_path.parent / f"{tmp_path.name}.py"
-    checker.write_text("import sys\nprint(sys.argv[1:])\nsys.exit(3)\n", encoding="utf-8")
+    checker.write_text("import sys\nprint(ascii(sys.argv[1:]))\nsys.exit(3)\n", encoding="utf-8")
     command = f"{_join([sys.executable, str(checker)])} $file"
     policy_path = tmp_path.parent / f"{tmp_path.name}.json"
     policy_path.write_text(
@@ -269,7 +277,7 @@ def test_a_name_that_starts_with_a_symbol_is_passed_as_a_path(
     assert [result["file"] for result in results] == expected
     # What the program printed, and what the record says it got.
     for result, argument in zip(results, expected, strict=True):
-        assert repr([argument]) in result["detail"].encode("utf-8", "replace").decode(), result
+        assert ascii([argument]) in result["detail"], result
         assert result["command"] == _shown([sys.executable, str(checker)], argument)
 
 
