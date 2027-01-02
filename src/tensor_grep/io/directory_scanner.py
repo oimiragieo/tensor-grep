@@ -470,6 +470,29 @@ def is_cache_folder(folder: Path) -> bool:
         return False
 
 
+def _any_pattern(spec: "GitIgnoreSpec") -> re.Pattern[str]:
+    """All of one ignore file's patterns as one regex to `match`: most entries match none."""
+    combined = getattr(spec, "_tg_any", None)
+    if combined is None:
+        regexes = [r for pat in spec.patterns if (r := getattr(pat, "regex", None)) is not None]
+        anywhere, anchored = [], []
+        for regex in regexes:
+            body = re.sub(r"[(][?]P<[a-z_]+>", "(?:", regex.pattern)
+            body = body[1:] if body.startswith("^") else f".*?{body}"
+            if body.startswith("(?:.+/)?"):
+                anywhere.append(body[len("(?:.+/)?") :])
+            else:
+                anchored.append(body)
+        if anywhere:
+            anchored.append(f"(?:.+/)?(?:{'|'.join(f'(?:{body})' for body in anywhere)})")
+        combined = re.compile(
+            "|".join(f"(?:{body})" for body in anchored) or "(?!)",
+            regexes[0].flags if regexes else 0,
+        )
+        spec._tg_any = combined  # type: ignore[attr-defined]
+    return combined
+
+
 def _is_link_or_junction(path: Path) -> bool:
     try:
         info = os.lstat(path)
@@ -722,14 +745,21 @@ class DirectoryScanner:
         # the entry itself, as in rg: the walk has already pruned ignored folders, and a folder
         # above the search path (or one a -g glob selected) must not hide what is inside it.
         decision: bool | None = None
+        text, absolute = str(path), path.is_absolute()
+        full = text if absolute else os.path.abspath(path)
         for spec_dir, _, spec in spec_stack:
+            # Plain string slicing for the usual case; Path.relative_to per entry is slow.
+            base = str(spec_dir)
+            same_kind = spec_dir.is_absolute() == absolute
+            prefix = "" if base == "." and not absolute else base + os.sep
+            candidate = text if same_kind else full
             try:
-                rel_path = (
-                    Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(spec_dir)))
-                    if path.is_absolute() != spec_dir.is_absolute()
-                    else path.relative_to(spec_dir)
-                )
-                rel = rel_path.as_posix()
+                if candidate.startswith(prefix):
+                    rel = candidate[len(prefix) :].replace(os.sep, "/")
+                elif same_kind:
+                    rel = path.relative_to(spec_dir).as_posix()
+                else:
+                    rel = Path(full).relative_to(os.path.abspath(spec_dir)).as_posix()
             except ValueError:
                 # Path is outside spec_dir (e.g. explicit --ignore-file anchored to cwd while
                 # searching a sibling directory): evaluate only unrooted patterns against the
@@ -750,6 +780,8 @@ class DirectoryScanner:
                 continue
             if is_dir:
                 rel = f"{rel}/"
+            if _any_pattern(spec).match(rel) is None:
+                continue
             # Without the folder slash, so that `x/**` can match a parent of `rel` but not `rel`.
             bare = rel.removesuffix("/")
             for pat in spec.patterns:
