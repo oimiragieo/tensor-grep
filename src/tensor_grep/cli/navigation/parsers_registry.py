@@ -133,22 +133,24 @@ def _extract_braced_block(lines: list[str], start_index: int) -> tuple[int, str]
     return end_index + 1, "\n".join(block_lines) + "\n"
 
 
-def _javascript_imports_and_symbols(path: _repo_map.Path) -> tuple[list[str], list[dict[str, Any]]]:
+def _js_ts_imports_and_symbols(path: _repo_map.Path) -> tuple[list[str], list[dict[str, Any]]]:
     current_imports, regex_symbols = _repo_map._regex_imports_and_symbols(path)
+    parsed = _repo_map._js_ts_parser_symbols(path)
+    # The regex tier ends a block by counting braces, so its end line can differ from the parser's.
+    seen = {(symbol["name"], symbol["line"]) for symbol in parsed}
     current_symbols = _repo_map._dedupe_symbol_records([
-        *_repo_map._js_ts_parser_symbols(path),
-        *regex_symbols,
+        *parsed,
+        *(symbol for symbol in regex_symbols if (symbol["name"], symbol["line"]) not in seen),
     ])
     return current_imports, current_symbols
+
+
+def _javascript_imports_and_symbols(path: _repo_map.Path) -> tuple[list[str], list[dict[str, Any]]]:
+    return _js_ts_imports_and_symbols(path)
 
 
 def _typescript_imports_and_symbols(path: _repo_map.Path) -> tuple[list[str], list[dict[str, Any]]]:
-    current_imports, regex_symbols = _repo_map._regex_imports_and_symbols(path)
-    current_symbols = _repo_map._dedupe_symbol_records([
-        *_repo_map._js_ts_parser_symbols(path),
-        *regex_symbols,
-    ])
-    return current_imports, current_symbols
+    return _js_ts_imports_and_symbols(path)
 
 
 def _rust_imports_and_symbols(path: _repo_map.Path) -> tuple[list[str], list[dict[str, Any]]]:
