@@ -1,8 +1,10 @@
 """Calls inside attributes, format-string captures, and the messages around them."""
 
+import time
+
 import pytest
 
-from tensor_grep.cli import lsp_rename_spans, output_envelope, repo_map
+from tensor_grep.cli import lsp_rename_spans, output_envelope, repo_map, repo_map_rust_modules
 
 pytest.importorskip("tree_sitter_rust")
 
@@ -167,3 +169,54 @@ def test_diff_impact_counts_a_constant_used_only_in_a_format_string(tmp_path):
     payload = _diff_after(tmp_path, files, "= 1", "= 2")
 
     assert [caller["file"].replace("\\", "/") for caller in payload["callers"]] == ["src/user.rs"]
+
+
+_WIDTH_FORMS = ['"{x:>MAX$}"', '"{:MAX$}"', '"{:.MAX$}"', '"{x:>W$.MAX$}"', 'r"{:0MAX$}"']
+
+
+@pytest.mark.parametrize("literal", _WIDTH_FORMS)
+def test_width_or_precision_capture_of_a_constant_is_referenced(tmp_path, literal):
+    _write(tmp_path, "a.rs", "pub const MAX: usize = 3;\n")
+    _write(tmp_path, "b.rs", f"fn t() {{\n    println!({literal}, 1);\n}}\n")
+
+    assert _refs(tmp_path, "MAX") == [("b.rs", 2)]
+
+
+@pytest.mark.parametrize("literal", _WIDTH_FORMS)
+def test_width_or_precision_capture_refuses_a_rename(tmp_path, literal):
+    _write(
+        tmp_path,
+        "lib.rs",
+        f"struct MAX;\nfn t() {{\n    println!({literal}, 1);\n}}\n",
+    )
+
+    plan, messages = _plan(tmp_path, "MAX")
+
+    assert plan is None
+    assert "lib.rs:3 " in messages[0]
+
+
+@pytest.mark.parametrize("literal", ['"{{x:>MAX$}}"', '"{x:>MAXIMUM$}"', '"{x} costs MAX$"'])
+def test_text_near_a_width_is_not_a_capture(tmp_path, literal):
+    _write(tmp_path, "a.rs", "pub const MAX: usize = 3;\n")
+    _write(tmp_path, "b.rs", f"fn t() {{\n    println!({literal});\n}}\n")
+
+    assert _refs(tmp_path, "MAX") == []
+
+
+@pytest.mark.parametrize("attribute", ['error("over {MAX}")', 'error("{0:>MAX$}")'])
+def test_capture_in_an_attribute_string_is_referenced(tmp_path, attribute):
+    _write(tmp_path, "a.rs", "pub const MAX: usize = 3;\n")
+    _write(tmp_path, "b.rs", f"#[{attribute}]\nstruct Failed(u8);\n")
+
+    assert _refs(tmp_path, "MAX") == [("b.rs", 1)]
+
+
+@pytest.mark.parametrize("unit", ["{", "{x:"])
+def test_capture_pattern_is_linear(unit):
+    pattern = repo_map_rust_modules._rust_capture_pattern("MAX")
+    text = unit * (1_000_000 // len(unit))
+    started = time.perf_counter()
+
+    assert pattern.search(text) is None
+    assert time.perf_counter() - started < 2.0
