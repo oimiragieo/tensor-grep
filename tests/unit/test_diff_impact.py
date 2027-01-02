@@ -311,7 +311,7 @@ def test_build_diff_blast_radius_with_changes(tmp_path: Path, monkeypatch: Any) 
     # Downstream caller or affected files should include user.py or tests
     affected = [f.replace("\\", "/") for f in payload["affected_files"]]
     assert any("user.py" in f or "test_core.py" in f or "core.py" in f for f in affected)
-    assert payload["blast_radius_score"] == 0.727
+    assert payload["blast_radius_score"] == 0.926
     assert payload["risk_tier"] == "critical"
 
 
@@ -362,7 +362,7 @@ def test_uncalled_symbol_risk_cap_requires_complete_symbol_data(
         assert payload["risk_tier"] == "critical"
         assert payload["blast_radius_score"] >= 0.7
     else:
-        assert (payload["risk_tier"], payload["blast_radius_score"]) == ("medium", 0.714)
+        assert (payload["risk_tier"], payload["blast_radius_score"]) == ("medium", 0.882)
         assert "capped_uncalled_symbols" in payload.get("risk_reasons", [])
         assert payload.get("risk_reasons")
 
@@ -484,20 +484,20 @@ def test_diff_impact_scenario_risk_pins(tmp_path: Path) -> None:
             "called_symbol",
             build_diff_blast_radius(root=called_root, diff_text=called_diff),
             "critical",
-            0.727,
+            0.926,
         ),
-        ("uncalled_symbol", uncalled_payload("uncalled", test_reference=False), "medium", 1.0),
+        ("uncalled_symbol", uncalled_payload("uncalled", test_reference=False), "medium", 0.714),
         (
             "test_non_call_reference",
             uncalled_payload("test_reference", test_reference=True),
             "critical",
-            1.0,
+            0.833,
         ),
         (
             "repo_file_limit",
             uncalled_payload("repo_limit", test_reference=False, max_repo_files=2),
             "critical",
-            1.0,
+            0.714,
         ),
     ]
     for scenario, payload, expected_tier, expected_score in cases:

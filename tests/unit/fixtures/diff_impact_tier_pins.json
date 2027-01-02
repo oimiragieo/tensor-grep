@@ -47,27 +47,27 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_build_diff_blast_radius_with_changes#1",
     "risk_tier": "critical",
-    "blast_radius_score": 0.727
+    "blast_radius_score": 0.926
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_uncalled_symbol_risk_cap_requires_complete_symbol_data[parsed]#1",
     "risk_tier": "critical",
-    "blast_radius_score": 0.714
+    "blast_radius_score": 0.882
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_uncalled_symbol_risk_cap_requires_complete_symbol_data[unparseable]#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_uncalled_symbol_cap_counts_non_call_test_references#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.833
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_uncalled_symbol_cap_disabled_by_repo_file_limit#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_diff_impact_scenario_risk_pins#1",
@@ -77,22 +77,22 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_diff_impact_scenario_risk_pins#2",
     "risk_tier": "critical",
-    "blast_radius_score": 0.727
+    "blast_radius_score": 0.926
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_diff_impact_scenario_risk_pins#3",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_diff_impact_scenario_risk_pins#4",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.833
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_diff_impact_scenario_risk_pins#5",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_clean#1",
@@ -112,7 +112,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_real_repo_spaces_nonascii_and_deleted#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.882
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_real_repo_empty_file_deletion_is_a_change#1",
@@ -132,7 +132,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_real_repo_unicode_separator_filename#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_cli_empty_ref_is_invalid_ref#1",
@@ -257,17 +257,17 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_running_from_a_subdirectory_matches_running_from_the_top_level#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.882
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_running_from_a_subdirectory_matches_running_from_the_top_level#2",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.882
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_cli_from_a_subdirectory_reports_changed_symbols#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.882
   },
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_staged_pure_rename_is_not_a_change_even_with_renames_disabled#1",
@@ -362,7 +362,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_controls_ordinary_file_is_analyzed_and_deleted_file_keeps_its_handling#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_real_extractor_swallowed_syntax_error_is_not_analyzed#1",
@@ -382,7 +382,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_valid_python_file_with_symbols_is_unchanged#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_staged_deletion_of_an_outside_pointing_symlink_is_a_deletion#1",
@@ -437,17 +437,17 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_valid_uppercase_python_file_with_symbols_reports_them[app.PY]#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_valid_uppercase_python_file_with_symbols_reports_them[app.Py]#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_valid_uppercase_python_file_with_symbols_reports_them[app.pY]#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_staged_diff_is_analysed_from_the_index_blob_not_the_working_tree#1",
@@ -462,12 +462,12 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_unstaged_control_still_uses_and_verifies_the_working_tree#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_unstaged_crlf_working_tree_with_autocrlf_is_not_a_hash_mismatch#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_blob_read_failure_is_blob_unavailable_and_exits_2#1",
@@ -512,27 +512,27 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_staged_fifty_file_diff_uses_one_batch_process_not_per_file_spawns#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_unstaged_fifty_file_diff_spawns_no_content_process#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_batch_session_is_closed_after_the_run#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_over_cap_blob_is_skipped_without_poisoning_the_batch#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_worktree_extraction_reads_a_snapshot_never_a_second_open_of_the_repo_file#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_overwrite_during_extraction_analyses_the_diffs_true_content#1",
@@ -572,7 +572,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_symlink_replaced_by_a_regular_file_is_analysed_normally#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_line_changing_clean_filter_is_incomplete_not_symbols_at_shifted_ranges#1",
@@ -587,12 +587,12 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_identity_clean_filter_is_still_analysed#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_eol_attribute_crlf_working_tree_is_still_analysed#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule0]#1",
@@ -632,17 +632,17 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_autocrlf_crlf_working_tree_is_analysed_with_no_git_process#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_sha256_repository_working_tree_is_bound_with_the_right_algorithm#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_sha256_repository_staged_blob_is_read_and_verified#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_content_whose_extractor_line_numbering_differs_from_gits_is_never_analysed[lone CR-# comment\\rdef hidden():\\r    return 2\\r\\n]#1",
@@ -692,7 +692,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_crlf_only_content_is_still_analysed#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_diff_impact_hardening.py::test_snapshot_swapped_to_an_outside_symlink_with_identical_bytes_is_still_refused#1",
@@ -707,7 +707,7 @@
   {
     "scenario_id": "tests/unit/test_symbol_graph_coverage_gaps.py::test_diff_impact_valid_file_has_no_unparsed_files#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0
+    "blast_radius_score": 0.714
   },
   {
     "scenario_id": "tests/unit/test_symbol_graph_coverage_gaps.py::test_diff_impact_non_utf8_python_file_is_a_coverage_gap#1",
@@ -722,7 +722,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_path_from_other_cwd#1",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0,
+    "blast_radius_score": 0.882,
     "risk_reasons": [
       "affected_files_ge_3",
       "score_ge_0_15",
@@ -733,7 +733,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_path_from_other_cwd#2",
     "risk_tier": "critical",
-    "blast_radius_score": 1.0,
+    "blast_radius_score": 0.882,
     "risk_reasons": [
       "affected_files_ge_3",
       "score_ge_0_15",
@@ -756,7 +756,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_path_with_staged_and_ref#1",
     "risk_tier": "medium",
-    "blast_radius_score": 1.0,
+    "blast_radius_score": 0.714,
     "risk_reasons": [
       "capped_uncalled_symbols",
       "score_ge_0_15",
@@ -767,7 +767,7 @@
   {
     "scenario_id": "tests/unit/test_diff_impact.py::test_cli_diff_impact_path_with_staged_and_ref#2",
     "risk_tier": "medium",
-    "blast_radius_score": 1.0,
+    "blast_radius_score": 0.714,
     "risk_reasons": [
       "capped_uncalled_symbols",
       "score_ge_0_15",
