@@ -92,7 +92,9 @@ def test_folders_without_project_source_are_not_reported(tmp_path: Path, case: s
     if case == "other-names":
         (root / "build" / "tool.py").write_text("x = 1\n", encoding="utf-8")
     if case == "cache-tag":
-        (root / "build" / "CACHEDIR.TAG").write_text("Signature: x\n", encoding="utf-8")
+        (root / "build" / "CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8"
+        )
     if case == "ignores-itself":
         (root / "build" / ".gitignore").write_text("*\n", encoding="utf-8")
     payload = repo_map.build_symbol_defs("hidden", root)

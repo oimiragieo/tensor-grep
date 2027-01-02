@@ -36,7 +36,6 @@ from tensor_grep.cli.symbols_cache import (
     python_text_known_to_parse,
     read_content_bytes,
 )
-from tensor_grep.io.directory_scanner import is_cache_folder
 
 _SAMPLE_LIMIT = 5
 _SKIPPED_FOLDER_MAX_FILES = 2000
@@ -465,6 +464,7 @@ def _look_into_skipped_folders(
 ) -> list[_SkippedFolder]:
     """Per folder: language and identifiers of its source files, and whether all were read."""
     from tensor_grep.cli import repo_map as _rm
+    from tensor_grep.io.directory_scanner import is_cache_folder
 
     memo = _SKIPPED_FOLDER_NAMES.get()
     key = (root, tuple(tops), third_party)
@@ -512,6 +512,7 @@ def skipped_folders_with_files(
 ) -> list[str]:
     """Folders the walk skipped by name that hold files, without third-party and ignored ones."""
     from tensor_grep.cli import repo_map as _rm
+    from tensor_grep.io.directory_scanner import is_cache_folder
 
     folders: list[str] = []
     for top in tops:
