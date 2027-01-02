@@ -126,7 +126,8 @@ def sarif_base_path(root_dir: str, scan_paths: list[str]) -> str:
     """The directory URIs are relative to: the scan root, or the arguments' common folder."""
     if not os.path.isfile(root_dir) and len(scan_paths) < 2:
         return root_dir
-    paths = [os.path.abspath(path) for path in (root_dir, *scan_paths)]
+    # Resolved like the root and the scanned files, or a link in an argument splits them.
+    paths = [os.path.realpath(path) for path in (root_dir, *scan_paths)]
     try:
         return os.path.commonpath([
             path if os.path.isdir(path) else os.path.dirname(path) for path in paths

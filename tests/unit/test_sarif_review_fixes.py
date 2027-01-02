@@ -284,3 +284,30 @@ def test_folder_and_outside_file_give_relative_uris_in_both_orders(tmp_path: Pat
             result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
             for result in run["results"]
         ) == ["d/a.py", "e/f.py"], order
+
+
+def _link_folder(target: Path, link: Path) -> None:
+    """A junction on Windows (needs no privilege), a symlink elsewhere."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_folders_below_a_link_give_uris_relative_to_their_common_folder(tmp_path: Path) -> None:
+    repo = tmp_path / "far" / "away" / "repo"
+    for name in ("src/a.py", "tests/t.py"):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text("TOKEN\n", encoding="utf-8")
+    (tmp_path / "links").mkdir()
+    link = tmp_path / "links" / "repo"
+    _link_folder(repo, link)
+    rule = _regex_rule_file(tmp_path)
+    for order in (("src", "tests"), ("tests", "src")):
+        run = _cli_sarif("-r", rule, *(str(link / name) for name in order))
+        assert sorted(
+            result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            for result in run["results"]
+        ) == ["src/a.py", "tests/t.py"], order
