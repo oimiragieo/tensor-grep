@@ -37,3 +37,56 @@ def test_score_covers_the_totals_of_all_changed_symbols(tmp_path: Path) -> None:
 
     assert payload["risk_tier"] == "critical"
     assert payload["blast_radius_score"] >= 0.7
+
+
+_DOCS: dict[str, str | bytes] = {f"doc{i}.md": "hello\n" for i in range(30)}
+_DOC_LINES = {name: 1 for name in _DOCS}
+_DYNAMIC = "import core\nname = input()\ngetattr(core, name)()\n"
+_UNPARSEABLE = "from core import run\ndef (:\n"
+
+# Each row: a diff, and the same diff with one more file, symbol, use or caller.
+_EXTENSIONS: dict[str, tuple[dict, dict, dict, dict]] = {
+    "unused_function_beside_many_documents": (
+        _DOCS,
+        _DOC_LINES,
+        {**_DOCS, "core.py": _CORE},
+        {**_DOC_LINES, "core.py": 2},
+    ),
+    "caller_of_a_symbol_a_test_only_names": (
+        {"core.py": _CORE, "test_core.py": "from core import run\n"},
+        {"core.py": 2},
+        {"core.py": _CORE, "test_core.py": "from core import run\n\ndef test_run():\n    run()\n"},
+        {"core.py": 2},
+    ),
+    "test_reference_beside_dynamic_access": (
+        {"core.py": _CORE, "use.py": _DYNAMIC},
+        {"core.py": 2},
+        {"core.py": _CORE, "use.py": _DYNAMIC, "test_core.py": "from core import run\n"},
+        {"core.py": 2},
+    ),
+    "import_beside_an_unparseable_file": (
+        {"core.py": _CORE, "bad.py": _UNPARSEABLE},
+        {"core.py": 2},
+        {"core.py": _CORE, "bad.py": _UNPARSEABLE, "a.py": "import core\ncore.run\n"},
+        {"core.py": 2},
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_EXTENSIONS))
+def test_adding_one_thing_never_lowers_the_rating(name: str, tmp_path: Path) -> None:
+    files, lines, more_files, more_lines = _EXTENSIONS[name]
+    before = _impact(tmp_path / "before", files, lines)
+    after = _impact(tmp_path / "after", more_files, more_lines)
+
+    assert _RANK[after["risk_tier"]] >= _RANK[before["risk_tier"]]
+    assert after["blast_radius_score"] >= before["blast_radius_score"]
+
+
+def test_a_known_use_is_not_missing_evidence(tmp_path: Path) -> None:
+    files: dict[str, str | bytes] = {"core.py": _CORE, "test_core.py": "from core import run\n"}
+    payload = _impact(tmp_path, files, {"core.py": 2})
+
+    assert payload["risk_cap_evidence"] == "complete"
+    assert payload["risk_tier"] == "low"
+    assert "incomplete_evidence" not in payload["risk_reasons"]
