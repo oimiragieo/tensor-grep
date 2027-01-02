@@ -1060,16 +1060,18 @@ def _snapshot_ruleset_scope(
         mapping[str(destination)] = str(source)
         destination.mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
+            from tensor_grep.core.config import SearchConfig
             from tensor_grep.io.directory_scanner import DirectoryScanner
 
-            windows_scanner = DirectoryScanner()
+            windows_scanner = DirectoryScanner(SearchConfig(ast=True))
             copy_windows(source, Path("."), source_info, expected_source_identity)
         elif os.name == "posix":
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
+            from tensor_grep.core.config import SearchConfig
             from tensor_grep.io.directory_scanner import DirectoryScanner
 
-            scanner = DirectoryScanner()
+            scanner = DirectoryScanner(SearchConfig(ast=True))
 
             def copy_posix(directory_fd: int, directory: Path, relative: Path) -> None:
                 nonlocal entries, expected_entry_seen

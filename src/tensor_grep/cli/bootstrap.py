@@ -797,7 +797,7 @@ def _search_paths_include_workspace_root(paths: list[str]) -> bool:
 #
 # Review finding H1 (2026-07-05): also excludes any dir already walker-skipped by
 # `DirectoryScanner`'s `_GENERATED_DIR_NAMES` (currently just `node_modules` of the four
-# above) -- that dir was already bounded (walker-skipped + normally `.gitignore`d + Fix B's
+# above) -- that dir was already bounded (normally `.gitignore`d + Fix B's
 # per-file deadline), so refusing it was a pure false positive against every ordinary
 # Node/React repo. Imported (not hardcoded) from `io/scan_limits.py` (campaign #6 / F2.4; was
 # `io/directory_scanner.py`, which still re-exports it) so this set and cli/main.py's equivalent

@@ -633,6 +633,19 @@ def _execute_find(
         incomplete_reason_class = "unreadable_path"
         sys.stderr.write(f"tg: {reason}\n")
 
+    from tensor_grep.cli.repo_map_coverage_gaps import skipped_folders_with_files
+
+    if skipped := skipped_folders_with_files(
+        walk_unreadable_hit.skipped, root, deadline_monotonic=deadline_monotonic
+    ):
+        reason = (
+            f"not searched, because tg skips these folders by name: {', '.join(skipped)} -- "
+            "pass a folder as PATH to search it"
+        )
+        incomplete_reasons.append(reason)
+        incomplete_reason_class = incomplete_reason_class or "coverage_gap"
+        sys.stderr.write(f"tg: {reason}\n")
+
     # C2: chunk with a per-file RuntimeError guard + a corpus-wide cap, mirroring
     # `_apply_semantic_rerank`'s chunk-building loop (main.py:3886-3927) in SHAPE only -- the
     # ACTION on trip deliberately differs (see the docstring above): note partial coverage and

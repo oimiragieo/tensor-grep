@@ -22,7 +22,8 @@ its input in the same zero-dependency module avoids a second, driftable copy of 
 NAMES`` living in ``directory_scanner.py`` just to feed a value re-exported from here.
 """
 
-# Directory names the walker already treats as generated/skip-worthy. `io/directory_scanner.py`'s
+# Directory names structural walks skip as generated; text search follows ignore
+# files only. `io/directory_scanner.py`'s
 # `DirectoryScanner._should_descend_dir` imports this back (it is the walker's own skip-list, not
 # just an input to the derivation below) -- see the comment on `UNBOUNDED_VENDORED_ROOT_DIR_NAMES`
 # for why a name already in here can never ALSO trigger the vendored-root refusal.
@@ -44,7 +45,8 @@ _GENERATED_DIR_NAMES = {
 # Heavy dirs that may legitimately sit at a project ROOT's top level and that an unscoped
 # `tg search` should refuse to blindly walk into (PR #400 fix C, review finding H1). A name
 # already in `_GENERATED_DIR_NAMES` above (e.g. `node_modules`) is already walker-skipped by
-# `_should_descend_dir` -- it can never cause the walker to hang on its own, so it must NOT
+# structural walks, and is normally ignored by text search (an unignored one is
+# walked, as in rg), so it must NOT
 # also appear in the refusal trigger set below (a refusal for a dir the walker never
 # descends is a pure false positive: it wrongly exit-2's every ordinary Node/React repo).
 # Single source of truth: both `cli/main.py`'s `_should_refuse_unbounded_vendored_root_scan`

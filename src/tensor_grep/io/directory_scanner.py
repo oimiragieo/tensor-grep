@@ -1,3 +1,4 @@
+import dataclasses
 import errno
 import fnmatch
 import os
@@ -480,6 +481,8 @@ class DirectoryScanner:
         self.scan_truncated = False
         self.scan_truncation_cause: str | None = None
         self.gitignore_truncated = False
+        # Folders skipped by name only: (folder, walk root, ignore rules, depth left).
+        self._name_skipped: list[tuple[Path, Path, list[Any], int | None]] = []
         # Unreadable-path diagnostics (task #276 slice 1) -- also sticky, same rationale as
         # above. `unreadable_path_count` is the TRUE total (never capped); `unreadable_path_sample`
         # is a bounded preview for a human-readable message.
@@ -714,7 +717,8 @@ class DirectoryScanner:
         except ValueError:
             relative = directory.lower()
         base_prefixed = f"{base_path.name.lower()}/{relative}"
-        if normalized in _GENERATED_DIR_NAMES:
+        # Text search follows ignore files only, like rg; structural scans also skip by name.
+        if self.config.ast and normalized in _GENERATED_DIR_NAMES:
             return False
         return (
             relative not in _GENERATED_RELATIVE_DIRS
@@ -747,7 +751,29 @@ class DirectoryScanner:
             offending_path = getattr(exc, "filename", None) or str(exc)
             self.unreadable_path_sample.append(str(offending_path))
 
-    def walk(self, path_str: str) -> Iterator[str]:
+    def skipped_folders_with_files(self, names: frozenset[str]) -> list[Path]:
+        """Folders named in `names` that the walk skipped by name and that hold files in scope."""
+        config = dataclasses.replace(self.config, glob=None, file_type=None, type_not=None)
+        found: list[Path] = []
+        for folder, base_path, rules, depth_left in self._name_skipped:
+            if folder.name.lower() not in names or (folder / "CACHEDIR.TAG").is_file():
+                continue
+            probe = DirectoryScanner(
+                dataclasses.replace(config, max_depth=depth_left),
+                max_scan_entries=self.max_scan_entries,
+                gitignore_max_bytes=self.gitignore_max_bytes,
+            )
+            # Filter here: path globs are relative to the scanned root, not to this folder.
+            holds_files = any(
+                self._should_include_file(path, path.relative_to(base_path))
+                for path in map(Path, probe.walk(str(folder), inherited=rules))
+            )
+            # A folder that cannot be read through is not proven empty.
+            if holds_files or probe.scan_truncated or probe.skipped_folders_with_files(names):
+                found.append(folder)
+        return found
+
+    def walk(self, path_str: str, *, inherited: "list[Any] | None" = None) -> Iterator[str]:
         from tensor_grep.core.pipeline import ConfigurationError
 
         for option in ("iglob", "type_add", "type_clear"):
@@ -817,6 +843,10 @@ class DirectoryScanner:
         # test paths against the full ancestor chain so nested ignore files are honored too.
         explicit_anchor = cwd if cwd is not None else base_path
         explicit_ignore_specs = self._load_explicit_ignore_specs(explicit_anchor)
+        outer_specs = [
+            *explicit_ignore_specs,
+            *(inherited or ()),
+        ]
         dir_specs: dict[Path, list[tuple[int, GitIgnoreSpec]]] = {
             base_path: self._load_ignore_spec(base_path, is_root=False)
         }
@@ -868,22 +898,19 @@ class DirectoryScanner:
             root_path = Path(root)
             if root_path not in dir_specs:
                 dir_specs[root_path] = self._load_ignore_spec(root_path)
-            spec_stack = self._ancestor_spec_stack(
-                base_path, root_path, dir_specs, explicit_ignore_specs
-            )
+            spec_stack = self._ancestor_spec_stack(base_path, root_path, dir_specs, outer_specs)
 
-            dirs[:] = [
-                directory
-                for directory in dirs
-                if self._should_descend_dir(base_path, root_path, directory)
-            ]
-
-            if spec_stack:
-                dirs[:] = [
-                    directory
-                    for directory in dirs
-                    if not self._path_ignored_by_stack(root_path / directory, True, spec_stack)
-                ]
+            kept_dirs: list[str] = []
+            for directory in dirs:
+                candidate = root_path / directory
+                if spec_stack and self._path_ignored_by_stack(candidate, True, spec_stack):
+                    continue
+                if not self._should_descend_dir(base_path, root_path, directory):
+                    depth_left = None if max_depth is None else max_depth - current_depth - 1
+                    self._name_skipped.append((candidate, base_path, spec_stack, depth_left))
+                    continue
+                kept_dirs.append(directory)
+            dirs[:] = kept_dirs
 
             if follow_symlinks:
                 current_ancestors = dir_ancestors.pop(root_path, frozenset())
@@ -950,9 +977,9 @@ class DirectoryScanner:
                     if not follow_symlinks or not file_path.is_file():
                         continue
                 relative_path = Path(_relative_posix(file_path))
+                extra_candidates = _walk_extra_candidates(base_path, file_path, relative_path, cwd)
                 if spec_stack and self._path_ignored_by_stack(file_path, False, spec_stack):
                     continue
-                extra_candidates = _walk_extra_candidates(base_path, file_path, relative_path, cwd)
                 if self._should_include_file(
                     file_path, relative_path, extra_candidates=extra_candidates
                 ):
@@ -1008,8 +1035,8 @@ class DirectoryScanner:
     ) -> bool:
         # Check explicit globs with ripgrep-compatible boundary, brace, and case rules
         if self.config.glob:
-            compiled_globs = self._ensure_compiled_globs()
             saw_include = any(not glob.startswith("!") for glob in self.config.glob)
+            compiled_globs = self._ensure_compiled_globs()
             matched_glob: bool | None = None
             candidates: list[str] = []
             if relative_path is not None:

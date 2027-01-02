@@ -627,6 +627,11 @@ def scan(
         _scan_err("scan_error", str(exc))
     if (baseline or suppressions) and payload.get("taint_findings"):
         typer.echo("warning: --suppressions and --baseline do not cover taint results.", err=True)
+    # Folders skipped by name exit 2; other disclosed partial scans keep exit 0 (CONTRACTS.md).
+    skipped = cast(tuple[str, str], project_cfg.get("scanner_incompleteness") or ("", ""))
+    complete_code = 2 if skipped[0] == "coverage_gap" else 0
+    if complete_code and (refusal := cast("dict[str, str] | None", payload.get("error"))):
+        refusal["message"] += f" Also {skipped[1]}."  # all the code may be in those folders
     if sarif:
         # #310. Rendered from the SAME payload `--json` emits, deliberately: a second extraction
         # path would be a second place for the completeness fields to be forgotten, which is the
@@ -642,28 +647,29 @@ def scan(
         # `base_path` is what makes the output usable by the consumer that matters: the payload
         # carries absolute paths, and GitHub code scanning resolves URIs against the repo root.
         tool_version = _cli_package_version()
-        typer.echo(
-            json.dumps(
-                scan_payload_to_sarif(
-                    payload,
-                    tool_version=tool_version,
-                    base_path=sarif_base_path(
-                        str(project_cfg.get("root_dir") or ""), effective_scan_paths
-                    ),
-                    version_unavailable=tool_version == _VERSION_UNAVAILABLE_SENTINEL,
-                ),
-                indent=2,
-            )
+        document = scan_payload_to_sarif(
+            payload,
+            tool_version=tool_version,
+            base_path=sarif_base_path(str(project_cfg.get("root_dir") or ""), effective_scan_paths),
+            version_unavailable=tool_version == _VERSION_UNAVAILABLE_SENTINEL,
         )
-        raise typer.Exit(1 if payload.get("error") else 0)
+        if complete_code:  # the notification from `partial_reason` does not name the folders
+            invocation = document["runs"][0]["invocations"][0]
+            invocation.setdefault("toolExecutionNotifications", []).append({
+                "level": "warning",
+                "message": {"text": skipped[1]},
+                "descriptor": {"id": "tensor-grep/skipped-folders"},
+            })
+        typer.echo(json.dumps(document, indent=2))
+        raise typer.Exit(complete_code or (1 if payload.get("error") else 0))
 
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
-        raise typer.Exit(1 if payload.get("error") else 0)
+        raise typer.Exit(complete_code or (1 if payload.get("error") else 0))
 
     if payload.get("error"):
         typer.echo(f"warning: {cast(dict[str, object], payload['error'])['message']}")
-        raise typer.Exit(1)
+        raise typer.Exit(complete_code or 1)
 
     from tensor_grep.cli.formatters.human_fmt import format_scan_human
 
@@ -678,6 +684,8 @@ def scan(
         typer.echo(line)
     for line in stderr_lines:
         typer.echo(line, err=True)
+    if complete_code:
+        raise typer.Exit(complete_code)
 
 
 def test(
