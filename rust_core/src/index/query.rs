@@ -17,7 +17,7 @@ pub(crate) fn ascii_byte_has_non_ascii_simple_fold(byte: u8) -> bool {
 }
 
 pub(crate) fn safe_prefilter_trigrams(literal: &[u8], ignore_case: bool) -> Option<Vec<[u8; 3]>> {
-    // Raw-byte postings lack U+FFFD UTF-8 trigrams for lossy-decoded invalid UTF-8 lines.
+    // A literal that is not UTF-8, or holds U+FFFD, is not narrowed by postings.
     let Ok(text) = std::str::from_utf8(literal) else {
         return None;
     };
@@ -65,7 +65,7 @@ fn refuse_line_break(pattern: &str, fixed_strings: bool) -> Result<()> {
 
 pub(crate) enum SearchMatcher {
     Fixed { needle: String },
-    Regex(regex::Regex),
+    Regex(regex::bytes::Regex),
 }
 
 impl SearchMatcher {
@@ -82,7 +82,7 @@ impl SearchMatcher {
         } else {
             std::borrow::Cow::Borrowed(pattern)
         };
-        regex::RegexBuilder::new(&regex_pattern)
+        regex::bytes::RegexBuilder::new(&regex_pattern)
             .case_insensitive(ignore_case)
             .build()
             .context(format!(
@@ -91,9 +91,10 @@ impl SearchMatcher {
             .map(Self::Regex)
     }
 
-    fn is_match(&self, line: &str) -> bool {
+    /// Takes the raw line, as a search without an index does: a lossy copy matches differently.
+    fn is_match(&self, line: &[u8]) -> bool {
         match self {
-            Self::Fixed { needle } => line.contains(needle),
+            Self::Fixed { needle } => memchr::memmem::find(line, needle.as_bytes()).is_some(),
             Self::Regex(re) => re.is_match(line),
         }
     }
@@ -232,12 +233,11 @@ pub(crate) fn collect_matches(
         {
             continue;
         }
-        let line = String::from_utf8_lossy(&bytes);
-        if matcher.is_match(&line) {
+        if matcher.is_match(&bytes) {
             results.push(IndexQueryResult {
                 file: file.to_path_buf(),
                 line: line_number,
-                text: line.into_owned(),
+                text: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
     }
