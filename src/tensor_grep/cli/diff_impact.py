@@ -1342,12 +1342,12 @@ def build_diff_blast_radius(
         key=lambda c: (str(c.get("file", "")), int(c.get("line", 0)), str(c.get("caller", "")))
     )
 
-    # Compute overall blast radius score
-    if per_symbol_scores:
-        overall_score = round(max(per_symbol_scores), 3)
-    else:
-        # If files changed without recognized symbols (e.g. config or docs), estimate from files
-        overall_score = _risk.blast_radius_score(len(changed_files), 0)
+    # The totals too: many symbols with one caller each are wide together. The affected files
+    # include every changed file, so this also rates a change with no symbols.
+    overall_score = max(
+        [_risk.blast_radius_score(len(sorted_affected_files), len(union_callers))]
+        + [round(score, 3) for score in per_symbol_scores]
+    )
 
     risk_tier, risk_reasons = _calculate_risk_tier_with_reasons(
         overall_score, len(sorted_affected_files), len(union_callers)

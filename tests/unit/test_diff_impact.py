@@ -174,7 +174,7 @@ def test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios(
     scenarios = [
         (0.05, 1, 1, "low", []),
         (0.2, 2, 2, "medium", ["score_ge_0_15"]),
-        (0.1, 4, 2, "medium", ["affected_files_ge_3"]),
+        (0.1, 4, 2, "medium", ["affected_files_ge_3", "score_ge_0_15"]),
         (
             0.5,
             5,
@@ -187,7 +187,13 @@ def test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios(
             12,
             5,
             "high",
-            ["affected_files_ge_10", "affected_files_ge_3", "callers_ge_5", "score_ge_0_15"],
+            [
+                "affected_files_ge_10",
+                "affected_files_ge_3",
+                "callers_ge_5",
+                "score_ge_0_15",
+                "score_ge_0_4",
+            ],
         ),
         (
             0.8,
@@ -206,6 +212,8 @@ def test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios(
                 "affected_files_ge_25",
                 "affected_files_ge_3",
                 "score_ge_0_15",
+                "score_ge_0_4",
+                "score_ge_0_7",
             ],
         ),
         (
@@ -219,6 +227,8 @@ def test_calculate_risk_tier_reasons_pin_existing_threshold_scenarios(
                 "callers_ge_5",
                 "callers_ge_50",
                 "score_ge_0_15",
+                "score_ge_0_4",
+                "score_ge_0_7",
             ],
         ),
     ]
