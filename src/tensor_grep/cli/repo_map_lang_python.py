@@ -144,6 +144,25 @@ def _python_dynamic_import_entry_for_call(node: ast.AST) -> dict[str, Any] | Non
     }
 
 
+def _python_module_constants(tree: ast.Module) -> list[tuple[str, int, int]]:
+    """`(name, first line, last line)` of each module-level UPPER_CASE assignment."""
+    found: list[tuple[str, int, int]] = []
+    # shortcut: direct statements only; walk into `if`/`try` blocks if those are reported missing.
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+        else:
+            continue
+        found.extend(
+            (target.id, node.lineno, node.end_lineno or node.lineno)
+            for target in targets
+            if isinstance(target, ast.Name) and target.id.isupper()
+        )
+    return found
+
+
 def _python_imports_and_symbols(path: Path) -> tuple[list[str], list[dict[str, Any]]]:
     if path.suffix.lower() != ".py":
         return [], []
@@ -269,6 +288,11 @@ def _python_imports_and_symbols(path: Path) -> tuple[list[str], list[dict[str, A
             entry = _python_dynamic_import_entry_for_call(node)
             if entry is not None and entry["module"] and not entry["dynamic_unresolved"]:
                 imports.append(str(entry["module"]))
+
+    symbols.extend(
+        _self._symbol_record(name=name, kind="constant", file=path, start_line=start, end_line=end)
+        for name, start, end in _python_module_constants(tree)
+    )
 
     imports = sorted(dict.fromkeys(imports))
     symbols.sort(key=lambda item: (item["file"], item["line"], item["kind"], item["name"]))
@@ -526,6 +550,17 @@ def _python_symbol_sources(path: Path, symbol: str) -> list[dict[str, Any]]:
             "end_line": end_lineno,
             "source": block,
         })
+
+    for name, start, end in _python_module_constants(tree):
+        if name == symbol:
+            sources.append({
+                "name": symbol,
+                "kind": "constant",
+                "file": str(path),
+                "start_line": start,
+                "end_line": end,
+                "source": "\n".join(lines[start - 1 : end]) + "\n",
+            })
 
     sources.sort(key=lambda item: (item["file"], item["start_line"], item["kind"], item["name"]))
     return sources
