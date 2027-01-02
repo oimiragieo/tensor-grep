@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from tensor_grep.cli import signal_cleanup
 from tensor_grep.cli._index_lock import (
     _is_link_or_junction,
     atomic_write_bytes_confined,
@@ -319,6 +320,7 @@ def _cleanup_owned_temp_symlink(
         return
 
 
+@signal_cleanup.deferred()
 def make_parents(directory: Path, created: dict[Path, tuple[int, int]]) -> None:
     """Create ``directory`` and add the folders made here, deepest last, to ``created``."""
     missing = [path for path in (directory, *directory.parents) if not os.path.lexists(path)]
@@ -453,6 +455,7 @@ def read_for_rollback(
     return data, parent_identity, leaf_identity
 
 
+@signal_cleanup.deferred()
 def unlink_with_pinned_parent(
     root: Path,
     path: Path,
@@ -476,6 +479,7 @@ def unlink_with_pinned_parent(
     )
 
 
+@signal_cleanup.deferred()
 def publish_restored_symlink(
     root: Path,
     path: Path,
@@ -636,6 +640,7 @@ def publish_restored_symlink(
             raise
 
 
+@signal_cleanup.deferred()
 def publish_restored_file(
     root: Path,
     path: Path,
