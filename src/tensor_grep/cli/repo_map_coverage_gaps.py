@@ -445,6 +445,8 @@ def _names_in_file(path: Path) -> tuple[int, frozenset[str] | None]:
         data = read_content_bytes(str(path))
     except OSError:
         return 0, None
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return len(data), None  # its names cannot be read, so the folder counts as unchecked
     text = "" if b"\0" in data[:8192] else data.decode("utf-8", "replace")
     return len(data), frozenset(_NAME_RE.findall(text))
 

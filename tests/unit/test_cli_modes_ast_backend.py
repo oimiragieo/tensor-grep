@@ -1582,7 +1582,8 @@ def test_run_should_not_warn_when_ast_wrapper_backend_selected(monkeypatch, tmp_
     assert result.exit_code == 0
     assert "Warning:" not in result.output
     assert AstGrepWrapperBackend.search_many_calls == 1
-    assert _FakeAstScanner.walk_calls == 0
+    # one walk, only to name the UTF-16 files that ast-grep skips without saying so
+    assert _FakeAstScanner.walk_calls == 1
 
 
 def test_run_should_report_ast_wrapper_backend_mode(monkeypatch, tmp_path: Path):

@@ -116,3 +116,36 @@ def search_decoded(
         name(path): count for path, count in result.match_counts_by_file.items()
     }
     return result
+
+
+def disclose_unsearched_utf16(
+    result: SearchResult, search_path: str, candidate_files: list[str] | None, config: SearchConfig
+) -> None:
+    """Mark a `tg run` result incomplete for UTF-16 files: both AST engines skip them silently."""
+    from tensor_grep.backends.ast_backend import normalize_ast_language
+    from tensor_grep.cli.ast_scan import _AST_GREP_LANGUAGE_SUFFIXES, _ast_grep_language_applies
+
+    if os.path.isfile(search_path):  # a named file is searched whatever its suffix
+        files = [search_path]
+    else:
+        if candidate_files is None:  # ast-grep walked the folder itself
+            from tensor_grep.cli.ast_workflow_rules import _collect_candidate_files
+            from tensor_grep.io.directory_scanner import DirectoryScanner
+
+            candidate_files, _, _ = _collect_candidate_files(
+                DirectoryScanner(config), [search_path]
+            )
+        languages = (
+            {normalize_ast_language(config.lang)}
+            if config.lang
+            else set(_AST_GREP_LANGUAGE_SUFFIXES)
+        )
+        files = [path for path in candidate_files if _ast_grep_language_applies(languages, path)]
+    utf16 = [path for path in files if encoding_mark(path) == "utf-16"]
+    if utf16 and not result.result_incomplete:  # an earlier cause keeps its reason
+        result.result_incomplete = True
+        result.incomplete_reason_class = "unreadable_path"
+        result.incomplete_reason = (
+            f"{len(utf16)} file(s) are UTF-16 and were not searched (e.g. "
+            f"{', '.join(utf16[:5])}); re-encode them as UTF-8 or exclude them from PATH."
+        )
