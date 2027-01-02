@@ -143,6 +143,7 @@ class _ImportBindingState:
         "operator_attrgetter_aliases",
         "operator_methodcaller_aliases",
         "operator_module_aliases",
+        "reaches_module",
         "typed_getattr_aliases",
         "typed_module_aliases",
         "vars_aliases",
@@ -150,6 +151,7 @@ class _ImportBindingState:
 
     def __init__(self) -> None:
         self.name_bindings: dict[str, tuple[str, ...]] = {}
+        self.reaches_module = False  # the file imports the changed module, or importlib
         self.binding_paths: set[tuple[str, ...]] = set()
         self.getattr_aliases: set[str] = {"getattr"}
         self.getattr_assigned_aliases: set[str] = set()
@@ -241,7 +243,9 @@ def _getattr_call_reference(
     getattr_name = node.func.id if isinstance(node.func, ast.Name) else "getattr"
     if isinstance(node.args[0], ast.Name) and node.args[0].id in bindings.typed_module_aliases:
         return False, False
-    if not _bound_module_expr(node.args[0], bindings):  # not the changed module
+    if not _bound_module_expr(node.args[0], bindings):  # not visibly the changed module
+        if bindings.reaches_module and not isinstance(node.args[1], ast.Constant):
+            return False, False  # but `import_module(x)` or a parameter could be it
         return None
     attribute_node = node.args[1]
     allow_fold = (
@@ -637,6 +641,8 @@ def _python_import_reference(
                         bindings.builtin_module_aliases.add(alias.asname or "builtins")
                     if alias.name == "operator":
                         bindings.operator_module_aliases.add(alias.asname or "operator")
+                    if alias.name == "importlib" or alias.name in origin_modules:
+                        bindings.reaches_module = True
                     if alias.name not in origin_modules:
                         continue
                     module_path = tuple(alias.name.split("."))
@@ -650,6 +656,10 @@ def _python_import_reference(
                 module = _import_module(node, path, root)
                 if module is None:
                     continue
+                if module in {"importlib", *origin_modules} or any(
+                    f"{module}.{alias.name}" in origin_modules for alias in node.names
+                ):
+                    bindings.reaches_module = True
                 for alias in node.names:
                     if alias.name == "getattr":
                         imported = alias.asname or "getattr"
