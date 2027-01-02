@@ -33,11 +33,8 @@ from tensor_grep.cli.ast_workflow_rules import (
     _suffix_for_language,
 )
 
-# NOTE: several names below are re-exported (used only via `ast_workflows.X` from
-# tests/other modules, not by any remaining code in this file) rather than
-# genuinely unused -- each is imported `as` itself so ruff's F401 recognizes the
-# re-export as intentional instead of flagging it for removal (removing it would
-# silently break every `ast_workflows._name` qualified test access).
+# The names below are re-exports: tests and other modules use them as `ast_workflows.X`.
+# Importing each `as` itself tells ruff (F401) that the re-export is intended.
 from tensor_grep.cli.ast_workflow_rules import (
     _ast_run_remediation_lines as _ast_run_remediation_lines,
 )

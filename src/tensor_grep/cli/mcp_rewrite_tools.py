@@ -741,10 +741,10 @@ def _execute_rewrite_json_command(
         stderr = completed.stderr or ""
         if applying and completed.returncode == 2:
             if refused := _UNPARSED_REFUSAL_LINE.search(stderr):
-                error = _rewrite_error(refused[1], code="invalid_input", retryable=False)
+                refusal = _rewrite_error(refused[1], code="invalid_input", retryable=False)
                 if primary_authorization is None:
-                    return error
-                return _restore_primary_rewrite_paths(error, primary_authorization)
+                    return refusal
+                return _restore_primary_rewrite_paths(refusal, primary_authorization)
         code, retryable = _classify_native_rewrite_failure(
             stderr,
             returncode=completed.returncode,
