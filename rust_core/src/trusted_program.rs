@@ -341,13 +341,12 @@ fn changes_in_ansi(_text: &str) -> bool {
     false
 }
 
-/// The outermost of the working folder, the current folder and the repository that holds `file`:
-/// every folder name below it belongs to what is being worked on. Empty when none holds it.
+/// The outermost of the working and current folder that holds `file`: every folder name below it
+/// belongs to what is being worked on. Empty when neither holds it.
 fn outermost_folder(file: &Path, working_dir: &Path) -> PathBuf {
     [
         std::path::absolute(working_dir).ok(),
         env::current_dir().ok(),
-        worktree_root(file).map(Path::to_path_buf),
     ]
     .into_iter()
     .flatten()
@@ -356,42 +355,49 @@ fn outermost_folder(file: &Path, working_dir: &Path) -> PathBuf {
     .unwrap_or_default()
 }
 
+fn outermost_repository(file: &Path) -> Option<&Path> {
+    file.ancestors()
+        .filter(|folder| folder.join(".git").exists() || folder.join(".jj").exists())
+        .last()
+}
+
 /// Characters a shell or an interpreter reads as its own.
 const CODE_CHARACTERS: &[char] = &[
     '$', '`', '"', '\'', ';', '&', '|', '<', '>', '(', ')', '\r', '\n',
 ];
 
 /// Why the edited file `inserted` must not go into the command split as `template`, or `None`.
-/// The name is judged below the outermost folder above; the command still receives the whole
-/// path, which therefore never starts like an option or a file of options.
+/// In a repository the name is judged below its outermost root: the folders above are the user's
+/// own. Elsewhere the whole path is. The command receives the whole path either way, which
+/// therefore never starts like an option or a file of options.
 pub fn inserted_name_refusal(
     template: &[String],
     program: &Path,
     inserted: &str,
     working_dir: &Path,
 ) -> Option<String> {
-    let folder = outermost_folder(Path::new(inserted), working_dir);
+    let file = Path::new(inserted);
+    let repository = outermost_repository(file);
+    let folder = repository.map_or_else(|| outermost_folder(file, working_dir), Path::to_path_buf);
     if let Some(reason) = batch_argument_refusal(program, inserted, &folder) {
         return Some(reason);
     }
-    // The whole path is what arrives, so its folder names count too.
-    if changes_in_ansi(inserted) {
+    let below = file.strip_prefix(&folder).ok().and_then(Path::to_str);
+    let below = below.unwrap_or(inserted);
+    let judged = repository.map_or(inserted, |_| below);
+    if changes_in_ansi(judged) {
         return Some(format!(
             "a Windows ANSI code page reads a character of the file name '{inserted}' as \
              punctuation or a space; rename it"
         ));
     }
-    let below = Path::new(inserted)
-        .strip_prefix(&folder)
-        .ok()
-        .and_then(Path::to_str);
-    // A folder name above it may hold a space, but nothing read as code.
-    let name = match inserted.contains(CODE_CHARACTERS) {
-        true => inserted,
-        false => below.unwrap_or(inserted),
+    // A folder unpacked below a folder named like an expansion may bring its own `.git`.
+    let refused = match repository {
+        Some(_) => ["$(", "${", "`"].iter().any(|mark| inserted.contains(mark)),
+        None => inserted.contains(CODE_CHARACTERS),
     };
-    let plain = !inserted.contains(CODE_CHARACTERS) && is_plain_name(name);
-    (needs_plain_name(template) && !plain).then(|| {
+    let name = if refused { inserted } else { below };
+    (needs_plain_name(template) && (refused || !is_plain_name(name))).then(|| {
         format!(
             "the file name '{name}' is not plain. Put $file before the tool's own options, as \
              in eslint $file --fix; not for interpreters such as python, node, sh, perl, php or \

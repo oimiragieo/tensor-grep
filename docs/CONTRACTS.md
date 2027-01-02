@@ -564,15 +564,18 @@ typed path as it is, a relative one read from the current folder. A bare name co
 activated environment, else from PATH under the rule above, and never from below the current folder
 or the target. On Windows the command runs with
 `NoDefaultCurrentDirectoryInExePath=1`, and `python -m MODULE` for a checking module other than
-`pytest`, wherever the `-m` stands, with `PYTHONSAFEPATH=1` on every system (Python 3.11 or newer reads it).
+`pytest`, wherever the `-m` stands, with `PYTHONSAFEPATH=1` on every system (Python 3.11 or newer reads it; not with `-E` or `-I`, which ignore it).
 A file name put in for `$file`/`{file}` can hold any characters only where the placeholder is a
 complete argument, not the program, with no option (`python -m` before a checking module aside),
 `eval`, or program that runs its arguments (PowerShell, `cmd`, `ssh`, `wsl`, make, `parallel`,
 `watch`, `just`) before it. Elsewhere only letters, digits and `_ . / -` (on Windows also `\` and
 `:`, and only ASCII) are accepted, and the command is reported as failed without running. The name
-is judged relative to the outermost of the working folder, the current folder and the repository
-root that holds the file; where only such a name is accepted, the full path must also hold none of
-``$ ` " ' ; & | < > ( )`` or a line break. The command receives the absolute path, so a name cannot
+is judged relative to the outermost repository root (`.git` or `.jj`) that holds the file, so the
+folders above it do not count; where only such a name is accepted, the full path must still hold no
+`$(`, `${` or backtick. Outside a repository the name is judged relative to the working or current
+folder, and the full path must hold none of ``$ ` " ' ; & | < > ( )`` or a line break there.
+Folder names inside the project count: `app/(group)/page.tsx` needs `$file` first
+(`eslint $file --fix`). The command receives the absolute path, so a name cannot
 start like an option. On Windows a name that is not plain stands in double quotes, and a name is
 refused when the system code page or 1252 reads one of its non-ASCII characters as punctuation or
 a space. A `.cmd`, `.bat` or `cmd.exe` command is not given a name holding any of `&|<>^%!;,=`,
