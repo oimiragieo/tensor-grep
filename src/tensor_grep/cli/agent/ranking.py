@@ -671,8 +671,13 @@ def _file_summaries(symbols: list[dict[str, Any]], ranked_files: list[str]) -> l
             "line": int(symbol["line"]),
         })
     for current_symbols in symbols_by_file.values():
-        current_symbols.sort(
-            key=lambda item: (int(item["line"]), str(item["kind"]), str(item["name"]))
+        current_symbols.sort(  # constants last, so a cut list keeps the functions and classes
+            key=lambda item: (
+                item["kind"] == "constant",
+                int(item["line"]),
+                str(item["kind"]),
+                str(item["name"]),
+            )
         )
 
     summaries: list[dict[str, Any]] = []

@@ -140,6 +140,10 @@ def _resolve_raw_import_entry(
             ),
             None,
         )
+        if resolved and resolved.endswith(".py"):  # Python loads `x/` before `x.py`
+            package = _repo_map.Path(resolved[:-3]) / "__init__.py"
+            if _repo_map._is_file_with_receipt(package):
+                resolved = str(package)
         provenance = list(candidate_info["provenance"])
         if (resolved is None and (level > 0 or candidate_info["paths"])) or (
             entry.get("names") and (level > 0 or candidate_info["paths"])

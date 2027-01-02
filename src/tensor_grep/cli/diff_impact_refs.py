@@ -242,9 +242,7 @@ def _getattr_call_reference(
     getattr_name = node.func.id if isinstance(node.func, ast.Name) else "getattr"
     if isinstance(node.args[0], ast.Name) and node.args[0].id in bindings.typed_module_aliases:
         return False, False
-    if not _bound_module_expr(node.args[0], bindings):
-        if isinstance(node.args[0], ast.Name):
-            return False, False
+    if not _bound_module_expr(node.args[0], bindings):  # not the changed module
         return None
     attribute_node = node.args[1]
     allow_fold = (

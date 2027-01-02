@@ -6,6 +6,8 @@ import posixpath
 from pathlib import Path
 from typing import Any
 
+from tensor_grep.cli.diff_impact_risk import apply_incomplete_evidence_floor
+
 
 def _normalize_impact_path(raw: str, root: Path) -> str:
     """Normalize an affected file/test path to canonical POSIX repo-relative form when inside root."""
@@ -64,6 +66,9 @@ def _empty_payload(
     }
     if partial:
         payload["error"] = error
+        payload["risk_tier"], payload["risk_reasons"], payload["blast_radius_score"] = (
+            apply_incomplete_evidence_floor("low", [], 0.0)
+        )
     return payload
 
 

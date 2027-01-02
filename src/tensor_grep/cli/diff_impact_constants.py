@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from tensor_grep.cli import repo_map
+from tensor_grep.cli.diff_impact_risk import blast_radius_score
 from tensor_grep.cli.repo_map_test_paths import _is_test_file
 from tensor_grep.core.lang_suffixes import JS_TS_SUFFIXES as _JS_TS_SUFFIXES
 
@@ -707,11 +708,7 @@ def resolve_constant_blast_radius(
                 tests.add(_normalize_rel_path(str(t), root))
             sub_scores.append(float(sub_radius.get("blast_radius_score", 0.0)))
 
-    if callers or len(affected_files) > (1 if origin_file else 0):
-        direct_score = min(1.0, round(0.1 * len(callers) + 0.05 * len(affected_files), 3))
-        score = max([direct_score, *sub_scores])
-    else:
-        score = 0.0
+    score = max([blast_radius_score(len(affected_files), len(callers)), *sub_scores])
 
     return {
         "callers": callers,

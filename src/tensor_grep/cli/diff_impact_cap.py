@@ -4,9 +4,54 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
-from tensor_grep.cli import repo_map
+from tensor_grep.cli import lang_registry, repo_map
+from tensor_grep.cli.diff_impact_risk import apply_incomplete_evidence_floor
+from tensor_grep.cli.repo_map_coverage_gaps import blocking_gaps
+from tensor_grep.cli.sql_query import _IMPORT_BEARING_SUFFIXES
+
+
+def radius_is_doubtful(radius: dict[str, Any]) -> bool:
+    """Whether one changed symbol's caller count may be short, or be another symbol's."""
+    callers = radius.get("callers")
+    return bool(
+        radius.get("no_match")
+        or radius.get("partial")
+        or radius.get("result_incomplete")
+        or not isinstance(callers, list)
+        or len(radius.get("definitions") or []) > 1
+        or blocking_gaps(radius.get("resolution_gaps") or [], answer_empty=not callers)
+    )
+
+
+def apply_evidence_floor(
+    payload: dict[str, Any],
+    risk_tier: str,
+    risk_reasons: list[str],
+    *,
+    doubt: bool,
+    resolved: bool,
+    referenced: bool,
+) -> tuple[str, list[str]]:
+    """At least `high` unless small counts can be believed; may raise the payload's score."""
+    # tg reads no symbols from these, so "no callers" says nothing about them.
+    read = {s for spec in lang_registry.LANGUAGE_REGISTRY.values() for s in spec.suffixes}
+    blind = _IMPORT_BEARING_SUFFIXES - read
+    if not (
+        doubt
+        or payload["partial"]
+        or payload["submodule_changed_files"]
+        or any(Path(f).suffix.lower() in blind for f in payload["changed_files"])
+        or (payload["changed_symbols"] and not resolved)
+        or (referenced and not payload["callers"])  # a use that no caller count shows
+    ):
+        return risk_tier, risk_reasons
+    risk_tier, risk_reasons, payload["blast_radius_score"] = apply_incomplete_evidence_floor(
+        risk_tier, risk_reasons, payload["blast_radius_score"]
+    )
+    return risk_tier, risk_reasons
 
 
 def risk_cap_evidence_status(changed_symbols: list[dict[str, Any]], lookup_complete: bool) -> str:
