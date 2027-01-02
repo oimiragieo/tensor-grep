@@ -333,10 +333,9 @@ pub(super) fn search_walk_roots_parallel(
                     // `incomplete_reason_class: "unreadable_path"` for a file it had read perfectly.
                     // Wrong in the direction that matters: it sends the reader to check permissions on
                     // an input that was fine, and hides that the OUTPUT is the thing that failed.
-                    if search_path_error_is_broken_pipe(&err)
-                        || worker.output_write_failed
-                        || is_native_search_open_failure(&err)
-                    {
+                    // A file that cannot be opened is one of these gaps. The search still returns
+                    // `Ok`, so the caller never retries it through ripgrep, which follows links.
+                    if search_path_error_is_broken_pipe(&err) || worker.output_write_failed {
                         should_quit.store(true, Ordering::Relaxed);
                         if let Ok(mut guard) = shared_error.lock() {
                             if guard.is_none() {
@@ -373,6 +372,100 @@ pub(super) fn search_walk_roots_parallel(
             .map_err(|_| anyhow!("failed to collect native search worker stats"))?,
     );
     sort_search_matches(&mut stats.matches);
+    Ok(stats)
+}
+
+/// Counts a file that could not be opened as a gap in the answer. Every other error is returned,
+/// and so is this one when the file is the only target named: there is no answer to keep.
+pub(super) fn skipped_open_failure(
+    config: &NativeSearchConfig,
+    named: bool,
+    error: anyhow::Error,
+) -> Result<usize> {
+    if !is_native_search_open_failure(&error) || (named && config.paths.len() == 1) {
+        return Err(error);
+    }
+    eprintln!("tg: {error}");
+    Ok(1)
+}
+
+pub(super) fn run_native_search_files_with_stream_state(
+    config: &NativeSearchConfig,
+    matcher: &RegexMatcher,
+    files: Vec<PathBuf>,
+    named_as_text: Option<NativeSearchConfig>,
+    emitted_stream_output: &mut bool,
+) -> Result<SearchStats> {
+    let mut stats = SearchStats::default();
+    let buffer_standard_context_output = !config.json
+        && !config.ndjson
+        && !config.collect_structured_matches
+        && !config.count
+        && !config.quiet
+        && (config.before_context > 0 || config.after_context > 0);
+
+    for file_path in files {
+        let config = named_file_config(config, named_as_text.as_ref(), &file_path);
+        let attempt: Result<FileSearchResult> = (|| {
+            Ok(if buffer_standard_context_output {
+                let buffer = Arc::new(Mutex::new(Vec::new()));
+                let mut buffered_config = config.clone();
+                buffered_config.output_target = NativeOutputTarget::Buffer(Arc::clone(&buffer));
+                let file_result = search_file_streaming_standard(
+                    &buffered_config,
+                    matcher,
+                    &file_path,
+                    !*emitted_stream_output,
+                )?;
+                if file_result.match_count > 0 {
+                    if *emitted_stream_output {
+                        config.output_target.write_all(b"--\n")?;
+                    }
+                    let bytes = buffer
+                        .lock()
+                        .map_err(|_| anyhow!("failed to read buffered native context output"))?
+                        .clone();
+                    if !bytes.is_empty() {
+                        config.output_target.write_all(&bytes)?;
+                    }
+                }
+                file_result
+            } else if config.json || config.collect_structured_matches {
+                search_file(config, matcher, &file_path)?
+            } else if config.ndjson {
+                search_file_streaming_ndjson(config, matcher, &file_path)?
+            } else if config.count {
+                search_file_count(config, matcher, &file_path)?
+            } else if config.quiet {
+                search_file(config, matcher, &file_path)?
+            } else {
+                search_file_streaming_standard(
+                    config,
+                    matcher,
+                    &file_path,
+                    !*emitted_stream_output,
+                )?
+            })
+        })();
+        let file_result = match attempt {
+            Ok(file_result) => file_result,
+            Err(err) => {
+                stats.walk_errors += skipped_open_failure(config, named_as_text.is_some(), err)?;
+                continue;
+            }
+        };
+
+        if record_single_source_search_result(
+            config,
+            &file_path,
+            file_result,
+            &mut stats,
+            emitted_stream_output,
+        )? {
+            break;
+        }
+    }
+
     Ok(stats)
 }
 
