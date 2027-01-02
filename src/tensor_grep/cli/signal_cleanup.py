@@ -128,6 +128,18 @@ def restoring(*, finish: bool = False) -> Iterator[None]:
             raise _interruption(_received)
 
 
+@contextlib.contextmanager
+def deferred() -> Iterator[None]:
+    """Let one file operation finish before a signal interrupts: between its system calls, a
+    rollback does not yet know what was done. A signal taken earlier is not raised again.
+    """
+    if _received is not None:
+        yield
+        return
+    with restoring(finish=True):
+        yield
+
+
 def end_hold() -> None:
     """Raise the interruption that ``hold`` kept back."""
     global _held
