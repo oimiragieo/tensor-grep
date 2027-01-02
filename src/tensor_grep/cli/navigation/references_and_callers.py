@@ -412,13 +412,16 @@ def build_symbol_refs_from_map(
             # its `use` line and field mentions are references too.
             if (
                 not current_calls
-                and all(row.get("ref_kind") == "type" for row in current_refs)
+                and all(
+                    row.get("ref_kind") == "type" or row.get("format_capture")
+                    for row in current_refs
+                )
                 and current_spec.provenance_when_missing == "regex-heuristic"
             ):
                 more_refs, current_calls = _references_and_calls_when_extractor_found_none(
                     current, symbol, repo_root, current_spec, calls_only=False
                 )
-                listed = {row["line"] for row in current_refs}
+                listed = {row["line"] for row in current_refs if not row.get("format_capture")}
                 current_refs = current_refs + [
                     row for row in more_refs if row["line"] not in listed
                 ]
@@ -515,6 +518,9 @@ def build_symbol_refs_from_map(
             # flag a fallback so the partial is not mis-reported as a clean lsp-only proof.
             fallback_used = True
 
+    # A `{name}` capture is a use of a constant; of anything else it is likely a local.
+    constant = any(current.get("kind") == "constant" for current in payload["definitions"])
+    references = [row for row in references if not row.pop("format_capture", False) or constant]
     references = _repo_map._dedupe_symbol_references(references)
     shared_macro_name = _is_macro_and_something_else(payload["definitions"])
     for reference in references:
