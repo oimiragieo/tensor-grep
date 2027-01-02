@@ -123,17 +123,18 @@ def _batch_file_paths(
     return batches
 
 
-# `--inspect entity` writes `sg: ...` lines on stderr. The name is matched up to the end of the
-# line, because a file name may itself hold ": language=" or a newline.
-_TRACE_START = re.compile(r"^sg: ", re.M)
-# Newer ast-grep names each skipped file with its reason; older ones only count them.
-_TRACED_FILE = re.compile(
-    r"entity\|file\|(.*?): (?:language=\w+|skipped=(\w+))\r?$\n?", re.M | re.S
+# `--inspect entity` writes `sg: ...` lines on stderr. Each must be whole on one line: a file name
+# with a line break then leaves a cut-off record or a last line that still ends like one.
+_TRACED_FILE = re.compile(r"sg: entity\|file\|(.*): (?:language=\w+|skipped=(\w+))")
+_FILE_COUNTS = re.compile(r"sg: summary\|file: scannedFileCount=(\d+),skippedFileCount=(\d+)")
+_PROJECT = re.compile(r"sg: summary\|project: isProject=(?:false|true,projectDir=.*)")
+# What ast-grep 0.40.5 and 0.42.1 write on stderr besides the trace in a search that ran.
+_AST_GREP_MESSAGE = re.compile(
+    r"ERROR: .*\(os error \d+\)|ERROR: File system loop found: .*"
+    r"|Warning: Pattern contains an ERROR node and may cause unexpected results\."
+    r"|Help: ast-grep parsed the pattern .*|See also: https://ast-grep\.github\.io/\S*|"
 )
-_FILE_COUNTS = re.compile(
-    r"summary\|file: scannedFileCount=(\d+),skippedFileCount=(\d+)\r?$\n?", re.M
-)
-_PROJECT = re.compile(r"summary\|project: isProject=(?:false|true,projectDir=[^\n]*?)\r?$\n?", re.M)
+_ENDS_LIKE_RECORD = re.compile(r": (?:language|skipped)=\w+$")
 
 
 @dataclass
@@ -153,35 +154,33 @@ class ScanReport:
 def _read_trace(stderr: str, report: ScanReport, *, failed: bool = False) -> str:
     """Add the trace in ``stderr`` to ``report``; return the rest of ``stderr``.
 
-    A file name can spell out trace lines, so a trace is used only if it holds together: known
-    lines only, one file summary, no name twice and counts that add up.
+    A file name can spell out trace lines, so a trace is used only if every line is explained:
+    a record of an existing file, one file summary, or a known message; and the counts add up.
     """
-    head, *chunks = _TRACE_START.split(stderr)
-    after: list[str] = []
+    rest: list[str] = []
     files: list[str] = []
     reasons: list[tuple[str, str]] = []
     summaries: list[tuple[int, int]] = []
     projects = 0
     trusted = True
-    for chunk in chunks:
-        record = _TRACED_FILE.match(chunk)
-        match = record or _FILE_COUNTS.match(chunk) or _PROJECT.match(chunk)
-        if match is None:
-            trusted = False
-            continue
-        after.append(chunk[match.end() :])
-        if record is not None:
+    for raw in stderr.split("\n"):  # not splitlines: a name may hold other separators
+        line = raw.removesuffix("\r")
+        if record := _TRACED_FILE.fullmatch(line):
             if record[2]:
                 reasons.append((record[1], record[2]))
             else:
                 files.append(record[1])
-            # A name holding a line break and other text is cut short, so the cut name is no file.
-            if after[-1].strip() and not os.path.isfile(record[1]):
-                trusted = False
-        elif match.re is _FILE_COUNTS:
-            summaries.append((int(match[1]), int(match[2])))
+            # A name that is not UTF-8 is printed with U+FFFD, so it cannot be looked up.
+            trusted = trusted and ("\ufffd" in record[1] or os.path.isfile(record[1]))
+        elif counts := _FILE_COUNTS.fullmatch(line):
+            summaries.append((int(counts[1]), int(counts[2])))
         else:
-            projects += 1
+            if _PROJECT.fullmatch(line):
+                projects += 1
+            else:
+                rest.append(raw)
+                trusted = trusted and bool(_AST_GREP_MESSAGE.fullmatch(line))
+            trusted = trusted and not _ENDS_LIKE_RECORD.search(line)
     named = files + [path for path, _ in reasons]
     if len(summaries) != 1 or projects > 1 or len(set(named)) != len(named):
         trusted = False
@@ -195,9 +194,10 @@ def _read_trace(stderr: str, report: ScanReport, *, failed: bool = False) -> str
         report.missing += scanned - len(named)
     else:
         report.unusable = True
-    # Text left over from an untrusted trace may be part of a file name, so it is not passed on
-    # as ast-grep's message; a failed run keeps it, because it may be the only error text.
-    return head + ("".join(after) if trusted or failed else "")
+    if trusted or failed:  # a failed run keeps its text: it may be the only error message
+        return "\n".join(rest)
+    # Only what came before the first trace line cannot be part of a file name.
+    return stderr.split("sg: ", 1)[0]
 
 
 def _is_ast_grep_sg_binary(binary: str) -> bool:

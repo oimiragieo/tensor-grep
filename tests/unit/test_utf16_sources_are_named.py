@@ -183,8 +183,8 @@ def test_an_ast_grep_without_inspect_still_searches(tmp_path, capsys, monkeypatc
 
 
 def test_file_names_cannot_write_terminal_controls(tmp_path, capsys, monkeypatch):
-    # Windows forbids ESC and newline in names; DEL and C1 are allowed everywhere.
-    control = "\x7f\x9b" if os.name == "nt" else "\x1b]0;x\x07\n\x1b[2J"
+    # Windows forbids ESC; DEL and C1 are allowed everywhere. Line breaks are tested below.
+    control = "\x7f\x9b" if os.name == "nt" else "\x1b]0;x\x07\x1b[2J"
     name = f"a{control}b.py"
     (tmp_path / name).write_bytes(_U16)
     _ast_grep(monkeypatch, [name], skipped=1)
@@ -307,7 +307,7 @@ def test_only_as_many_files_are_reopened_as_ast_grep_skipped(
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"listed": ["gone.py"], "skipped": 1}, "1 file(s) could not be checked (e.g. gone.py)"),
+        ({"listed": ["gone.py"], "skipped": 1}, "skipped files could not be checked"),
         ({"listed": ["a.py"], "skipped": 1}, "skipped 1 file(s) for a reason tg could not find"),
         ({"listed": ["a.py"], "unlisted": 2}, "scanned 2 file(s) that it did not name"),
         (
@@ -346,23 +346,50 @@ def test_a_named_file_of_another_kind_is_counted_but_not_missing(tmp_path, capsy
     assert not payload.get("result_incomplete")
 
 
-def test_a_file_name_may_contain_the_trace_separator(tmp_path, monkeypatch):
+def test_a_file_name_may_contain_the_trace_separator(monkeypatch):
     from tensor_grep.backends.ast_wrapper_backend import ScanReport, _read_trace
 
-    # Windows allows neither name, so say they exist.
-    monkeypatch.setattr(os.path, "isfile", lambda path: True)
+    monkeypatch.setattr(os.path, "isfile", lambda path: True)  # Windows forbids the name
+    messages = (
+        "ERROR: e/shut: Permission denied (os error 13)\n"
+        "ERROR: File system loop found: e/loop points to an ancestor e\n"
+        "Warning: Pattern contains an ERROR node and may cause unexpected results.\n"
+        "Help: ast-grep parsed the pattern but it matched nothing in this run.\n"
+        "See also: https://ast-grep.github.io/playground.html\n\n"
+    )
     report = ScanReport()
+
     rest = _read_trace(
-        "sg: entity|file|a: language=b.py: language=Python\n"
-        "warning: kept\n"
-        "sg: entity|file|two\nlines.py: language=Python\n"
-        "sg: summary|file: scannedFileCount=2,skippedFileCount=0\n",
+        "sg: summary|project: isProject=false\n"
+        "sg: entity|file|a: language=b.py: language=Python\r\n"
+        "sg: summary|file: scannedFileCount=1,skippedFileCount=0\n" + messages,
         report,
     )
 
-    assert report.files == ["a: language=b.py", "two\nlines.py"]
+    assert report.files == ["a: language=b.py"]
     assert (report.skipped, report.missing, report.unusable) == (0, 0, False)
-    assert rest == "warning: kept\n"
+    assert rest == messages
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    [
+        "z.py: language=Python",
+        "z.py: skipped=emptyFile",
+        "ERROR: x (os error 1): language=Python",
+        "sg: summary|project: isProject=true,projectDir=x: language=Python",
+        "some other text",
+        "sg: entity|file|fine.py",
+    ],
+)
+def test_any_unexplained_line_makes_the_trace_untrusted(tmp_path, capsys, monkeypatch, leftover):
+    _files(tmp_path, fine=b"x = 1\n")
+    counts = "sg: summary|file: scannedFileCount=1,skippedFileCount=0\n"
+    _ast_grep(
+        monkeypatch, [], trace=f"sg: entity|file|fine.py: language=Python\n{leftover}\n{counts}"
+    )
+
+    _assert_not_trusted(*_run(capsys, monkeypatch, tmp_path))
 
 
 def test_a_second_cause_is_appended(tmp_path):
@@ -523,6 +550,7 @@ _FORGED_NAMES = {
     "summary": "a: language=Python\nsg: summary|file: scannedFileCount=1,skippedFileCount=0\nz.py",
     "scanned": "a: language=Python\nsg: entity|file|ghost.py",
     "message": "a: language=Python\nERROR: forged-text\nz.py",
+    "cut": "a: language=Python\nz.py",  # the cut name `a` is a real, empty file
 }
 
 
@@ -536,6 +564,7 @@ def _assert_not_trusted(code: int, payload: dict) -> None:
 @pytest.mark.parametrize("forged", _FORGED_NAMES)
 def test_a_forged_trace_is_not_trusted(tmp_path, capsys, monkeypatch, forged):
     _files(tmp_path, u=_U16)
+    (tmp_path / "a").write_bytes(b"")
     _ast_grep(monkeypatch, [_FORGED_NAMES[forged], "u.py"], skipped=1)
 
     _assert_not_trusted(*_run(capsys, monkeypatch, tmp_path))
@@ -549,7 +578,11 @@ _REAL_LINUX = pytest.mark.skipif(os.name == "nt", reason="Windows forbids these 
 @pytest.mark.parametrize("forged", _FORGED_NAMES)
 def test_real_ast_grep_forged_file_name_is_not_trusted(tmp_path, capsys, monkeypatch, forged):
     _files(tmp_path, u=_U16)
-    (tmp_path / f"{_FORGED_NAMES[forged].removesuffix('.py')}.py").write_bytes(b"x = 1\n")
+    name = f"{_FORGED_NAMES[forged].removesuffix('.py')}.py"
+    (tmp_path / name).write_bytes(_U16 if forged == "cut" else b"x = 1\n")
+    if forged == "cut":
+        (tmp_path / "a").write_bytes(b"")
+        _files(tmp_path, found=b"hidden_fn\n")  # a match, so ast-grep exits 0
     monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
 
     _assert_not_trusted(*_run(capsys, monkeypatch, tmp_path, strictness="smart"))
@@ -558,7 +591,7 @@ def test_real_ast_grep_forged_file_name_is_not_trusted(tmp_path, capsys, monkeyp
 @_NO_AST_GREP
 @_REAL_LINUX
 def test_real_ast_grep_honest_odd_names_raise_no_warning(tmp_path, capsys, monkeypatch):
-    for name in ("with space", "a:b", "a: language=b", "two\nlines", "sg: x"):
+    for name in ("with space", "a:b", "a: language=b", "sg: x"):
         _files(tmp_path, **{name: b"x = 1\n"})
     _files(tmp_path, empty=b"")
     monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
@@ -567,3 +600,12 @@ def test_real_ast_grep_honest_odd_names_raise_no_warning(tmp_path, capsys, monke
 
     assert code == 1
     assert not payload.get("result_incomplete"), payload.get("incomplete_reason")
+
+
+@_NO_AST_GREP
+@_REAL_LINUX
+def test_real_ast_grep_any_name_with_a_line_break_is_reported(tmp_path, capsys, monkeypatch):
+    _files(tmp_path, **{"two\nlines": b"x = 1\n"})
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+
+    _assert_not_trusted(*_run(capsys, monkeypatch, tmp_path, strictness="smart"))
