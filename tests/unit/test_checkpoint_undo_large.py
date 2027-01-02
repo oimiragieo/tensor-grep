@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -143,6 +144,10 @@ def test_a_failed_undo_names_its_copies_and_a_retry_adds_none(
     second = CliRunner().invoke(app, command)
 
     [folder] = _saved_folders(root)
+    marker = folder.parent / ".gitignore"
+    marker.unlink()
+    assert CliRunner().invoke(app, command).exit_code == 1  # reuses the folder
+    assert marker.read_bytes() == b"*\n" and _saved_folders(root) == [folder]
     for result in (first, second):
         assert result.exit_code == 1 and str(folder) in result.output, result.output
 
@@ -172,6 +177,39 @@ def test_a_link_beside_a_file_named_like_its_copy(tmp_path: Path) -> None:
     assert (root / "a.txt.link").read_bytes() == b"saved"
     copies = {path.read_bytes() for path in Path(result.saved_folder).iterdir()}
     assert copies == {b"elsewhere", b"edited"}
+
+
+@pytest.mark.parametrize("other", ["a.link", "a.link/b.txt"], ids=["file", "folder"])
+@requires_checkpoint_creation
+def test_a_changed_link_beside_a_changed_path_named_like_its_copy(
+    tmp_path: Path, other: str
+) -> None:
+    root = tmp_path / "project"
+    (root / other).parent.mkdir(parents=True)
+    (root / other).write_bytes(b"saved")
+    for name in ("one", "two"):  # a link to nothing is not saved at all
+        (root / name).write_bytes(name.encode())
+    try:
+        (root / "a").symlink_to("one")
+    except OSError:
+        pytest.skip("symlink creation requires privilege on this platform")
+    # Only a Git checkpoint saves links.
+    for arguments in (["init", "-q"], ["-c", "core.symlinks=true", "add", "--", "."]):
+        subprocess.run(["git", *arguments], cwd=root, check=True, capture_output=True)
+    checkpoint_id = checkpoint_store.create_checkpoint(str(root)).checkpoint_id
+    (root / "a").unlink()
+    (root / "a").symlink_to("two")
+    (root / other).write_bytes(b"edited")
+
+    result = checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    assert os.readlink(root / "a") == "one"
+    assert (root / other).read_bytes() == b"saved"
+    folder = Path(result.saved_folder)
+    copies = {
+        p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()
+    }
+    assert copies == {other: b"edited", "a.1.link": b"two"}
 
 
 LONG = ["n" * 235, "é" * (235 if sys.platform == "win32" else 120)]
