@@ -108,7 +108,9 @@ def test_a_name_that_starts_with_a_symbol_reaches_a_batch_wrapper_as_a_path(
     results = _lint(repo, "lint {file}", file_name)
 
     assert results[0]["passed"], results
-    assert (tmp_path / "tools" / "got.txt").read_text(encoding="utf-8").strip() == f"./{file_name}"
+    assert (tmp_path / "tools" / "got.txt").read_text(encoding="utf-8").strip(
+        ' "\r\n'
+    ) == f"./{file_name}"
 
 
 def test_what_the_user_wrote_is_not_checked(

@@ -345,6 +345,14 @@ def load_apply_policy(
             "environment to opt in (the agent-safe edit loop does not require it)."
         )
 
+    # Before an apply changes anything, not after.
+    for key, command in (("lint_cmd", lint_cmd), ("test_cmd", test_cmd)):
+        if command is not None:
+            try:
+                _parse_policy_command(command)
+            except ValueError as exc:
+                raise _policy_validation_error({"field": key, "message": str(exc)}) from None
+
     on_failure = payload.get("on_failure")
     if not isinstance(on_failure, str) or on_failure not in _FAILURE_ACTIONS:
         raise _policy_validation_error({
@@ -480,9 +488,15 @@ def _file_placeholder_present(command: str) -> bool:
 
 _FILE_PLACEHOLDER = re.compile(r"\$file|\{file\}")
 # A file name made of these means the same inside code as outside it.
-_PLAIN_NAME = re.compile(r"[\w./\\:-]+" if os.name == "nt" else r"[\w./-]+")
+# ASCII on Windows, where a program may read its arguments in the ANSI code page.
+_PLAIN_NAME = re.compile(r"[\w./\\:-]+", re.ASCII) if os.name == "nt" else re.compile(r"[\w./-]+")
 # These run their arguments as commands or code; PowerShell and make go by prefix and suffix.
-_WRAPPERS = {"cmd", "ssh", "wsl", "parallel", "watch"}
+_WRAPPERS = {"cmd", "ssh", "wsl", "parallel", "watch", "just"}
+# Modules that read a file named after them; `python -m` is no option in front of these.
+_PYTHON = re.compile(r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?", re.IGNORECASE)
+_READING_MODULES = frozenset(
+    "py_compile compileall mypy ruff pytest flake8 pylint black isort pyright bandit".split()
+)
 
 
 def _fill_file_placeholders(argv: list[str], file_arg: str) -> list[str]:
@@ -490,8 +504,37 @@ def _fill_file_placeholders(argv: list[str], file_arg: str) -> list[str]:
     return [_FILE_PLACEHOLDER.sub(lambda _: file_arg, argument) for argument in argv]
 
 
+def _command_line(argv: list[str], inserted: str | None) -> str:
+    """``argv`` as one line. On Windows a name that is not plain always stands in quotes: some
+    programs expand or unquote a bare argument even when it has no space."""
+    if os.name != "nt":
+        return shlex.join(argv)
+    parts = []
+    for argument in argv:
+        if argument == inserted and not _PLAIN_NAME.fullmatch(argument):
+            # Backslashes before a quote, the closing one included, are doubled.
+            escaped = re.sub(r'(\\*)"', r'\1\1\\"', argument)
+            escaped = re.sub(r"(\\+)$", r"\1\1", escaped)
+            parts.append(f'"{escaped}"')
+        else:
+            parts.append(subprocess.list2cmdline([argument]))
+    return " ".join(parts)
+
+
+def _changes_in_ansi(name: str) -> bool:
+    """Whether the Windows ANSI code page turns part of ``name`` into a quote or a backslash."""
+    if os.name != "nt":
+        return False
+    ansi = name.encode("mbcs", "replace").decode("mbcs", "replace")
+    return any(ansi.count(mark) > name.count(mark) for mark in '"\\')
+
+
+def _base_name(argument: str) -> str:
+    return re.split(r"[\\/]", argument)[-1]
+
+
 def _runs_its_arguments(argument: str) -> bool:
-    program = re.split(r"[\\/]", argument)[-1].lower()
+    program = _base_name(argument).lower()
     program = re.sub(r"\.(exe|com|cmd|bat)$", "", program)
     return (
         program in _WRAPPERS
@@ -507,6 +550,14 @@ def _needs_plain_name(argv: list[str]) -> bool:
     ``eval`` and no program that runs its arguments.
     """
     options = ("-", "/") if os.name == "nt" else ("-",)
+    module_flag = 0
+    if (
+        argv[1:2] == ["-m"]
+        and len(argv) > 2
+        and argv[2] in _READING_MODULES
+        and _PYTHON.fullmatch(_base_name(argv[0]))
+    ):
+        module_flag = 1
     plain_only = False
     for index, argument in enumerate(argv):
         if _FILE_PLACEHOLDER.search(argument) and (
@@ -515,7 +566,7 @@ def _needs_plain_name(argv: list[str]) -> bool:
             return True
         plain_only = (
             plain_only
-            or argument.startswith(options)
+            or (argument.startswith(options) and not (module_flag and index == module_flag))
             or argument == "eval"
             or _runs_its_arguments(argument)
         )
@@ -585,7 +636,8 @@ def _policy_command_instances(
         target_path=target_path,
         working_root=working_root,
     )
-    if not edited_files:
+    # An apply that lists its files and changed none has nothing to check.
+    if not edited_files and _applied_files(rewrite_payload, target_path) != {}:
         return [], _command_result(
             passed=False,
             detail=f"{name} command uses a file placeholder but requires at least one edited file.",
@@ -598,8 +650,9 @@ def _policy_command_instances(
         return [], _command_result(
             passed=False, detail=f"{name} command could not be parsed: {exc}."
         )
-    join = subprocess.list2cmdline if os.name == "nt" else shlex.join
-    return [(file, join(_fill_file_placeholders(argv, file))) for file in edited_files], None
+    return [
+        (file, _command_line(_fill_file_placeholders(argv, file), file)) for file in edited_files
+    ], None
 
 
 def _search_path_without_cwd() -> str:
@@ -791,6 +844,13 @@ def _run_policy_command(
     resolved_path = Path(os.path.abspath(resolved_executable))
 
     refusal = shadow_executable_refusal(resolved_path, cwd)
+    if refusal is None and not os.path.isabs(argv[0]):
+        # A name, or a relative path, must not be answered from the current folder either.
+        here = Path.cwd()
+        if not program_filter(cwd)(str(resolved_path)) or (
+            here != Path.home() and _path_is_under(resolved_path.parent, here)
+        ):
+            refusal = f"refusing {resolved_path}, found in the current folder or the project."
     if refusal is not None:
         return _command_result(
             passed=False, detail=f"{name} command executable {argv[0]!r}: {refusal}"
@@ -799,15 +859,24 @@ def _run_policy_command(
         refusal = batch_argument_refusal(str(resolved_path), [("edited file name", inserted)])
         if refusal is not None:
             return _command_result(passed=False, detail=f"{name} command not run: {refusal}.")
+        if _changes_in_ansi(inserted):
+            return _command_result(
+                passed=False,
+                detail=(
+                    f"{name} command not run: in the Windows ANSI code page the file name "
+                    f"{inserted!r} holds a quote or a backslash; rename it."
+                ),
+            )
         if not _PLAIN_NAME.fullmatch(inserted) and _needs_plain_name(template):
             return _command_result(
                 passed=False,
                 detail=(
-                    f"{name} command not run: the file name {inserted!r} is not plain, and could "
-                    "be read as code or as an option here. Put $file before the options, all of "
-                    "them, as in eslint $file --fix. After eval, PowerShell, cmd, ssh, wsl, make, "
-                    "parallel or watch only plain names are accepted. python -m mypy $file takes "
-                    "plain names only; use mypy $file."
+                    f"{name} command not run: the file name {inserted!r} is not plain. Put $file "
+                    "before the tool's own options, as in eslint $file --fix; not for "
+                    "interpreters such as python, node, sh, perl, php or ruby, which would run "
+                    "the file. python -m mypy $file and a few other checking modules are accepted. "
+                    "After eval, PowerShell, cmd, ssh, wsl, make, just, parallel or watch only "
+                    "plain names are accepted."
                 ),
             )
     # SENTINEL RETIREMENT (2026-08-01 backlog campaign): no `--` separator is inserted here,
@@ -818,14 +887,19 @@ def _run_policy_command(
     # already closed above: argv[0] is resolved and refused if it shadows into the untrusted
     # repo. Do not "fix" this by adding a sentinel.
     argv = [str(resolved_path), *argv[1:]]
+    command_line: list[str] | str = argv
+    if os.name == "nt" and inserted is not None and not _PLAIN_NAME.fullmatch(inserted):
+        command_line = _command_line(argv, inserted)
 
     # The runner takes its cleanup slice, min(2s, budget / 5), out of the budget it is given;
     # add it back so the command still gets the whole configured timeout.
     try:
         completed = run_contained_command(
-            argv,
+            command_line,  # type: ignore[arg-type]  # Popen takes a Windows command line
             timeout=timeout + min(2.0, timeout / 4),
             cwd=str(cwd),
+            # A wrapper the command starts must not take its helpers from the project folder.
+            env={**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"},
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
     except subprocess.TimeoutExpired:
