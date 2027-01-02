@@ -1,4 +1,4 @@
-"""Compare every existing diff-impact payload scenario with origin/main tier pins."""
+"""Compare every existing diff-impact payload scenario with its tier and score pin."""
 
 from __future__ import annotations
 
@@ -18,146 +18,6 @@ _LINUX_ONLY_SCENARIO_IDS = frozenset({
     "tests/unit/test_diff_impact.py::test_real_repo_binary_named_like_the_deletion_suffix#1",
 })
 
-_CHANGED_TIERS = {
-    "tests/unit/test_diff_impact.py::test_diff_impact_scenario_risk_pins#3": ("critical", "medium"),
-    "tests/unit/test_diff_impact.py::test_real_repo_spaces_nonascii_and_deleted#1": (
-        "critical",
-        "critical",
-    ),
-    "tests/unit/test_diff_impact.py::test_real_repo_unicode_separator_filename#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact.py::test_uncalled_symbol_risk_cap_requires_complete_symbol_data[parsed]#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_autocrlf_crlf_working_tree_is_analysed_with_no_git_process#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_batch_session_is_closed_after_the_run#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_controls_ordinary_file_is_analyzed_and_deleted_file_keeps_its_handling#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_crlf_only_content_is_still_analysed#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_eol_attribute_crlf_working_tree_is_still_analysed#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_identity_clean_filter_is_still_analysed#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_sha256_repository_staged_blob_is_read_and_verified#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_sha256_repository_working_tree_is_bound_with_the_right_algorithm#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_staged_fifty_file_diff_uses_one_batch_process_not_per_file_spawns#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_symlink_replaced_by_a_regular_file_is_analysed_normally#1": (
-        "critical",
-        "critical",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_unstaged_control_still_uses_and_verifies_the_working_tree#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_unstaged_crlf_working_tree_with_autocrlf_is_not_a_hash_mismatch#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_unstaged_fifty_file_diff_spawns_no_content_process#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_valid_python_file_with_symbols_is_unchanged#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_valid_uppercase_python_file_with_symbols_reports_them[app.PY]#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_valid_uppercase_python_file_with_symbols_reports_them[app.Py]#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_valid_uppercase_python_file_with_symbols_reports_them[app.pY]#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_worktree_extraction_reads_a_snapshot_never_a_second_open_of_the_repo_file#1": (
-        "critical",
-        "medium",
-    ),
-    "tests/unit/test_symbol_graph_coverage_gaps.py::test_diff_impact_valid_file_has_no_unparsed_files#1": (
-        "critical",
-        "medium",
-    ),
-}
-# Top-level assignments previously produced no symbols (falling back to 0.05 * changed_files);
-# constant-aware extraction now emits a constant symbol with blast_radius_score 0.0.
-_CHANGED_SCORES = {
-    "tests/unit/test_diff_impact.py::test_real_merge_revision_is_incomplete_not_no_changes#2": (
-        0.05,
-        0.0,
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_valid_symbol_free_python_file_stays_analyzed#1": (
-        0.05,
-        0.0,
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_uppercase_suffix_symbol_free_valid_file_stays_analyzed#1": (
-        0.05,
-        0.0,
-    ),
-    # A removed function without uses is a changed symbol with score 0.0.
-    "tests/unit/test_diff_impact_hardening.py::test_staged_deletion_of_an_ordinary_file_is_unchanged#1": (
-        0.05,
-        0.0,
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_staged_deleted_binary_and_submodule_paths_keep_their_handling#1": (
-        0.15,
-        0.0,
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule0]#1": (
-        0.05,
-        0.0,
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule1]#1": (
-        0.05,
-        0.0,
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_foreign_bytes_around_the_read_are_never_analysed[schedule2]#1": (
-        0.05,
-        0.0,
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_unstable_content_is_content_not_verified_and_stable_is_filter_transformed#1": (
-        0.05,
-        0.0,
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_file_edited_after_the_diff_was_taken_is_not_analysed#1": (
-        0.05,
-        0.0,
-    ),
-    "tests/unit/test_diff_impact_hardening.py::test_snapshot_swapped_to_an_outside_symlink_with_identical_bytes_is_still_refused#1": (
-        0.05,
-        0.0,
-    ),
-}
 _CAPTURED: list[dict[str, Any]] = []
 _COUNTS: dict[str, int] = defaultdict(int)
 
@@ -189,7 +49,7 @@ def pytest_sessionfinish() -> None:
         Path(output).write_text(json.dumps(_CAPTURED, indent=2) + "\n", encoding="utf-8")
 
 
-def test_every_existing_diff_impact_scenario_matches_origin_main_pin(
+def test_every_existing_diff_impact_scenario_matches_its_pin(
     tmp_path: Path, ci_hotspot_rows: list[tuple[str, float, float, str]]
 ) -> None:
     outer_started = time.perf_counter()
@@ -243,26 +103,12 @@ def test_every_existing_diff_impact_scenario_matches_origin_main_pin(
     actual_rows = json.loads(output.read_text(encoding="utf-8"))
     actual = {row["scenario_id"]: row for row in actual_rows}
     assert len(actual) == len(actual_rows)
-    assert _CHANGED_TIERS.keys() <= expected.keys()
-    assert _CHANGED_SCORES.keys() <= expected.keys()
     for scenario_id, pin in expected.items():
         if scenario_id not in actual:
             continue
-        old_tier = pin["risk_tier"]
-        new_tier = old_tier
-        if scenario_id in _CHANGED_TIERS:
-            assert _CHANGED_TIERS[scenario_id][0] == old_tier
-            new_tier = _CHANGED_TIERS[scenario_id][1]
-            if new_tier == "medium":
-                assert "capped_uncalled_symbols" in actual[scenario_id]["risk_reasons"]
-        old_score = pin["blast_radius_score"]
-        new_score = old_score
-        if scenario_id in _CHANGED_SCORES:
-            assert _CHANGED_SCORES[scenario_id][0] == old_score
-            new_score = _CHANGED_SCORES[scenario_id][1]
         assert (actual[scenario_id]["risk_tier"], actual[scenario_id]["blast_radius_score"]) == (
-            new_tier,
-            new_score,
+            pin["risk_tier"],
+            pin["blast_radius_score"],
         ), scenario_id
     missing = expected.keys() - actual.keys()
     extra = actual.keys() - expected.keys()

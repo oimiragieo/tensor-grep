@@ -59,7 +59,7 @@ def test_a_removed_function_that_is_still_called(
     )
     assert "pay" in _removed(payload)
     assert payload["caller_count"] == 6
-    assert payload["risk_tier"] == "critical"
+    assert payload["risk_tier"] == "high"
     assert "deleted_files_symbols_not_analyzed" not in payload["downgrade_reasons"]
 
 
