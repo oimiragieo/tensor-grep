@@ -448,6 +448,8 @@ def run_contained_command(
             stderr=outputs[1],
         ) from None
     except BaseException as exc:
+        # Interrupted: stop the command now, not after a share of its whole time limit.
+        deadline = min(deadline, time.monotonic() + cleanup_slice)
         _outputs, cleanup_errors = _cleanup_command_after_error(
             process, containment, drains, deadline, decode_output=decode_output
         )

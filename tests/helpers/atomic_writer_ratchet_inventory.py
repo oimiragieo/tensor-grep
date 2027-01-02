@@ -98,6 +98,10 @@ _SANCTIONED_SITES: dict[tuple[str, str, str], str] = {
         "The file is created inside a `TemporaryDirectory(prefix='tg-text-')` opened in THIS SAME "
         "function: a private decoded copy for one search, deleted afterwards and never published."
     ),
+    ("signal_cleanup.py", "_handle", "os.write"): (
+        "Writes a fixed notice to fd 2 (stderr) from the signal handler, where a buffered "
+        "write can fail as reentrant. Not a caller-selected filesystem destination."
+    ),
     ("mcp_batch_worker.py", "_write", "os.write"): (
         "Writes bounded JSON protocol chunks to the already-open result pipe duplicated from "
         "stdout. `check_json_size` and `iter_json_bytes` enforce `MAX_WORKER_OUTPUT_BYTES`; "
@@ -379,6 +383,7 @@ _EXPECTED_HELPER_BACKED = {
 }
 
 _EXPECTED_SANCTIONED = {
+    ("signal_cleanup.py", "_handle", "os.write"),
     ("io/directory_publication.py", "publish_directory_no_replace", "os.rename"),
     ("io/confined.py", "_unlink_expected_file_at", "os.rename"),
     ("symbols_cache_io.py", "_try_cache_lock", "os.open"),
