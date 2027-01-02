@@ -484,9 +484,11 @@ def _rust_scan_expired() -> bool:
 
 
 def _rust_capture_pattern(*names: str) -> re.Pattern[str]:
-    """`{name}` or `{name:...}` in a format string; `{{name}}` is an escaped brace."""
-    joined = "|".join(re.escape(name) for name in sorted(names))
-    return re.compile(rf"(?<!\{{)(?:\{{\{{)*\{{(?:{joined})[:}}]")
+    """`{name}`, `{name:..}`, or `name$` as a width or precision; `{{..}}` is escaped braces."""
+    joined = "(?:" + "|".join(re.escape(name) for name in sorted(names)) + ")"
+    before = r"(?:(?<!\w)|(?<=[<>^+\-#.:]0))"  # `0MAX$` is the zero flag, then MAX
+    sized = rf"[^{{}}:\"]*:[^{{}}\"]*?{before}{joined}\$"
+    return re.compile(rf"(?<!\{{)(?:\{{\{{)*\{{(?:{joined}[:}}]|{sized})")
 
 
 def _rust_mark_token_tree(

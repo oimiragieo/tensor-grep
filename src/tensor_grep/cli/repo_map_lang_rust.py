@@ -1098,7 +1098,7 @@ def _rust_references_and_calls(
         if not visited % 64 and _rust_scan_expired():
             return [], []
         _walk(node)
-        if live and not in_attribute and node.type in {"string_literal", "raw_string_literal"}:
+        if (live or in_attribute) and node.type in {"string_literal", "raw_string_literal"}:
             text = _node_text(node)
             for found in capture.finditer(text):  # `{MAX}` names a constant
                 row_index = node.start_point[0] + text[: found.start()].count("\n")
