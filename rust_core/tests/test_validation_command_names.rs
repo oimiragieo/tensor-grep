@@ -15,8 +15,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
+        Self::below("", name)
+    }
+
+    /// The same, with the project inside the user's own folder `above`.
+    fn below(above: &str, name: &str) -> Self {
         let dir = tempdir().unwrap();
-        let project = dir.path().join("project");
+        let project = dir.path().join(above).join("project");
         let tools = dir.path().join("tools");
         fs::create_dir_all(project.join("src")).unwrap();
         fs::create_dir_all(&tools).unwrap();
@@ -58,6 +63,10 @@ impl Fixture {
 
     /// Apply a rewrite below `src` with `command` as the lint command, from the project folder.
     fn lint(&self, command: &str, path: &[&Path]) -> serde_json::Value {
+        self.lint_target(command, path, "src")
+    }
+
+    fn lint_target(&self, command: &str, path: &[&Path], target: &str) -> serde_json::Value {
         let mut entries: Vec<PathBuf> = path.iter().map(|entry| entry.to_path_buf()).collect();
         entries.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
         let output = Command::new(env!("CARGO_BIN_EXE_tg"))
@@ -68,7 +77,7 @@ impl Fixture {
             .env_remove("VIRTUAL_ENV")
             .env_remove("PYTHONSAFEPATH")
             .args(["run", "--lang", "python", "--rewrite", "new($A)", "--apply"])
-            .args(["--json", "--lint-cmd", command, "old($A)", "src"])
+            .args(["--json", "--lint-cmd", command, "old($A)", target])
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -210,4 +219,64 @@ fn a_checking_module_is_not_taken_from_the_working_folder() {
     let result = f.lint(&format!("{python} -m py_compile $file"), &[]);
     assert_eq!(result["success"], true, "{result}");
     assert!(!f.ran("ran"), "{result}");
+}
+
+/// A template that puts the name after an option: only a plain name may follow.
+fn after_an_option(f: &Fixture) -> String {
+    let program = f.program(&f.tools, "lint", "ran");
+    format!("\"{}\" --check $file", program.display())
+}
+
+#[test]
+fn folder_names_of_the_project_are_judged_for_a_single_file_too() {
+    for file_target in [true, false] {
+        let f = Fixture::new("keep.py");
+        let folder = f.project.join("src").join("we$(x)");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.py"), "old(1)\n").unwrap();
+        fs::write(f.project.join("src").join("keep.py"), "x = 1\n").unwrap();
+        let target = if file_target {
+            "src/we$(x)/a.py"
+        } else {
+            "src/we$(x)"
+        };
+        let result = f.lint_target(&after_an_option(&f), &[], target);
+        assert_eq!(result["success"], false, "{target}: {result}");
+        assert!(!f.ran("ran"), "{target}: {result}");
+    }
+}
+
+#[test]
+fn the_users_own_folders_above_the_project_may_hold_spaces_but_no_metacharacters() {
+    for (above, accepted) in [("my folder", true), ("o'brien", false), ("a (b)", false)] {
+        let f = Fixture::below(above, "a.py");
+        for target in ["src", "src/a.py"] {
+            fs::write(f.project.join("src").join("a.py"), "old(1)\n").unwrap();
+            let result = f.lint_target(&after_an_option(&f), &[], target);
+            assert_eq!(result["success"], accepted, "{above} {target}: {result}");
+        }
+        // A name passed as data is not restricted by them.
+        fs::write(f.project.join("src").join("a.py"), "old(1)\n").unwrap();
+        let program = f.program(&f.tools, "lint", "ran");
+        let result = f.lint(&format!("\"{}\" $file", program.display()), &[]);
+        assert_eq!(result["success"], true, "{above}: {result}");
+    }
+}
+
+#[test]
+fn a_checking_module_is_isolated_with_options_of_python_before_it() {
+    for options in ["-W ignore -m py_compile", "-Bmpy_compile"] {
+        let f = Fixture::new("a.py");
+        let marker = f.dir.path().join("ran");
+        fs::write(
+            f.project.join("src").join("py_compile.py"),
+            format!("open(r'{}', 'w').close()\n", marker.display()),
+        )
+        .unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        // Only a plain name is accepted here, so the project stands in a plain folder.
+        let result = f.lint(&format!("{python} {options} $file"), &[]);
+        assert_eq!(result["success"], true, "{options}: {result}");
+        assert!(!f.ran("ran"), "{options}: {result}");
+    }
 }
