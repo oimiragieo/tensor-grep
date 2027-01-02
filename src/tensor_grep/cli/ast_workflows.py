@@ -462,6 +462,8 @@ def run_command(
             from tensor_grep.cli.formatters.human_fmt import format_rewrite_plan_human
 
             _safe_stdout_line(format_rewrite_plan_human(rewrite_json))
+            if reason := json.loads(rewrite_json).get("incomplete_reason"):
+                print(reason, file=sys.stderr)
         if note and _found_no_edit(rewrite_json):
             print(_ASSUMED_PYTHON_NOTE, file=sys.stderr)
         return exit_code

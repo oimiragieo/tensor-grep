@@ -55,6 +55,18 @@ from tensor_grep.cli.mcp_rewrite_digest import (
 from tensor_grep.cli.mcp_rewrite_digest import (
     _stamp_plan_digest as _stamp_plan_digest,
 )
+from tensor_grep.cli.mcp_rewrite_payloads import (
+    _UNPARSED_REFUSAL,
+    _UNPARSED_REFUSAL_LINE,
+    _UNPARSED_WARNING,
+    _embedded_refusal,
+    _is_partial_plan,
+    _mark_unparsed,
+    _stamp_unparsed,
+)
+from tensor_grep.cli.mcp_rewrite_payloads import (
+    _normalize_apply_result_payload as _normalize_apply_result_payload,
+)
 from tensor_grep.cli.process_containment import ContainmentUnsupportedError
 from tensor_grep.cli.runtime_paths import batch_override_error
 from tensor_grep.io.confined import read_confined
@@ -456,6 +468,7 @@ def _normalize_rewrite_json_payload(payload: object) -> str:
     normalized = dict(payload)
     for key, value in _rewrite_envelope().items():
         normalized.setdefault(key, value)
+    _stamp_unparsed(normalized)
     return json.dumps(normalized, indent=2)
 
 
@@ -722,8 +735,16 @@ def _execute_rewrite_json_command(
         _log_tool_exception("rewrite_subprocess_utf8", exc)
         return unusable("Rewrite command produced invalid UTF-8 JSON output.")
 
-    if completed.returncode != 0:
+    # Exit 2 with a plan that names what it left out is a preview, not a failure.
+    partial = completed.returncode == 2 and not applying and _is_partial_plan(completed.stdout)
+    if completed.returncode != 0 and not partial:
         stderr = completed.stderr or ""
+        if applying and completed.returncode == 2:
+            if refused := _UNPARSED_REFUSAL_LINE.search(stderr):
+                error = _rewrite_error(refused[1], code="invalid_input", retryable=False)
+                if primary_authorization is None:
+                    return error
+                return _restore_primary_rewrite_paths(error, primary_authorization)
         code, retryable = _classify_native_rewrite_failure(
             stderr,
             returncode=completed.returncode,
@@ -791,6 +812,8 @@ def _execute_embedded_rewrite_json(
         # audit A2: classify the embedded engine exception so callers can tell a
         # malformed pattern (not retryable) from an IO/internal failure (retryable).
         _log_tool_exception("embedded_rewrite_execution", exc)
+        if mode == "apply" and (refused := _embedded_refusal(exc)):
+            return _rewrite_error(refused, code="invalid_input", retryable=False)
         code, retryable = _classify_native_rewrite_failure(exc, returncode=1)
         message = f"Embedded rewrite {mode} failed: {_safe_exception_class_name(exc)}"
         if mode == "apply":
@@ -807,49 +830,6 @@ def _execute_embedded_rewrite_json(
         if mode == "apply":
             return _started_apply_error(message, code="invalid_output")
         return _rewrite_error(message, code="invalid_output")
-
-
-def _normalize_apply_result_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """M12: inject applied_edits and normalize checkpoint timestamp/id format.
-
-    The native Rust engine stores created_at as a Unix epoch seconds string and
-    checkpoint_id as ckpt-{epoch}-{hex}, while the Python checkpoint_store uses
-    ISO-8601 for created_at and ckpt-{datetime}-{hex}.  Normalize the native format
-    here so all tg_rewrite_apply callers see a consistent envelope regardless of
-    which code-path created the checkpoint.
-    """
-    from datetime import UTC, datetime
-
-    # M12 part 1: inject top-level applied_edits count.
-    if "applied_edits" not in payload:
-        edits = payload.get("edits")
-        if isinstance(edits, list):
-            payload["applied_edits"] = len(edits)
-        else:
-            total = payload.get("total_edits")
-            if isinstance(total, int) and not isinstance(total, bool):
-                payload["applied_edits"] = total
-            else:
-                plan = payload.get("plan")
-                plan_edits = plan.get("edits") if isinstance(plan, dict) else None
-                payload["applied_edits"] = len(plan_edits) if isinstance(plan_edits, list) else 0
-
-    # M12 part 2: normalize checkpoint created_at to ISO-8601 while preserving
-    # checkpoint_id verbatim so callers can pass it back to rollback/undo.
-    ckpt = payload.get("checkpoint")
-    if isinstance(ckpt, dict):
-        created_at = ckpt.get("created_at")
-        # Detect epoch string: all digits, 8-12 chars (covers seconds since 1970 for years
-        # 2001-2286).
-        if (
-            isinstance(created_at, str)
-            and created_at.strip().isdigit()
-            and 8 <= len(created_at.strip()) <= 12
-        ):
-            epoch_s = int(created_at.strip())
-            ckpt["created_at"] = datetime.fromtimestamp(epoch_s, tz=UTC).isoformat()
-
-    return payload
 
 
 def _produce_rewrite_plan_json(
@@ -936,7 +916,7 @@ def execute_rewrite_plan_json(
         # audit A1: stamp a stable plan_digest so callers can pin this preview and pass
         # it back to tg_rewrite_apply as expected_plan_digest for an apply-iff-unchanged
         # edit loop.
-        return _stamp_plan_digest(rewrite_json), 0
+        return _stamp_plan_digest(rewrite_json), 2 if rewrite_payload.get("unparsed_files") else 0
     except Exception as exc:
         _log_tool_exception("execute_rewrite_plan_json", exc)
         return (
@@ -1414,7 +1394,9 @@ def execute_rewrite_apply_json(
     if checkpoint_payload is not None:
         rewrite_payload["checkpoint"] = checkpoint_payload
     if rewrite_payload.get("error"):
-        if rolls_back:
+        # A refused apply wrote nothing, so there is nothing to undo.
+        message = str(rewrite_payload["error"].get("message", ""))
+        if rolls_back and not message.startswith(_UNPARSED_REFUSAL):
             roll_back_failed_apply(rewrite_payload, checkpoint_payload, path, earlier_checkpoints)
         return json.dumps(rewrite_payload, indent=2), 1
     # M12: normalize applied_edits and checkpoint timestamp/id before returning.
@@ -1468,7 +1450,8 @@ def _execute_rewrite_diff_command(
             retryable=True,
         )
 
-    if completed.returncode != 0:
+    warning = _UNPARSED_WARNING.search(completed.stderr or "")
+    if completed.returncode != 0 and not (completed.returncode == 2 and warning):
         stderr = completed.stderr or ""
         code, retryable = _classify_native_rewrite_failure(
             stderr,
@@ -1488,11 +1471,15 @@ def _execute_rewrite_diff_command(
     if primary_authorization is not None:
         diff_preview = _restore_primary_diff_paths(diff_preview, primary_authorization)
     payload = _rewrite_envelope()
-    if not diff_preview.strip():
+    if diff_preview.strip():
+        payload["diff"] = diff_preview
+    else:
         # M11: zero matches is a valid result — return normal shape, not an error.
         payload["diff"] = ""
         payload["total_edits"] = 0
-        return json.dumps(payload, indent=2)
-
-    payload["diff"] = diff_preview
-    return json.dumps(payload, indent=2)
+    if warning:
+        _mark_unparsed(payload, warning[1])
+    result = json.dumps(payload, indent=2)
+    if warning and primary_authorization is not None:
+        return _restore_primary_rewrite_paths(result, primary_authorization)
+    return result
