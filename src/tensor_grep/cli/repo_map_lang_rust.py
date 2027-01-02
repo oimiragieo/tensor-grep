@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from tensor_grep.cli import lang_registry
 from tensor_grep.cli.repo_map_cache import _mtime_aware_cache as _mtime_aware_cache
 from tensor_grep.cli.repo_map_rust_modules import (
+    _RUST_EXPRESSION_ATTRIBUTES,
     _remembered,
     _rust_binds_name,
     _rust_capture_pattern,
@@ -1123,7 +1124,8 @@ def _rust_references_and_calls(
         elif node.type == "attribute" and children:
             # `#[test_case(f(1) => 2)]` and rstest's `#[case(f(1))]` take expressions.
             segments = _node_text(children[0]).split("::")
-            lives = [segments[-1] == "test_case" or segments[0] == "case"] * len(children)
+            expression = segments[-1] in _RUST_EXPRESSION_ATTRIBUTES | {"test_case"}
+            lives = [expression or segments[0] == "case"] * len(children)
             in_attribute = True
         else:
             live = node.type in {"macro_invocation", "macro_rule"}
