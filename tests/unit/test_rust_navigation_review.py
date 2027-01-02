@@ -181,6 +181,17 @@ def test_changed_rust_constant_counts_its_users(tmp_path, keyword):
     assert payload["risk_tier"] == "high"  # 13 files: `high` from 10, `critical` from 25
 
 
+def test_diff_impact_counts_a_constant_used_only_in_a_format_string(tmp_path):
+    files = {
+        "src/lib.rs": "pub const LIMIT: usize = 1;\n",
+        "src/user.rs": 'pub fn show() {\n    println!("{LIMIT}");\n}\n',
+    }
+
+    payload = _diff_after(tmp_path, files, "= 1", "= 2")
+
+    assert [caller["file"].replace("\\", "/") for caller in payload["callers"]] == ["src/user.rs"]
+
+
 def test_changed_module_is_not_a_changed_symbol(tmp_path):
     files = {"lib.rs": "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = 1; }\n}\n"}
 
