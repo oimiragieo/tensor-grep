@@ -308,7 +308,9 @@ def _sanitize_policy_validation_details(details: object) -> list[dict[str, str]]
         safe_field = field if field in _ALLOWED_POLICY_FIELDS else "policy"
         raw_msg = str(item.get("message", ""))
 
-        if "is required" in raw_msg:
+        if raw_msg.startswith("cannot be split into arguments: "):
+            safe_msg = f"{safe_field} {raw_msg}"  # the parser's fixed texts: no path, no value
+        elif "is required" in raw_msg:
             safe_msg = f"{safe_field} is required"
         elif "must be a boolean" in raw_msg:
             safe_msg = f"{safe_field} must be a boolean"

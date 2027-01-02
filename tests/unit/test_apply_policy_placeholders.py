@@ -21,8 +21,28 @@ from tensor_grep.cli.apply_policy import evaluate_apply_policy, load_apply_polic
 _PLAIN_NAME_ROW = "src/a_b-1.py"
 # Accepted by _DATA_TEMPLATES only; _CODE_TEMPLATES refuse it.
 _OTHER_NAME_ROW = "a b (1).py"
-# Windows: refused by every template, as the ANSI code page turns the character into `"` or `\\`.
-_ANSI_NAME_ROWS = ["a\uff02b.py", "a\u02bab.py", "a\uff3cb.py"]
+# Windows: refused by every template. The system code page or 1252 turns the character into an
+# ASCII character that is not a letter, a digit or `?` (quote, backslash, space, `*`, `-`, ...).
+_ANSI_NAME_ROWS = [
+    "a\uff02b.py",
+    "a\u02bab.py",
+    "a\uff3cb.py",
+    "a\u3000b.py",
+    "a\u2003b.py",
+    "a\uff0ab.py",
+    "a\uff0db.py",
+]
+# Windows: not plain, and accepted by _DATA_TEMPLATES (e acute, CJK, A macron, Zhe, en dash,
+# curly quotes). A relative name starting with one of them is passed as ./name.
+_LETTER_NAME_ROWS = [
+    "\u00e9.py",
+    "\u65e5\u672c.py",
+    "\u0100.py",
+    "\u0416.py",
+    "a\u2013b.py",
+    "a\u201cb\u201d.py",
+    "a\u2018b\u2019.py",
+]
 
 _CODE_TEMPLATES = [
     'sh -c "cat $file"',
@@ -216,7 +236,9 @@ def test_a_name_that_starts_with_a_symbol_is_passed_as_a_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     names = ["@x.py", "@scope/x.py", "-x.py", "+x.py", "~x.py", "=x.py", "(g)/x.py"]
-    unchanged = ["plain.py", "_x.py", ".x.py", "\u00e9.py", "a/@x.py"]
+    unchanged = ["plain.py", "_x.py", ".x.py", "a/@x.py"]
+    # Windows: only an ASCII start counts as a word.
+    (names if os.name == "nt" else unchanged).append("\u00e9.py")
     for name in names + unchanged:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text("x\n", encoding="utf-8")
@@ -308,7 +330,7 @@ def test_web_project_names_keep_working(
     assert name in _last_argument(started[0], anywhere=True)
 
 
-@pytest.mark.parametrize("name", ["\u00e9.py", "\u65e5.py"])
+@pytest.mark.parametrize("name", _LETTER_NAME_ROWS)
 def test_letters_outside_ascii_keep_working(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
