@@ -582,7 +582,9 @@ def write_private_bytes_atomic(
 
     from tensor_grep.io import winsec
 
-    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    from tensor_grep.io.confined import sibling_name
+
+    tmp = path.with_name(sibling_name(path.name, f".{uuid4().hex}.tmp"))
     fd: int | None = None
     try:
         fd = open_temporary(tmp, restrict_to_sid=restrict_to_sid)

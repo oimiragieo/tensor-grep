@@ -6,6 +6,7 @@ Split out of ``checkpoint_store.py`` (file-size ratchet), mirroring ``checkpoint
 from __future__ import annotations
 
 import hashlib
+import itertools
 import math
 import os
 import stat
@@ -19,7 +20,7 @@ from typing import Any
 from uuid import uuid4
 
 from tensor_grep.cli.checkpoint_retention import _created_at_sort_key
-from tensor_grep.io.confined import read_confined
+from tensor_grep.io.confined import read_confined, sibling_name
 
 _JUNCTION = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
 
@@ -185,6 +186,23 @@ def _keep(root: Path, base: Path, needed: list[tuple[str, bytes]]) -> Path:
     return new
 
 
+def _with_parents(rel: str) -> tuple[PurePosixPath, ...]:
+    path = PurePosixPath(rel)
+    return (path, *path.parents)
+
+
+def _link_copy_name(rel: str, taken: set[str]) -> str:
+    """``rel`` + ``.link``, or a numbered form where a file or folder of the project has that."""
+    head, slash, name = rel.rpartition("/")
+    for number in itertools.count():
+        suffix = f".{number}.link" if number else ".link"
+        copy = f"{head}{slash}{sibling_name(name, suffix, prefix='')}"
+        if copy.casefold() not in taken:
+            break
+    taken.add(copy.casefold())
+    return copy
+
+
 def save_current(
     root: Path,
     storage: Path,
@@ -199,6 +217,8 @@ def save_current(
     saved = SavedCopies(digests={})
     assert saved.digests is not None
     needed: list[tuple[str, bytes]] = []
+    doomed = list(doomed)
+    taken = {str(name).casefold() for rel, *_ in doomed for name in _with_parents(rel)}
     for rel, path, snapshot in doomed:
         try:
             info = path.lstat()
@@ -216,7 +236,7 @@ def save_current(
             kept = os.fsencode(os.readlink(snapshot)) if link else snapshot.read_bytes()
             if kept == content:
                 continue
-        needed.append((f"{rel}.link" if link else rel, content))
+        needed.append((_link_copy_name(rel, taken) if link else rel, content))
         saved.files.append(rel)
     if needed:
         saved.folder = _keep(root, storage / "saved", needed)

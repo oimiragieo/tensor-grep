@@ -26,6 +26,7 @@ from tensor_grep.io.confined import (
     pin_confined_directory,
     read_confined,
     rmdir_confined,
+    sibling_name,
     unlink_confined,
     validate_confined_parent_prefix,
 )
@@ -345,7 +346,7 @@ def save_unrestored(root: Path, failures: list[Path], *entries: Sequence[tuple[A
             continue
         note = f" The content of {path} could not be saved."
         for folder in (path.parent, root):
-            copy = folder / f"{path.name}.tg-saved-{uuid4().hex[:8]}"
+            copy = folder / sibling_name(path.name, f".tg-saved-{uuid4().hex[:8]}", prefix="")
             try:
                 _write_for_this_user(root, copy, content)
             except (OSError, ValueError):
@@ -546,7 +547,7 @@ def publish_restored_symlink(
                 on_publication()
             return
 
-        temp_name = f".{path.name}.{uuid4().hex}.tmp"
+        temp_name = sibling_name(path.name, f".{uuid4().hex}.tmp")
         temp_path = path.parent / temp_name
         temp_identity: tuple[int, int] | None = None
         published = False

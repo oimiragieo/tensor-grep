@@ -30,6 +30,17 @@ def _read_limited_stream(stream: BinaryIO, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def sibling_name(name: str, suffix: str, prefix: str = ".") -> str:
+    """``prefix + name + suffix``, with ``name`` cut so that a long one still fits in a folder."""
+    # The limit is 255 UTF-16 units on Windows and 255 bytes elsewhere.
+    windows = os.name == "nt"
+    while name and len(
+        name.encode("utf-16-le", "surrogatepass") if windows else os.fsencode(name)
+    ) > (255 - len(prefix) - len(suffix)) * (2 if windows else 1):
+        name = name[:-1]
+    return f"{prefix}{name}{suffix}"
+
+
 def _file_identity(path: Path) -> tuple[int, int, int, int]:
     info = path.lstat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
@@ -54,7 +65,7 @@ def _publish_windows(
         rename_open,
     )
 
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    temporary = path.with_name(sibling_name(path.name, f".{uuid4().hex}.tmp"))
     if before_create is not None:
         before_create()
     descriptor = open_temporary(temporary)
@@ -693,7 +704,7 @@ def publish_confined(
                 running_program,
             )
         else:
-            temporary = f".{path.name}.{uuid4().hex}.tmp"
+            temporary = sibling_name(path.name, f".{uuid4().hex}.tmp")
             descriptor = None
             try:
                 if before_create is not None:
@@ -773,7 +784,7 @@ def _unlink_expected_file_at(
     allow_reparse: bool = False,
 ) -> None:
     # POSIX has no unlink-by-handle; quarantine still ends in a name-based unlink.
-    quarantine = f".{name}.{uuid4().hex}.undo"
+    quarantine = sibling_name(name, f".{uuid4().hex}.undo")
     os.rename(name, quarantine, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
     descriptor = None
     try:
