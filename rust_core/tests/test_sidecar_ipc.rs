@@ -1138,7 +1138,7 @@ fn test_passthrough_exempts_mcp_server_launch_from_timeout() {
 
     // Sleep comfortably past the configured 300ms deadline. If the daemon exemption were NOT
     // honored, execute_python_passthrough_command_inner would already have killed the wedged
-    // child at ~300ms via wait_for_passthrough_or_kill, and `tg mcp` itself would already have
+    // child at ~300ms via wait_for_process_or_kill, and `tg mcp` itself would already have
     // exited with a timeout error (handle_python_passthrough calls exit_with_sidecar_error on
     // any Err) well before this point.
     thread::sleep(Duration::from_millis(1500));

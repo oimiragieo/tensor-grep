@@ -97,6 +97,8 @@ mod search_file_open;
 pub mod structural_index;
 pub mod trusted_program;
 mod typed_stdin;
+#[cfg(unix)]
+mod unix_signal_forward;
 pub mod win_job;
 
 use crate::backend_ast::{collect_source_files, resolve_language, AstBackend};

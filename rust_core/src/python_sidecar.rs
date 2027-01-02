@@ -163,13 +163,9 @@ fn execute_python_passthrough_command_inner(
         .stderr(Stdio::inherit());
 
     // audit H5 : place the child in its own process group on Unix so
-    // terminate_passthrough_process's killpg(child.id(), SIGKILL) actually signals the whole
-    // subtree on timeout. WITHOUT this, the child inherits tg's PGID, no process group with
-    // id == child.id() exists, killpg returns ESRCH (swallowed, and the POSIX branch has no
-    // child.kill() fallback), the wedged child is never signaled, and terminate's own
-    // child.wait() blocks forever -- i.e. the hang would just move from the old bare wait to
-    // the new one on Linux/macOS. The setpgid closure is byte-identical to invoke_sidecar's
-    // audit-I8 block above; only the `if !is_daemon_launch` gate differs.
+    // terminate_python_process's killpg(child.id(), SIGKILL) reaches the whole subtree on
+    // timeout; without it killpg returns ESRCH and the wedged child is never signaled. The
+    // terminal's Ctrl-C does not reach that group, so the bounded wait forwards it.
     //
     // The gate is deliberate, not incidental: only the bounded path is ever killpg'd, so only
     // it needs its own group. The exempt launches (mcp / session serve / lsp / interactive or
@@ -179,9 +175,7 @@ fn execute_python_passthrough_command_inner(
     // group that reads the controlling terminal would take SIGTTIN and stop. The bounded
     // commands that reach here do not read a TTY stdin (analysis commands take args; the only
     // stdin-piping caller, `run`, uses Stdio::piped(), which is not a TTY), so this is
-    // SIGTTIN-safe by construction. The `#[cfg(unix)] unsafe { child.pre_exec(...) }` wrapper
-    // is byte-identical to invoke_sidecar's audit-I8 block above; only the inner
-    // `if !is_daemon_launch` guard is added.
+    // SIGTTIN-safe by construction.
     #[cfg(unix)]
     unsafe {
         if !is_daemon_launch {
@@ -237,7 +231,7 @@ fn execute_python_passthrough_command_inner(
     }
 
     let timeout = resolve_passthrough_timeout();
-    let wait_outcome = wait_for_passthrough_or_kill(&mut child, timeout)?;
+    let wait_outcome = wait_for_process_or_kill(&mut child, timeout, "passthrough")?;
 
     if matches!(wait_outcome, SidecarWaitOutcome::TimedOut) {
         return Err(SidecarError {
@@ -399,7 +393,7 @@ pub fn execute_python_passthrough_command_captured(
 
     let stdout_reader = read_all_thread(stdout);
     let stderr_reader = read_all_thread(stderr);
-    let wait_outcome = wait_for_passthrough_or_kill(&mut child, passthrough_timeout)?;
+    let wait_outcome = wait_for_process_or_kill(&mut child, passthrough_timeout, "passthrough")?;
     #[cfg(windows)]
     drop(job_handle);
     #[cfg(not(windows))]
@@ -484,7 +478,7 @@ pub fn invoke_sidecar(request: SidecarRequest) -> Result<SidecarCommandResult, S
     }
 
     // audit I8: place the sidecar child in its own process group on Unix so
-    // that terminate_sidecar_process can kill descendants via killpg.
+    // that terminate_python_process can kill descendants via killpg.
     #[cfg(unix)]
     unsafe {
         child.pre_exec(|| {
@@ -531,7 +525,7 @@ pub fn invoke_sidecar(request: SidecarRequest) -> Result<SidecarCommandResult, S
     let stdout_reader = read_all_thread(stdout);
     let stderr_reader = read_all_thread(stderr);
 
-    let wait_outcome = wait_for_sidecar_or_kill(&mut child, sidecar_timeout)?;
+    let wait_outcome = wait_for_process_or_kill(&mut child, sidecar_timeout, "sidecar")?;
     #[cfg(windows)]
     drop(job_handle);
     #[cfg(not(windows))]
@@ -622,25 +616,25 @@ pub fn invoke_sidecar(request: SidecarRequest) -> Result<SidecarCommandResult, S
     })
 }
 
-fn wait_for_sidecar_or_kill(
-    child: &mut Child,
-    timeout: Duration,
-) -> Result<SidecarWaitOutcome, SidecarError> {
-    wait_for_process_or_kill(child, timeout, "sidecar", terminate_sidecar_process)
-}
-
-fn wait_for_passthrough_or_kill(
-    child: &mut Child,
-    timeout: Duration,
-) -> Result<SidecarWaitOutcome, SidecarError> {
-    wait_for_process_or_kill(child, timeout, "passthrough", terminate_passthrough_process)
-}
-
 fn wait_for_process_or_kill(
     child: &mut Child,
     timeout: Duration,
     process_name: &str,
-    terminate: fn(&mut Child) -> Result<(), SidecarError>,
+) -> Result<SidecarWaitOutcome, SidecarError> {
+    #[cfg(unix)]
+    let forward = crate::unix_signal_forward::SignalForward::to_group(child.id() as libc::pid_t);
+    let outcome = poll_process_or_kill(child, timeout, process_name);
+    #[cfg(unix)]
+    if let Some(forward) = forward {
+        forward.finish();
+    }
+    outcome
+}
+
+fn poll_process_or_kill(
+    child: &mut Child,
+    timeout: Duration,
+    process_name: &str,
 ) -> Result<SidecarWaitOutcome, SidecarError> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -648,7 +642,7 @@ fn wait_for_process_or_kill(
             Ok(Some(status)) => return Ok(SidecarWaitOutcome::Exited(status)),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    terminate(child)?;
+                    terminate_python_process(child, process_name)?;
                     return Ok(SidecarWaitOutcome::TimedOut);
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -664,17 +658,8 @@ fn wait_for_process_or_kill(
     }
 }
 
-// audit I8: use a tree-kill to ensure the entire descendant process group is
-// reaped on timeout, matching the strategy already used by
-// terminate_passthrough_process.  The sidecar may spawn sub-processes (e.g.
+// audit I8: kill the whole process group on timeout: the child may have started others (e.g.
 // GPU workers) that would otherwise become orphans.
-fn terminate_sidecar_process(child: &mut Child) -> Result<(), SidecarError> {
-    terminate_python_process(child, "sidecar")
-}
-
-fn terminate_passthrough_process(child: &mut Child) -> Result<(), SidecarError> {
-    terminate_python_process(child, "passthrough")
-}
 
 fn terminate_python_process(child: &mut Child, process_name: &str) -> Result<(), SidecarError> {
     #[cfg(windows)]
