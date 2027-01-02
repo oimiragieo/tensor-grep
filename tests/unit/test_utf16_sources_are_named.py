@@ -400,6 +400,26 @@ def test_with_a_file_passed_by_name_each_record_must_exist(tmp_path, capsys, mon
     _assert_not_trusted(*_run(capsys, monkeypatch, tmp_path, "notes.txt"))
 
 
+@pytest.mark.parametrize("by_name", [False, True], ids=["folder", "files"])
+def test_records_are_not_looked_up_one_by_one(tmp_path, capsys, monkeypatch, by_name):
+    names = [f"f{i}.py" for i in range(50)]
+    _files(tmp_path, **{name[:-3]: b"x = 1\n" for name in names})
+    _ast_grep(monkeypatch, names)
+    monkeypatch.setattr(
+        AstGrepWrapperBackend,
+        "_select_files",
+        lambda self, paths, config: (names if by_name else paths, [], []),
+    )
+    looked_up: list[str] = []
+    real = os.path.isfile
+    monkeypatch.setattr(os.path, "isfile", lambda path: looked_up.append(str(path)) or real(path))
+
+    code, _ = _run(capsys, monkeypatch, tmp_path)
+
+    assert code == 1
+    assert len(looked_up) < 10, looked_up
+
+
 def test_a_second_cause_is_appended(tmp_path):
     from tensor_grep.cli.marked_text import disclose_unsearched_sources
     from tensor_grep.core.config import SearchConfig

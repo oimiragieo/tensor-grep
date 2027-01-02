@@ -152,14 +152,14 @@ class ScanReport:
 
 
 def _read_trace(
-    stderr: str, report: ScanReport, *, failed: bool = False, by_name: bool = False
+    stderr: str, report: ScanReport, *, failed: bool = False, by_name: frozenset[str] = frozenset()
 ) -> str:
     """Add the trace in ``stderr`` to ``report``; return the rest of ``stderr``.
 
     A file name can spell out trace lines, so a trace is used only if every line is explained:
-    a record, one file summary, or a known message; and the counts add up. With a file passed
-    ``by_name`` they can have slack (it may be counted and not listed), so each record must then
-    be a file; only then, because 20,000 lookups cost seconds.
+    a record, one file summary, or a known message; and the counts add up. With files passed
+    ``by_name`` they can have slack (one may be counted and not listed), so a record must then
+    be one of those names or a file. Looking up all 20,000 records would cost seconds.
     """
     rest: list[str] = []
     files: list[str] = []
@@ -175,7 +175,7 @@ def _read_trace(
             else:
                 files.append(record[1])
             # A name that is not UTF-8 is printed with U+FFFD, so it cannot be looked up.
-            if by_name:
+            if by_name and record[1] not in by_name:
                 trusted = trusted and ("\ufffd" in record[1] or os.path.isfile(record[1]))
         elif counts := _FILE_COUNTS.fullmatch(line):
             summaries.append((int(counts[1]), int(counts[2])))
@@ -731,7 +731,7 @@ class AstGrepWrapperBackend(ComputeBackend):
         target = ScanReport() if failed else report
         files_before, reasons_before = len(target.files), len(target.reasons)
         missing_before = target.missing
-        by_name = any(os.path.isfile(path) for path in paths)
+        by_name = frozenset(paths if any(os.path.isfile(path) for path in paths) else ())
         stderr = _read_trace(result.stderr, target, failed=failed, by_name=by_name)
         if target.missing > missing_before:
             named = target.files[files_before:]
