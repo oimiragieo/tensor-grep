@@ -432,7 +432,15 @@ def run_contained_command(
         ]
         for drain in drains:
             drain.start()
-        process.wait(timeout=max((deadline - cleanup_slice) - time.monotonic(), 0.001))
+        # In short steps: on Windows a signal is only seen between two waits.
+        while True:
+            left = (deadline - cleanup_slice) - time.monotonic()
+            try:
+                process.wait(timeout=max(min(left, 0.05), 0.001))
+                break
+            except subprocess.TimeoutExpired:
+                if left <= 0.05:
+                    raise
     except subprocess.TimeoutExpired as exc:
         outputs, cleanup_errors = _cleanup_command_after_error(
             process, containment, drains, deadline, decode_output=decode_output
