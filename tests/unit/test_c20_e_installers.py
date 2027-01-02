@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -1134,3 +1135,70 @@ def test_c20_e_ps1_profile_lost_in_a_failed_swap_is_put_back_or_named(
         (copy,) = profile.parent.glob("*.tmp")
         assert copy.read_bytes() == new, output
         assert copy.name in output and "leftunchanged" not in output, output
+
+
+# The user PATH: the stored text and registry type survive (`%JAVA_HOME%\bin` is not expanded).
+_FAKE_ENVIRONMENT = r"""
+$fake = [pscustomobject]@{ Names = [Collections.ArrayList]::new() }
+$fake | Add-Member ScriptMethod ExpandEnvironmentVariables { param($text) [Environment]::ExpandEnvironmentVariables($text) }
+# As .NET does it: reading expands, writing stores plain text.
+$fake | Add-Member ScriptMethod GetEnvironmentVariable { param($name, $target) $testKey.GetValue($name) }
+$fake | Add-Member ScriptMethod SetEnvironmentVariable {
+    param($name, $value, $target)
+    if ($name -eq 'Path') { $testKey.SetValue($name, $value, 'String') } else { $null = $this.Names.Add($name) }
+}
+"""
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+@pytest.mark.parametrize(
+    ("stored", "kind", "expected_kind"),
+    [
+        (r"%TG_TEST_JAVA%\bin;%TG_TEST_HOME%\managed;C:\plain", "ExpandString", "ExpandString"),
+        (r"C:\plain;C:\other", "String", "String"),
+        (r"C:\plain;%TG_TEST_JAVA%\bin", "String", "ExpandString"),
+        (None, None, "String"),
+        (r"%TG_TEST_HOME%\managed\;C:\plain", "ExpandString", "ExpandString"),
+    ],
+    ids=["expand-sz", "reg-sz", "reg-sz-with-variable", "absent", "trailing-backslash"],
+)
+def test_ps1_user_path_keeps_stored_text_and_type(
+    tmp_path: Path, shell_name: str, stored: str | None, kind: str | None, expected_kind: str
+) -> None:
+    if not _IS_WINDOWS:
+        pytest.skip("install.ps1 behaviour is Windows-only")
+    subkey = rf"Software\tg-test-{uuid.uuid4().hex}"
+    block = _block(
+        "install.ps1",
+        "    # Ensure user PATH resolves managed shims",
+        "    # Ensure current process PATH resolves",
+    )
+    # REFUSE to touch the real user environment: every route to it must be redirected.
+    block = block.replace("[Environment]::", "$fake.")
+    block = block.replace('CreateSubKey("Environment")', f"CreateSubKey('{subkey}')")
+    for forbidden in ("[Environment]", '"Environment"', "HKCU:", "HKEY_", "setx"):
+        assert forbidden not in block, f"REFUSING TO RUN: {forbidden}"
+    managed = rf"{tmp_path}\managed"
+    # PowerShell alone touches the key: conftest refuses registry writes from Python.
+    seed = f"$testKey.SetValue('Path', '{stored}', '{kind}')\n" if stored is not None else ""
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$env:TG_TEST_HOME = '{tmp_path}'\n$env:TG_TEST_JAVA = '{tmp_path}\\java'\n"
+        f"$testKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('{subkey}')\n"
+        f"try {{\n{seed}{_FAKE_ENVIRONMENT}\n$managedPathDirs = @('{managed}')\n{block}\n"
+        "$raw = $testKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames')\n"
+        'Write-Output "RAW=$raw"\nWrite-Output "KIND=$($testKey.GetValueKind(\'Path\'))"\n'
+        'Write-Output "SCAN=$userPath"\nWrite-Output "NOTIFIED=$($fake.Names.Count)"\n'
+        "} finally {\n$testKey.Close()\n"
+        f"[Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree('{subkey}')\n}}\n"
+    )
+    output = _run_ps(shell_name, script, tmp_path).splitlines()
+
+    # An old entry that names the managed directory through a variable is not listed twice.
+    old = (r"%TG_TEST_HOME%\managed", "%TG_TEST_HOME%\\managed\\")
+    kept = [p for p in (stored or "").split(";") if p and p not in old]
+    value = ";".join([managed, *kept])
+    assert f"RAW={value}" in output
+    assert f"KIND={expected_kind}" in output
+    assert f"SCAN={value.replace('%TG_TEST_JAVA%', str(tmp_path / 'java'))}" in output
+    assert "NOTIFIED=2" in output

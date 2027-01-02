@@ -1530,17 +1530,36 @@ exit `$LASTEXITCODE
     }
 
     # Ensure user PATH resolves managed shims before stale Python Scripts entries.
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $userPathParts = @()
-    if ($userPath) {
-        $userPathParts = $userPath -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+    # Read the stored text: GetEnvironmentVariable expands %VAR%, and writing that back loses it.
+    $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    try {
+        $userPath = $environmentKey.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -ne $userPath -and $userPath -isnot [string]) {
+            Write-Warning "The user PATH registry value is not text, so it was not changed. Add these directories yourself: $($managedPathDirs -join ';')"
+            $userPath = ""
+        } else {
+            $userPathKind = if ($null -ne $userPath) { $environmentKey.GetValueKind("Path") } else { "String" }
+            $userPathParts = @()
+            if ($userPath) {
+                $userPathParts = $userPath -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+            }
+            $userPathParts = @($managedPathDirs + ($userPathParts | Where-Object { $managedPathDirs.TrimEnd('\') -notcontains [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') }))
+            $userPath = ($userPathParts -join ';')
+            if ($userPath.Contains('%')) { $userPathKind = "ExpandString" }
+            $environmentKey.SetValue("Path", $userPath, $userPathKind)
+            foreach ($managedPathDir in $managedPathDirs) {
+                Write-Host "Ensured $managedPathDir is ahead of stale tg launchers on user PATH."
+            }
+            # A registry write notifies no one; setting and removing a variable tells running programs.
+            $notifyName = "tensor-grep-notify-" + [guid]::NewGuid().ToString("N")
+            [Environment]::SetEnvironmentVariable($notifyName, "1", "User")
+            [Environment]::SetEnvironmentVariable($notifyName, [NullString]::Value, "User")
+        }
+    } finally {
+        $environmentKey.Close()
     }
-    $userPathParts = @($managedPathDirs + ($userPathParts | Where-Object { $managedPathDirs -notcontains $_ }))
-    $userPath = ($userPathParts -join ';')
-    foreach ($managedPathDir in $managedPathDirs) {
-        Write-Host "Ensured $managedPathDir is ahead of stale tg launchers on user PATH."
-    }
-    [Environment]::SetEnvironmentVariable("Path", $userPath, "User")
+    # The launcher scan below needs real directories.
+    $userPath = [Environment]::ExpandEnvironmentVariables([string]$userPath)
 
     # Ensure current process PATH resolves managed shims immediately.
     $currentPathParts = $env:Path -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
