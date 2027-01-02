@@ -646,13 +646,19 @@ class DirectoryScanner:
         return pathspec.GitIgnoreSpec(compiled)
 
     def _load_ignore_spec(
-        self, base_path: Path, *, is_root: bool = False
+        self,
+        base_path: Path,
+        *,
+        is_root: bool = False,
+        sources: tuple[str, ...] = _IGNORE_SOURCE_NAMES,
     ) -> "list[tuple[int, GitIgnoreSpec]]":
         specs: list[tuple[int, GitIgnoreSpec]] = []
         if not (
             self.config.no_ignore or self.config.no_ignore_files or self.config.unrestricted > 0
         ):
             for priority, ignore_name in enumerate(_IGNORE_SOURCE_NAMES):
+                if ignore_name not in sources:
+                    continue
                 if ignore_name == ".gitignore" and self.config.no_ignore_vcs:
                     continue
                 if ignore_name != ".gitignore" and self.config.no_ignore_dot:
@@ -719,14 +725,15 @@ class DirectoryScanner:
         specs: list[tuple[Path, int, GitIgnoreSpec]] = []
         for parent in reversed(directory.parents):
             in_repo = repo_root is not None and parent.is_relative_to(repo_root)
+            # Only files that apply are read: a large one that does not must not mark the scan partial.
+            sources = tuple(
+                name
+                for name in _IGNORE_SOURCE_NAMES
+                if (in_repo if name == ".gitignore" else not self.config.ast)
+            )
             specs.extend(
                 (parent, priority, spec)
-                for priority, spec in self._load_ignore_spec(parent)
-                if (
-                    in_repo
-                    if priority == _IGNORE_SOURCE_NAMES.index(".gitignore")
-                    else not self.config.ast
-                )
+                for priority, spec in self._load_ignore_spec(parent, sources=sources)
             )
         return specs
 
@@ -867,20 +874,19 @@ class DirectoryScanner:
         self, names: frozenset[str], counts: "Callable[[Path], bool]"
     ) -> list[Path]:
         """Folders named in `names` that the walk skipped by name and that hold files in scope."""
-        config = dataclasses.replace(self.config, glob=None, file_type=None, type_not=None)
         found: list[Path] = []
-        for folder, base_path, rules, depth_left in self._name_skipped:
+        for folder, scope, rules, depth_left in self._name_skipped:
             if folder.name.lower() not in names or is_cache_folder(folder):
                 continue
             probe = DirectoryScanner(
-                dataclasses.replace(config, max_depth=depth_left),
+                dataclasses.replace(self.config, max_depth=depth_left),
                 max_scan_entries=self.max_scan_entries,
                 gitignore_max_bytes=self.gitignore_max_bytes,
             )
-            # Filter here: path globs are relative to the scanned root, not to this folder.
+            # Path globs are relative to the scanned root, not to this folder.
             holds_files = any(
-                self._should_include_file(path, path.relative_to(base_path)) and counts(path)
-                for path in map(Path, probe.walk(str(folder), inherited=rules))
+                counts(path)
+                for path in map(Path, probe.walk(str(folder), inherited=rules, scope=scope))
             )
             # A folder that cannot be read through is not proven empty.
             if (
@@ -891,7 +897,9 @@ class DirectoryScanner:
                 found.append(folder)
         return found
 
-    def walk(self, path_str: str, *, inherited: "list[Any] | None" = None) -> Iterator[str]:
+    def walk(
+        self, path_str: str, *, inherited: "list[Any] | None" = None, scope: Path | None = None
+    ) -> Iterator[str]:
         from tensor_grep.core.pipeline import ConfigurationError
 
         for option in ("iglob", "type_add", "type_clear"):
@@ -914,6 +922,7 @@ class DirectoryScanner:
         self._ensure_compiled_globs()
 
         base_path = Path(path_str)
+        scope = base_path if scope is None else scope
 
         if not base_path.exists():
             self._on_walk_error(
@@ -970,7 +979,7 @@ class DirectoryScanner:
         }
 
         def _relative_posix(path: Path) -> str:
-            return path.relative_to(base_path).as_posix()
+            return path.relative_to(scope).as_posix()
 
         dir_ancestors: dict[Path, frozenset[tuple[int, int]]] = {}
         if follow_symlinks:
@@ -1026,7 +1035,7 @@ class DirectoryScanner:
                         candidate,
                         Path(_relative_posix(candidate)),
                         _walk_extra_candidates(
-                            base_path, candidate, Path(_relative_posix(candidate)), cwd
+                            scope, candidate, Path(_relative_posix(candidate)), cwd
                         ),
                         is_dir=True,
                     )
@@ -1044,7 +1053,7 @@ class DirectoryScanner:
                     if not follow_symlinks and _is_link_or_junction(candidate):
                         continue
                     depth_left = None if max_depth is None else max_depth - current_depth - 1
-                    self._name_skipped.append((candidate, base_path, spec_stack, depth_left))
+                    self._name_skipped.append((candidate, scope, spec_stack, depth_left))
                     continue
                 kept_dirs.append(directory)
             dirs[:] = kept_dirs
@@ -1114,7 +1123,7 @@ class DirectoryScanner:
                     if not follow_symlinks or not file_path.is_file():
                         continue
                 relative_path = Path(_relative_posix(file_path))
-                extra_candidates = _walk_extra_candidates(base_path, file_path, relative_path, cwd)
+                extra_candidates = _walk_extra_candidates(scope, file_path, relative_path, cwd)
                 if (
                     spec_stack
                     and not (
