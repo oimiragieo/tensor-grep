@@ -17,6 +17,7 @@ from typing import Any
 from uuid import uuid4  # noqa: F401 -- checkpoint_create uses this facade for test seams
 
 import tensor_grep.cli.checkpoint_labels as checkpoint_labels
+from tensor_grep.cli import signal_cleanup
 from tensor_grep.cli._index_lock import (
     atomic_write_bytes_confined,
     atomic_write_json,
@@ -1143,6 +1144,7 @@ def load_checkpoint_metadata(checkpoint_id: str, path: str = ".") -> dict[str, A
     return {**payload, "label": checkpoint_labels.stored_checkpoint_label(payload.get("label"))}
 
 
+@signal_cleanup.restoring()  # ends the hold of a failed commit
 def undo_checkpoint(
     checkpoint_id: str,
     path: str = ".",
@@ -1407,6 +1409,7 @@ def undo_checkpoint(
                     )
 
         except BaseException as original_error:
+            signal_cleanup.hold()  # a signal must not cut the rollback or replace its result
             rollback_interruptions: list[BaseException] = []
             phase_interruption: BaseException | None = None
             while True:
