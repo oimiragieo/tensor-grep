@@ -320,6 +320,15 @@ def unified_incomplete_envelope(payload: dict[str, Any]) -> dict[str, Any]:
             else payload.get("budget_remediable", False)
         )
     )
+    # A deadline stamps only `partial` and `deadline_limit`; name it as the CLI does.
+    deadline_limit = payload.get("deadline_limit")
+    if (
+        isinstance(deadline_limit, dict)
+        and deadline_limit.get("deadline_exceeded")
+        and not has_unreadable_paths
+        and (explicit_reason is None or explicit_is_budget)
+    ):
+        status, cause, remediable = True, "deadline", True
     return {
         "status": status,
         "cause": cause,
