@@ -115,11 +115,11 @@ pub(crate) fn incomplete_envelope_fields(
     incomplete_envelope_fields_with_class(incomplete_paths, "unreadable_path")
 }
 
-pub(crate) fn warn_ast_oversized_files(oversized_files: usize) {
-    if oversized_files > 0 {
+pub(crate) fn warn_ast_oversized_files(paths: &[std::path::PathBuf]) {
+    if !paths.is_empty() {
         eprintln!(
             "{}",
-            tensor_grep_rs::backend_ast::format_oversized_ast_warning(oversized_files)
+            tensor_grep_rs::backend_ast::format_oversized_ast_warning(paths)
         );
     }
 }

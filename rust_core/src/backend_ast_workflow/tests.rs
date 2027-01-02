@@ -811,6 +811,7 @@ mod tests {
             error,
             body_len: None,
             oversized_files: None,
+            oversized_warning: None,
             utf16_warning: None,
         };
         let mut output = String::new();

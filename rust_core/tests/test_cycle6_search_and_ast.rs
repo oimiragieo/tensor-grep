@@ -797,7 +797,8 @@ fn c6_13_ast_scan_discloses_oversized_file_and_exits_two() {
         "stdout={stdout}"
     );
     assert!(
-        stderr.contains("tg: skipped 1 AST source file(s) exceeding 100 MiB size limit"),
+        stderr.contains("tg: skipped 1 AST source file(s) exceeding 100 MiB size limit: ")
+            && stderr.contains("big.py"),
         "stderr={stderr}"
     );
 
@@ -881,7 +882,8 @@ fn c6_13_ast_scan_deduplicates_oversized_file_across_native_and_wrapper_rules() 
         "stdout={stdout}"
     );
     assert!(
-        stderr.contains("tg: skipped 1 AST source file(s) exceeding 100 MiB size limit"),
+        stderr.contains("tg: skipped 1 AST source file(s) exceeding 100 MiB size limit: ")
+            && stderr.contains("big.py"),
         "stderr={stderr}"
     );
 }

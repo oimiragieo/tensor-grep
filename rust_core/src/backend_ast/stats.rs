@@ -2,14 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-pub fn format_oversized_ast_warning(oversized_files: usize) -> String {
-    format!("tg: skipped {oversized_files} AST source file(s) exceeding 100 MiB size limit")
-}
-
-/// Names at most five of the files, with control characters escaped.
-pub fn format_utf16_ast_warning(paths: &[PathBuf]) -> String {
+/// At most five of the files, with control characters escaped.
+fn five_names<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> String {
     let named: Vec<String> = paths
-        .iter()
         .take(5)
         .map(|path| {
             let escape = |c: char| match c.is_control() {
@@ -20,10 +15,29 @@ pub fn format_utf16_ast_warning(paths: &[PathBuf]) -> String {
             shown.chars().map(escape).collect()
         })
         .collect();
+    named.join(", ")
+}
+
+pub fn format_oversized_ast_warning(paths: &[PathBuf]) -> String {
+    let mut sorted: Vec<&PathBuf> = paths.iter().collect();
+    sorted.sort();
+    let more = match paths.len().saturating_sub(5) {
+        0 => String::new(),
+        rest => format!(" and {rest} more"),
+    };
+    format!(
+        "tg: skipped {} AST source file(s) exceeding 100 MiB size limit: {}{more}",
+        paths.len(),
+        five_names(sorted.into_iter())
+    )
+}
+
+/// Names at most five of the files, with control characters escaped.
+pub fn format_utf16_ast_warning(paths: &[PathBuf]) -> String {
     format!(
         "tg: {} UTF-16 source file(s) were not searched (e.g. {}); re-encode them as UTF-8 or exclude them from PATH",
         paths.len(),
-        named.join(", ")
+        five_names(paths.iter())
     )
 }
 
@@ -64,5 +78,23 @@ impl<T> AstSearchStats<T> {
             Some(AstSkip::Utf16) => self.utf16_paths.push(file.to_path_buf()),
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_oversized_warning_names_five_files_with_controls_escaped() {
+        let paths: Vec<PathBuf> = ["g", "f", "e", "d", "c", "b", "a\nz"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(
+            format_oversized_ast_warning(&paths),
+            "tg: skipped 7 AST source file(s) exceeding 100 MiB size limit: \
+             a\\nz, b, c, d, e and 2 more"
+        );
     }
 }
