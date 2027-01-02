@@ -13,6 +13,7 @@ import os
 import shutil
 import stat
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -141,7 +142,7 @@ def _printable(name: str) -> str:
 
 
 _UNCHECKED = "could not be checked"
-_SKIP_REASONS = {"fileTooLarge": "too large", "ioError": _UNCHECKED, "permissionDenied": _UNCHECKED}
+_AST_GREP_SIZE_LIMIT = 3_000_000  # ast-grep never calls a smaller file too large
 _ENCODINGS = {"UTF-16", "UTF-32", "not valid UTF-8"}
 
 
@@ -161,6 +162,13 @@ def _why_skipped(file_path: str) -> tuple[bool, str | None]:
         return True, wide
     silent = encoding_mark(file_path) == "utf-16" or _looks_like_binary_path(file_path)
     return True, None if silent else "not valid UTF-8"
+
+
+def _read_order(file_path: str) -> int:
+    try:
+        return 2 if os.stat(file_path).st_size else 1
+    except OSError:
+        return 0
 
 
 def _parses(file_path: str, languages: set[str]) -> bool:
@@ -195,11 +203,39 @@ def disclose_unsearched_sources(
     )
     found: dict[str, set[str]] = {}
     notes: list[str] = []
+    roots = [os.path.normcase(os.path.abspath(path)) for path in named_paths]
+    counted: Counter[str] = Counter()
 
-    def check(path: str) -> bool:
+    def check(path: str) -> tuple[bool, str | None]:
         explained, kind = _why_skipped(path) if wrapper else (False, _wide_encoding(path))
         if kind:
             found.setdefault(kind, set()).add(path)
+        return explained, kind
+
+    def explains(path: str, why: str | None) -> bool:
+        """Whether this record accounts for one skipped file; the file itself has to agree."""
+        full = os.path.normcase(os.path.abspath(path))
+        within = sum(full == root or full.startswith(os.path.join(root, "")) for root in roots)
+        if counted[full] >= within:  # not under a searched root, or already counted for it
+            return False
+        counted[full] += 1
+        try:
+            size = os.stat(path).st_size
+        except OSError:
+            found.setdefault(_UNCHECKED, set()).add(path)
+            return False
+        if size == 0 or why == "emptyFile":
+            return size == 0 and why in (None, "emptyFile")
+        if why == "fileTooLarge":
+            if size <= _AST_GREP_SIZE_LIMIT:
+                return False
+            found.setdefault("too large", set()).add(path)
+            return True
+        if why not in (None, "invalidUtf8", "ioError", "permissionDenied"):
+            return False
+        explained, kind = check(path)
+        if why in ("ioError", "permissionDenied"):
+            return kind == _UNCHECKED
         return explained
 
     for path in named_paths:  # a file the user named counts whatever its suffix
@@ -213,36 +249,20 @@ def disclose_unsearched_sources(
         cast(Any, backend).scan_report = None
         for path in report.piped:
             check(path)
-        for path, why in report.reasons:
-            if why == "invalidUtf8":
-                if not check(path):
-                    found.setdefault(_UNCHECKED, set()).add(path)
-            elif why != "emptyFile":
-                kind = _SKIP_REASONS.get(why, f"marked {why} by ast-grep")
-                found.setdefault(kind, set()).add(path)
         if report.unsupported:
             result.skipped_files_note = (
                 "This ast-grep cannot list the files it scanned, so files it skipped were not "
                 "checked; upgrade to ast-grep 0.39 or newer."
             )
         remaining = report.skipped
-        if remaining:
-            pending: list[str] = []
-            for path in report.files:  # empty files are skipped too, and cost only a stat
-                try:
-                    size = os.stat(path).st_size
-                except OSError:
-                    found.setdefault(_UNCHECKED, set()).add(path)
-                    remaining -= 1
-                    continue
-                if size:
-                    pending.append(path)
-                else:
-                    remaining -= 1
-            for path in pending:
+        for path, why in report.reasons:
+            remaining -= explains(path, why)
+        if remaining > 0 and not report.reasons:  # a named skip leaves nothing to look for
+            # Names that are gone first, then empty files: neither costs a read.
+            for path in sorted(report.files, key=_read_order):
                 if remaining <= 0:
                     break
-                remaining -= check(path)
+                remaining -= explains(path, None)
         if remaining > 0:
             notes.append(
                 f"ast-grep skipped {remaining} file(s) for a reason tg could not find "
@@ -255,8 +275,10 @@ def disclose_unsearched_sources(
             notes.append(
                 f"ast-grep scanned {missing} file(s) that it did not name, so they were not checked"
             )
-        if report.uncounted:
-            notes.append("ast-grep did not say how many files it skipped")
+        if report.unusable:
+            notes.append(
+                "skipped files could not be checked: ast-grep's file report does not add up"
+            )
 
     parts = [
         f"{len(paths)} file(s) "

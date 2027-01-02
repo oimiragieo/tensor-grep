@@ -133,6 +133,7 @@ _TRACED_FILE = re.compile(
 _FILE_COUNTS = re.compile(
     r"summary\|file: scannedFileCount=(\d+),skippedFileCount=(\d+)\r?$\n?", re.M
 )
+_PROJECT = re.compile(r"summary\|project: isProject=(?:false|true,projectDir=[^\n]*?)\r?$\n?", re.M)
 
 
 @dataclass
@@ -140,39 +141,63 @@ class ScanReport:
     """What ast-grep said about the files of one search."""
 
     files: list[str] = field(default_factory=list)  # as ast-grep named them
-    skipped: int = 0  # it could not search these and did not say which
-    reasons: list[tuple[str, str]] = field(default_factory=list)  # skipped files it did name
+    skipped: int = 0  # how many it could not search
+    reasons: list[tuple[str, str]] = field(default_factory=list)  # which, if it said
     missing: int = 0  # counted as scanned, but not named
     unlisted: list[str] = field(default_factory=list)  # passed by name and not named
     piped: list[str] = field(default_factory=list)  # tg read these itself
-    uncounted: bool = False
+    unusable: bool = False  # a trace did not hold together
     unsupported: bool = False
 
 
-def _read_trace(stderr: str, report: ScanReport) -> str:
-    """Add the trace in ``stderr`` to ``report``; return the rest of ``stderr``."""
+def _read_trace(stderr: str, report: ScanReport, *, failed: bool = False) -> str:
+    """Add the trace in ``stderr`` to ``report``; return the rest of ``stderr``.
+
+    A file name can spell out trace lines, so a trace is used only if it holds together: known
+    lines only, one file summary, no name twice and counts that add up.
+    """
     head, *chunks = _TRACE_START.split(stderr)
-    kept, named, explained, counts = [head], 0, 0, None
+    after: list[str] = []
+    files: list[str] = []
+    reasons: list[tuple[str, str]] = []
+    summaries: list[tuple[int, int]] = []
+    projects = 0
+    trusted = True
     for chunk in chunks:
-        if traced := _TRACED_FILE.match(chunk):
-            if traced[2]:
-                report.reasons.append((traced[1], traced[2]))
-                explained += 1
+        record = _TRACED_FILE.match(chunk)
+        match = record or _FILE_COUNTS.match(chunk) or _PROJECT.match(chunk)
+        if match is None:
+            trusted = False
+            continue
+        after.append(chunk[match.end() :])
+        if record is not None:
+            if record[2]:
+                reasons.append((record[1], record[2]))
             else:
-                report.files.append(traced[1])
-            named += 1
-            kept.append(chunk[traced.end() :])
-        elif summary := _FILE_COUNTS.match(chunk):
-            counts = int(summary[1]), int(summary[2])
-            kept.append(chunk[summary.end() :])
+                files.append(record[1])
+            # A name holding a line break and other text is cut short, so the cut name is no file.
+            if after[-1].strip() and not os.path.isfile(record[1]):
+                trusted = False
+        elif match.re is _FILE_COUNTS:
+            summaries.append((int(match[1]), int(match[2])))
         else:
-            kept.append(chunk.partition("\n")[2])
-    if counts is None:
-        report.uncounted = True
+            projects += 1
+    named = files + [path for path, _ in reasons]
+    if len(summaries) != 1 or projects > 1 or len(set(named)) != len(named):
+        trusted = False
     else:
-        report.skipped += max(0, counts[1] - explained)
-        report.missing += max(0, counts[0] - named)
-    return "".join(kept)
+        scanned, skipped = summaries[0]
+        trusted = trusted and len(named) <= scanned and len(reasons) <= skipped <= scanned
+    if trusted:
+        report.files += files
+        report.reasons += reasons
+        report.skipped += skipped
+        report.missing += scanned - len(named)
+    else:
+        report.unusable = True
+    # Text left over from an untrusted trace may be part of a file name, so it is not passed on
+    # as ast-grep's message; a failed run keeps it, because it may be the only error text.
+    return head + ("".join(after) if trusted or failed else "")
 
 
 def _is_ast_grep_sg_binary(binary: str) -> bool:
@@ -697,10 +722,11 @@ class AstGrepWrapperBackend(ComputeBackend):
             report.unsupported = True
             return self._run_ast_grep_command(cmd, input_text=None)
         # A rejected query has no file list, and `_raise_for_nonzero` reports it.
-        target = report if result.returncode in (0, 1) else ScanReport()
+        failed = result.returncode not in (0, 1)
+        target = ScanReport() if failed else report
         files_before, reasons_before = len(target.files), len(target.reasons)
         missing_before = target.missing
-        stderr = _read_trace(result.stderr, target)
+        stderr = _read_trace(result.stderr, target, failed=failed)
         if target.missing > missing_before:
             named = target.files[files_before:]
             named += [path for path, _ in target.reasons[reasons_before:]]

@@ -308,15 +308,18 @@ def test_only_as_many_files_are_reopened_as_ast_grep_skipped(
     ("options", "message"),
     [
         ({"listed": ["gone.py"], "skipped": 1}, "1 file(s) could not be checked (e.g. gone.py)"),
-        ({"listed": ["a.py"], "skipped": 2}, "skipped 2 file(s) for a reason tg could not find"),
+        ({"listed": ["a.py"], "skipped": 1}, "skipped 1 file(s) for a reason tg could not find"),
         ({"listed": ["a.py"], "unlisted": 2}, "scanned 2 file(s) that it did not name"),
-        ({"listed": [], "trace": "sg: summary|file: 1 scanned\n"}, "did not say how many"),
+        (
+            {"listed": [], "trace": "sg: summary|file: 1 scanned\n"},
+            "skipped files could not be checked",
+        ),
         (
             {
                 "listed": [],
                 "trace": "sg: file a.py\nsg: summary|file: scannedFileCount=1,skippedFileCount=0\n",
             },
-            "scanned 1 file(s) that it did not name",
+            "skipped files could not be checked",
         ),
     ],
     ids=["gone", "unexplained", "unnamed", "no-counts", "new-format"],
@@ -343,9 +346,11 @@ def test_a_named_file_of_another_kind_is_counted_but_not_missing(tmp_path, capsy
     assert not payload.get("result_incomplete")
 
 
-def test_a_file_name_may_contain_the_trace_separator():
+def test_a_file_name_may_contain_the_trace_separator(tmp_path, monkeypatch):
     from tensor_grep.backends.ast_wrapper_backend import ScanReport, _read_trace
 
+    # Windows allows neither name, so say they exist.
+    monkeypatch.setattr(os.path, "isfile", lambda path: True)
     report = ScanReport()
     rest = _read_trace(
         "sg: entity|file|a: language=b.py: language=Python\n"
@@ -356,7 +361,7 @@ def test_a_file_name_may_contain_the_trace_separator():
     )
 
     assert report.files == ["a: language=b.py", "two\nlines.py"]
-    assert (report.skipped, report.missing, report.uncounted) == (0, 0, False)
+    assert (report.skipped, report.missing, report.unusable) == (0, 0, False)
     assert rest == "warning: kept\n"
 
 
@@ -444,8 +449,25 @@ def test_real_ast_grep_locked_file_could_not_be_checked(tmp_path, capsys, monkey
     assert "held.py" in payload["incomplete_reason"]
 
 
+def _deny(monkeypatch, *names: str) -> None:
+    """Make tg's own check fail to open these files."""
+    from tensor_grep.cli import ast_scan
+
+    real = ast_scan._undecodable_ast_scope_files
+
+    def check(files, languages, unreadable):
+        if Path(files[0]).name in names:
+            unreadable.record(PermissionError(files[0]))
+            return []
+        return real(files, languages, unreadable)
+
+    monkeypatch.setattr(ast_scan, "_undecodable_ast_scope_files", check)
+
+
 def test_newer_ast_grep_names_the_skipped_files_itself(tmp_path, capsys, monkeypatch):
-    _files(tmp_path, wide=_U16, fine=b"x = 1\n")
+    _files(tmp_path, wide=_U16, fine=b"x = 1\n", none=b"", odd=b"x = 1\n")
+    _files(tmp_path, big=b"x\n" * 1_600_000, held=b"x = 1\n", shut=b"x = 1\n")
+    _deny(monkeypatch, "held.py", "shut.py")
     reasons = {
         "wide.py": "invalidUtf8",
         "none.py": "emptyFile",
@@ -466,6 +488,82 @@ def test_newer_ast_grep_names_the_skipped_files_itself(tmp_path, capsys, monkeyp
     assert "1 file(s) are UTF-16 and were not searched (e.g. wide.py)" in reason
     assert "1 file(s) are too large and were not searched (e.g. big.py)" in reason
     assert "2 file(s) could not be checked (e.g. held.py, shut.py)" in reason
-    assert "marked somethingNew by ast-grep" in reason
+    assert "skipped 1 file(s) for a reason tg could not find" in reason
     assert "none.py" not in reason and "did not name" not in reason
-    assert read == ["wide.py"]
+    assert read == ["wide.py", "held.py", "shut.py"]
+
+
+@pytest.mark.parametrize("why", ["emptyFile", "fileTooLarge", "ioError", "permissionDenied"])
+def test_a_false_reason_does_not_explain_a_skipped_file(tmp_path, capsys, monkeypatch, why):
+    _files(tmp_path, fine=b"x = 1\n")
+    counts = "sg: summary|file: scannedFileCount=1,skippedFileCount=1\n"
+    _ast_grep(monkeypatch, [], trace=f"sg: entity|file|fine.py: skipped={why}\n{counts}")
+
+    code, payload = _run(capsys, monkeypatch, tmp_path)
+
+    assert code == 2
+    assert "skipped 1 file(s) for a reason tg could not find" in payload["incomplete_reason"]
+
+
+def test_a_record_outside_the_searched_path_explains_nothing(tmp_path, capsys, monkeypatch):
+    _files(tmp_path, outside=b"")
+    (tmp_path / "sub").mkdir()
+    _ast_grep(monkeypatch, ["outside.py"], skipped=1)
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, "sub")
+
+    assert code == 2
+    assert "skipped 1 file(s) for a reason tg could not find" in payload["incomplete_reason"]
+    assert "outside.py" not in payload["incomplete_reason"]
+
+
+# File names whose own text reads as more trace lines; Linux allows every one of them.
+_FORGED_NAMES = {
+    "empty": "a: language=Python\nsg: entity|file|u.py: skipped=emptyFile\nz.py",
+    "summary": "a: language=Python\nsg: summary|file: scannedFileCount=1,skippedFileCount=0\nz.py",
+    "scanned": "a: language=Python\nsg: entity|file|ghost.py",
+    "message": "a: language=Python\nERROR: forged-text\nz.py",
+}
+
+
+def _assert_not_trusted(code: int, payload: dict) -> None:
+    assert code == 2
+    assert payload["incomplete_reason_class"] == "unreadable_path"
+    assert "skipped files could not be checked" in payload["incomplete_reason"]
+    assert "forged-text" not in json.dumps(payload) and "ghost" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize("forged", _FORGED_NAMES)
+def test_a_forged_trace_is_not_trusted(tmp_path, capsys, monkeypatch, forged):
+    _files(tmp_path, u=_U16)
+    _ast_grep(monkeypatch, [_FORGED_NAMES[forged], "u.py"], skipped=1)
+
+    _assert_not_trusted(*_run(capsys, monkeypatch, tmp_path))
+
+
+_REAL_LINUX = pytest.mark.skipif(os.name == "nt", reason="Windows forbids these names")
+
+
+@_NO_AST_GREP
+@_REAL_LINUX
+@pytest.mark.parametrize("forged", _FORGED_NAMES)
+def test_real_ast_grep_forged_file_name_is_not_trusted(tmp_path, capsys, monkeypatch, forged):
+    _files(tmp_path, u=_U16)
+    (tmp_path / f"{_FORGED_NAMES[forged].removesuffix('.py')}.py").write_bytes(b"x = 1\n")
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+
+    _assert_not_trusted(*_run(capsys, monkeypatch, tmp_path, strictness="smart"))
+
+
+@_NO_AST_GREP
+@_REAL_LINUX
+def test_real_ast_grep_honest_odd_names_raise_no_warning(tmp_path, capsys, monkeypatch):
+    for name in ("with space", "a:b", "a: language=b", "two\nlines", "sg: x"):
+        _files(tmp_path, **{name: b"x = 1\n"})
+    _files(tmp_path, empty=b"")
+    monkeypatch.setenv("TG_DISABLE_NATIVE_TG", "1")
+
+    code, payload = _run(capsys, monkeypatch, tmp_path, strictness="smart")
+
+    assert code == 1
+    assert not payload.get("result_incomplete"), payload.get("incomplete_reason")
