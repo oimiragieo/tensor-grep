@@ -641,6 +641,24 @@ class DirectoryScanner:
             specs.append((anchor_dir, base_priority + idx, self._compile_ignore_spec(patterns)))
         return specs
 
+    def _load_parent_ignore_specs(self, base_path: Path) -> "list[tuple[Path, int, GitIgnoreSpec]]":
+        # rg reads .ignore/.rgignore from every parent, .gitignore only up to the repository root.
+        if self.config.no_ignore_parent:
+            return []
+        directory = Path(os.path.abspath(base_path))
+        repo_root = next(
+            (d for d in (directory, *directory.parents) if (d / ".git").exists()), None
+        )
+        specs: list[tuple[Path, int, GitIgnoreSpec]] = []
+        for parent in reversed(directory.parents):
+            in_repo = repo_root is not None and parent.is_relative_to(repo_root)
+            specs.extend(
+                (parent, priority, spec)
+                for priority, spec in self._load_ignore_spec(parent)
+                if priority != _IGNORE_SOURCE_NAMES.index(".gitignore") or in_repo
+            )
+        return specs
+
     @staticmethod
     def _ancestor_spec_stack(
         base_path: Path,
@@ -855,7 +873,7 @@ class DirectoryScanner:
         explicit_ignore_specs = self._load_explicit_ignore_specs(explicit_anchor)
         outer_specs = [
             *explicit_ignore_specs,
-            *(inherited or ()),
+            *(self._load_parent_ignore_specs(base_path) if inherited is None else inherited),
         ]
         dir_specs: dict[Path, list[tuple[int, GitIgnoreSpec]]] = {
             base_path: self._load_ignore_spec(base_path, is_root=False)
