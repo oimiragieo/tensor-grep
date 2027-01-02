@@ -570,15 +570,21 @@ complete argument, not the program, with no option (`python -m` before a checkin
 `eval`, or program that runs its arguments (PowerShell, `cmd`, `ssh`, `wsl`, make, `parallel`,
 `watch`, `just`) before it. Elsewhere only letters, digits and `_ . / -` (on Windows also `\` and
 `:`, and only ASCII) are accepted, and the command is reported as failed without running. The name
-is judged relative to the outermost repository root (`.git` or `.jj`) that holds the file, so the
-folders above it do not count; where only such a name is accepted, the full path must still hold no
-`$(`, `${` or backtick. Outside a repository the name is judged relative to the working or current
-folder, and the full path must hold none of ``$ ` " ' ; & | < > ( )`` or a line break there.
+is judged relative to the outermost of the repository root (`.git` or `.jj`), the working folder and
+the current folder that holds the file. Above that folder, a program that only takes the name (the
+placeholder is a complete argument, and no argument is a shell, interpreter or runner such as `sh`,
+`python`, `node`, `awk`, `sed`, `env`, `xargs`, `find`, `timeout`, `sudo`, `make` or `ssh`, with a
+version or `.exe` suffix too; the arguments of `python -m` a checking module are the module's) is
+refused only for `$(`, `${` and a backtick, and on Windows for a character the code page turns into
+a quote, backslash, `$`, backtick, `%`, `&`, `|`, `<`, `>`, `^`, a control character or a space
+(U+3000 excepted: the argument is quoted). A program that is not on that list counts as a normal
+tool. Every other command, and a batch file for the code page, has the whole path checked: none of
+``$ ` " ' ; & | < > ( )`` or a line break where only a plain name is accepted.
 Folder names inside the project count: `app/(group)/page.tsx` needs `$file` first
 (`eslint $file --fix`). The command receives the absolute path, so a name cannot
 start like an option. On Windows a name that is not plain stands in double quotes, and a name is
-refused when the system code page or 1252 reads one of its non-ASCII characters as punctuation or
-a space. A `.cmd`, `.bat` or `cmd.exe` command is not given a name holding any of `&|<>^%!;,=`,
+refused when the system code page or 1252 reads a non-ASCII character below that folder as punctuation or
+a space (above it, as said above). A `.cmd`, `.bat` or `cmd.exe` command is not given a name holding any of `&|<>^%!;,=`,
 where for `.cmd` and `.bat` only the part of the path below that outermost folder counts.
 Activating an environment means trusting its programs: for `python` and for bare lint and test
 names, the scripts folder of `VIRTUAL_ENV` is accepted even inside the repository. A `.venv` that is

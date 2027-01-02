@@ -260,20 +260,67 @@ fn folder_names_of_the_project_are_judged_for_a_single_file_too() {
     }
 }
 
+/// A program that prints each argument it receives in brackets, one per line.
+fn argument_printer(folder: &Path) -> PathBuf {
+    let source = folder.join("printer.rs");
+    fs::write(
+        &source,
+        "fn main() { for a in std::env::args().skip(1) { println!(\"[{a}]\") } }",
+    )
+    .unwrap();
+    let printer = folder.join(format!("printer{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new("rustc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&printer)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    printer
+}
+
 #[test]
-fn the_users_own_folders_above_the_project_may_hold_spaces_but_no_metacharacters() {
-    for (above, accepted) in [("my folder", true), ("o'brien", false), ("a (b)", false)] {
-        let f = Fixture::below(above, "a.py");
-        for target in ["src", "src/a.py"] {
-            fs::write(f.project.join("src").join("a.py"), "old(1)\n").unwrap();
-            let result = f.lint_target(&after_an_option(&f), &[], target);
-            assert_eq!(result["success"], accepted, "{above} {target}: {result}");
+fn a_normal_tool_receives_a_path_below_the_users_own_folders_as_one_argument() {
+    let dir = tempdir().unwrap();
+    let printer = argument_printer(dir.path());
+    let tools = [
+        ("eslint", "--fix"),
+        ("ruff", "check --fix"),
+        ("black", "--check"),
+        ("mypy", "--strict"),
+    ];
+    for above in ["a (b)", "o'brien", "R&D", "a;b"] {
+        for (tool, options) in tools {
+            for batch in [false, true] {
+                if batch && !cfg!(windows) {
+                    continue;
+                }
+                let f = Fixture::below(above, "a.py");
+                let program = if batch {
+                    let path = f.tools.join(format!("{tool}.cmd"));
+                    fs::write(&path, format!("@\"{}\" %*\r\n", printer.display())).unwrap();
+                    path
+                } else {
+                    let path = f
+                        .tools
+                        .join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
+                    fs::copy(&printer, &path).unwrap();
+                    path
+                };
+                let command = format!("\"{}\" {options} $file", program.display());
+                let result = f.lint(&command, &[]);
+                assert_eq!(result["success"], true, "{above} {command}: {result}");
+                let lines: Vec<&str> = result["stdout"].as_str().unwrap().lines().collect();
+                let count = options.split(' ').count() + 1;
+                assert_eq!(lines.len(), count, "{above} {command}: {result}");
+                let received = lines[count - 1].trim_matches(['[', ']']);
+                assert_eq!(
+                    fs::canonicalize(received).unwrap(),
+                    fs::canonicalize(f.project.join("src").join("a.py")).unwrap(),
+                    "{above} {command}: {result}"
+                );
+            }
         }
-        // A name passed as data is not restricted by them.
-        fs::write(f.project.join("src").join("a.py"), "old(1)\n").unwrap();
-        let program = f.program(&f.tools, "lint", "ran");
-        let result = f.lint(&format!("\"{}\" $file", program.display()), &[]);
-        assert_eq!(result["success"], true, "{above}: {result}");
     }
 }
 

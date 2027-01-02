@@ -90,6 +90,8 @@ const CODE_TEMPLATES: &[&str] = &[
     "env python -m mypy $file",
     "uv run --no-sync lint $file",
 ];
+const DATA: &str = "tool $file";
+
 const DATA_TEMPLATES: &[&str] = &[
     "eslint $file",
     "eslint $file --fix",
@@ -268,92 +270,147 @@ fn the_rows_for_characters_outside_ascii() {
     }
 }
 
-const DATA: &str = "tool $file";
-const AFTER_AN_OPTION: &[&str] = &[
+/// Normal tools: the name is an argument of its own, and no program reads it as code.
+const TOOLS: &[&str] = &[
     "eslint --fix $file",
     "ruff check --fix $file",
+    "black --check $file",
     "mypy --strict $file",
-    r#"sh -c "cat $file""#,
+    "python -B -m ruff --fix $file",
+    "python -m mypy --strict $file",
+    "py -3 -m mypy --strict $file",
+    "uv run --no-sync mypy --strict $file",
 ];
 
-/// Whether `template` takes `<base>/<above>/project/<below>`, a repository when `repository`.
-fn takes(above: &str, below: &str, repository: bool, template: &str) -> bool {
+/// The program reads an argument as code or as a command.
+const RUNNERS: &[&str] = &[
+    r#"sh -c "cat $file""#,
+    r#"bash.exe -lc "cat $file""#,
+    r#"python -c "print('$file')""#,
+    "python3.12 --check $file",
+    r#"node -e "f('$file')""#,
+    r#"env sh -c "cat $file""#,
+    r#"uv run python -c "print('$file')""#,
+    "npx --yes node --check $file",
+    "xargs -0 cat $file",
+    "find . -newer $file",
+    "sudo -n cat $file",
+    "timeout -k 1 5 cat $file",
+    "python -m timeit --setup $file",
+    "eslint --fix=$file",
+];
+
+/// Whether `template`, typed in `working`, takes `file` of a tree made below a new folder.
+/// `repositories` get a `.git`.
+fn takes(file: &str, working: &str, repositories: &[&str], template: &str) -> bool {
     let base = tempfile::tempdir().unwrap();
-    let project = base.path().join(above).join("project");
-    let file = project.join(below);
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "x").unwrap();
-    if repository {
-        std::fs::create_dir(project.join(".git")).unwrap();
+    let path = base.path().join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "x").unwrap();
+    for repository in repositories {
+        std::fs::create_dir_all(base.path().join(repository).join(".git")).unwrap();
     }
+    let template = split_validation_command_argv(template);
+    let program = Path::new(&template[0]);
     inserted_name_refusal(
-        &split_validation_command_argv(template),
-        Path::new("tool"),
-        file.to_str().unwrap(),
-        &project,
+        &template,
+        program,
+        path.to_str().unwrap(),
+        &base.path().join(working),
     )
     .is_none()
 }
 
+/// `takes` for `<above>/project/a.py`, typed in the project, which is a repository.
+fn below(above: &str, template: &str) -> bool {
+    let project = format!("{above}/project");
+    takes(&format!("{project}/a.py"), &project, &[&project], template)
+}
+
 #[test]
-fn folder_names_above_a_repository_do_not_count() {
-    let full_width = "a\u{ff02}b";
-    // (folder above the project, taken in a repository after an option)
-    for (above, taken) in [
-        ("a (b)", true),
-        ("o'brien", true),
-        ("R&D", true),
-        ("a;b", true),
-        (full_width, true),
-        // Still refused there: a folder unpacked below one may bring its own `.git`.
-        ("a$(x)", false),
-        ("a${x}", false),
-        ("a`b", false),
+fn a_normal_tool_takes_a_name_below_the_users_own_folders() {
+    for above in [
+        "a (b)",
+        "o'brien",
+        "R&D",
+        "a;b",
+        "\u{ff08}\u{65b0}\u{ff09}",
+        "a\u{3000}b",
     ] {
-        assert!(takes(above, "a.py", true, DATA), "{above}");
-        for template in AFTER_AN_OPTION {
+        for template in TOOLS.iter().chain(&[DATA]) {
+            assert!(below(above, template), "{above} {template}");
+        }
+    }
+}
+
+#[test]
+fn an_expansion_above_the_project_is_refused_where_a_plain_name_is_needed() {
+    for above in ["a$(x)", "a${x}", "a`b"] {
+        for template in TOOLS {
+            assert!(!below(above, template), "{above} {template}");
+        }
+    }
+}
+
+#[test]
+fn what_a_code_page_turns_into_syntax_is_refused_above_the_project_too() {
+    // Quote, backslash, `$`, `%`, `&`, `|`, `<`, `>`, `^`, space.
+    for mark in [
+        '\u{ff02}', '\u{ff3c}', '\u{ff04}', '\u{ff05}', '\u{ff06}', '\u{ff5c}', '\u{ff1c}',
+        '\u{ff1e}', '\u{ff3e}', '\u{2003}',
+    ] {
+        let above = format!("a{mark}b");
+        for template in TOOLS.iter().chain(&[DATA]) {
             assert_eq!(
-                takes(above, "a.py", true, template),
-                taken,
-                "{above} {template}"
+                below(&above, template),
+                !cfg!(windows),
+                "{mark:?} {template}"
             );
         }
-        // Without a repository the whole path is judged, as before.
-        let code_page = above == full_width && cfg!(windows);
-        assert_eq!(takes(above, "a.py", false, DATA), !code_page, "{above}");
-        for template in AFTER_AN_OPTION {
-            let expected = above == full_width && !cfg!(windows);
-            assert_eq!(
-                takes(above, "a.py", false, template),
-                expected,
-                "{above} {template}"
-            );
+    }
+    // A batch file gets the full check there.
+    for above in ["\u{ff08}\u{65b0}\u{ff09}", "a\u{3000}b"] {
+        assert_eq!(below(above, "lint.cmd $file"), !cfg!(windows), "{above}");
+    }
+}
+
+#[test]
+fn a_program_that_runs_code_has_the_whole_path_checked() {
+    for above in ["a (b)", "o'brien", "R&D", "a;b"] {
+        for template in RUNNERS {
+            assert!(!below(above, template), "{above} {template}");
         }
     }
 }
 
 #[test]
 fn folder_names_inside_a_repository_still_count() {
-    for below in ["a (b)/x.py", "app/(group)/page.tsx", "a;b/x.py"] {
-        assert!(takes("up", below, true, DATA), "{below}");
-        for template in AFTER_AN_OPTION {
-            assert!(!takes("up", below, true, template), "{below} {template}");
+    for name in ["a (b)/x.py", "app/(group)/page.tsx", "a;b/x.py"] {
+        let file = format!("up/project/{name}");
+        assert!(takes(&file, "up/project", &["up/project"], DATA), "{name}");
+        for template in TOOLS {
+            assert!(
+                !takes(&file, "up/project", &["up/project"], template),
+                "{name}"
+            );
         }
     }
 }
 
 #[test]
-fn the_outermost_repository_decides() {
-    let base = tempfile::tempdir().unwrap();
-    let inner = base.path().join("a;b").join("inner");
-    std::fs::create_dir_all(inner.join(".git")).unwrap();
-    std::fs::create_dir(base.path().join(".git")).unwrap();
-    std::fs::write(inner.join("a.py"), "x").unwrap();
-    let refusal = inserted_name_refusal(
-        &split_validation_command_argv(AFTER_AN_OPTION[0]),
-        Path::new("tool"),
-        inner.join("a.py").to_str().unwrap(),
-        &inner,
-    );
-    assert!(refusal.is_some());
+fn a_git_folder_inside_a_crafted_folder_does_not_hide_its_name() {
+    let file = "project/a;b/a.py";
+    let template = TOOLS[0];
+    // The user stands above it.
+    assert!(!takes(file, "project", &["project/a;b"], template));
+    // The user stands in it: a folder of their own now, for a normal tool only.
+    assert!(takes(file, "project/a;b", &["project/a;b"], template));
+    assert!(!takes(file, "project/a;b", &["project/a;b"], RUNNERS[0]));
+    // It is a submodule: the outer repository decides.
+    assert!(!takes(
+        file,
+        "project/a;b",
+        &["project", "project/a;b"],
+        template
+    ));
 }
