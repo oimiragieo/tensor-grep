@@ -255,7 +255,9 @@ fn emit_json_search_results_inner(
         total_matches,
         matched_file_paths,
         match_counts_by_file,
-        remediation: ast_run_remediation::json_for_search(pattern, total_matches, decision.reason),
+        // An incomplete search does not know that nothing matches.
+        remediation: ast_run_remediation::json_for_search(pattern, total_matches, decision.reason)
+            .filter(|_| incomplete_paths.is_none()),
         advisory_hints: ast_run_remediation::python_return_type_advisory_for_json(
             ast_lang,
             ast_selector,

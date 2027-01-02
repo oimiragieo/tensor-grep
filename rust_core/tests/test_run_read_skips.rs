@@ -326,3 +326,32 @@ fn a_rewrite_names_utf16_files_and_apply_changes_nothing() {
     assert_eq!(code, Some(0), "{out}\n{err}");
     assert_eq!(fs::read_to_string(src.join("a.py")).unwrap(), "bar(1)\n");
 }
+
+#[test]
+fn an_incomplete_answer_gets_no_no_match_advice() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("wide.py"), utf16("foo(2)\n")).unwrap();
+    for extra in [&[][..], &["--json"]] {
+        let mut args = vec!["run", "--lang", "python", "-p", "def $N($$$A): $$$B", "."];
+        args.extend_from_slice(extra);
+        let (code, out, err) = tg(dir.path(), &args);
+        assert_eq!(code, Some(2), "{extra:?}\n{out}\n{err}");
+        assert!(!out.contains("remediation"), "{extra:?}\n{out}");
+        assert!(!err.contains("--selector"), "{extra:?}\n{err}");
+    }
+    let (code, out, err) = tg(
+        dir.path(),
+        &[
+            "run",
+            "--lang",
+            "python",
+            "-p",
+            "foo($A)",
+            "--rewrite",
+            "bar($A)",
+            ".",
+        ],
+    );
+    assert_eq!(code, Some(2), "{out}\n{err}");
+    assert!(!err.contains("no matches found"), "{err}");
+}

@@ -812,14 +812,16 @@ pub(crate) fn handle_ast_run(mut args: RunArgs) -> anyhow::Result<()> {
     if args.verbose {
         emit_verbose_metadata(RoutingDecision::ast());
     }
-    ast_run_remediation::emit_cli_run_advisories(
-        &args.lang,
-        args.selector.as_deref(),
-        pattern,
-        path,
-        &matches,
-        match_count,
-    );
+    if match_count > 0 || !incomplete {
+        ast_run_remediation::emit_cli_run_advisories(
+            &args.lang,
+            args.selector.as_deref(),
+            pattern,
+            path,
+            &matches,
+            match_count,
+        );
+    }
     if match_count == 0 {
         std::process::exit(if incomplete { 2 } else { 1 });
     }
