@@ -7,6 +7,8 @@ from bisect import bisect_right
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from tensor_grep.core.result import split_physical_lines
+
 if TYPE_CHECKING:
     import re
     from collections.abc import Callable, Sequence
@@ -97,13 +99,20 @@ def _utf16_length(text: str) -> int:
 
 
 def regex_occurrences(
-    file_path: str, line_number: int, line_text: str, matches: Sequence[re.Match[str]]
+    file_path: str,
+    line_number: int,
+    line_text: str,
+    matches: Sequence[re.Match[str]],
+    regions: bool = True,
 ) -> list[dict[str, object]]:
     """``finditer`` matches of one line, with 1-based columns in UTF-16 code units.
 
     The matches come in order, so each column is carried forward from the one before:
-    the line is copied once, however many matches it has.
+    the line is copied once, however many matches it has. Without ``regions`` the line
+    needs only one entry.
     """
+    if not regions:
+        return [occurrence(file_path, line_number)]
     ascii_line = line_text.isascii()
     # A byte order mark is not a column.
     done, column = int(line_text.startswith("\ufeff")), 1
@@ -149,7 +158,9 @@ def _byte_positions(data: bytes, offsets: set[int]) -> dict[int, tuple[int, int]
     return positions
 
 
-def span_regions(root_dir: Path, spans: list[dict[str, object]]) -> list[dict[str, int]]:
+def span_regions(
+    spans: list[dict[str, object]], read: Callable[[str], bytes | None]
+) -> list[dict[str, int]]:
     """Columns and end line for each byte span; empty when they cannot be known."""
     offsets: dict[str, set[int]] = {}
     for span in spans:
@@ -159,7 +170,9 @@ def span_regions(root_dir: Path, spans: list[dict[str, object]]) -> list[dict[st
     positions: dict[str, dict[int, tuple[int, int]]] = {}
     for file_path, wanted in offsets.items():
         try:
-            data = (root_dir / file_path).read_bytes()
+            data = read(file_path)
+            if data is None:
+                continue
             data.decode("utf-8")  # offsets into a lossy decode would not match the file
         except (OSError, UnicodeDecodeError):
             continue
@@ -183,8 +196,13 @@ def annotate_taint(
     flows: Sequence[TaintFlow],
     root_dir: Path,
     is_suppressed: Callable[..., bool],
+    read: Callable[[str], bytes],
 ) -> None:
-    """SARIF-only keys on taint rows: the sink's region and its inline ``tg-ignore``."""
+    """SARIF-only keys on taint rows: the sink's region and its inline ``tg-ignore``.
+
+    ``read`` is the taint scan's confined reader. A file it refuses now, because it grew
+    or was replaced since the scan, gets neither.
+    """
     spans: list[dict[str, object]] = []
     for flow in flows:
         start_byte, end_byte = flow.sink_span or (None, None)
@@ -194,11 +212,22 @@ def annotate_taint(
             "start_byte": start_byte,
             "end_byte": end_byte,
         })
+    sources: dict[str, bytes | None] = {}
+    for flow in flows:
+        if flow.file not in sources:
+            try:
+                sources[flow.file] = read(flow.file)
+            except (OSError, ValueError):
+                sources[flow.file] = None
+    # The check reads a file only when it is not in this cache.
     lines: dict[str, list[str]] = {}
-    for row, flow, region in zip(rows, flows, span_regions(root_dir, spans), strict=True):
+    for row, flow, region in zip(rows, flows, span_regions(spans, sources.get), strict=True):
         row["sarif_region"] = region
-        suppressed = is_suppressed(
-            occurrence_file=flow.file,
+        path, data = os.path.abspath(root_dir / flow.file), sources[flow.file]
+        if data is not None and path not in lines:
+            lines[path] = split_physical_lines(data.decode("utf-8", "replace"))
+        suppressed = data is not None and is_suppressed(
+            occurrence_file=path,
             occurrence_line=flow.sink_line,
             rule_id=flow.rule_id,
             language=flow.language,
@@ -216,10 +245,11 @@ def group_occurrences(
     For SARIF (``sarif_root`` set) each row also lists every distinct match on that line
     as ``sarif_matches``: its columns and end line, never its text.
     """
-    rows: dict[tuple[str, int], dict[tuple[int, int, int], dict[str, int]]] = {}
+    rows: dict[tuple[str, int], dict[tuple[int, int, int, int], dict[str, int]]] = {}
     if sarif_root is not None:
         pending = [item for item in occurrences if "region" not in item]
-        for item, found in zip(pending, span_regions(sarif_root, pending), strict=True):
+        regions = span_regions(pending, lambda path: (sarif_root / path).read_bytes())
+        for item, found in zip(pending, regions, strict=True):
             item["region"] = found
     for item in occurrences:
         file_path, line = cast(str, item["file"]), cast(int, item["line"])
@@ -230,6 +260,7 @@ def group_occurrences(
         region = cast("dict[str, int]", item["region"])
         key = (
             region.get("startColumn", 0),
+            region.get("endColumn", 0),
             start_byte if isinstance(start_byte, int) else -1,
             end_byte if isinstance(end_byte, int) else -1,
         )

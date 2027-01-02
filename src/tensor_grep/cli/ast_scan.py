@@ -1318,7 +1318,7 @@ def _run_ast_scan_payload(
                 )
                 regex_rule_occurrences.extend(
                     _ast_scan_paths.regex_occurrences(
-                        current_file, line_number, line_text, line_matches
+                        current_file, line_number, line_text, line_matches, include_sarif_matches
                     )
                 )
                 if include_evidence_snippets:

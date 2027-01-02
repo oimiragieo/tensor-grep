@@ -914,7 +914,11 @@ def attach_taint_findings_to_scan_payload(
         payload["taint_matches"] = len(taint_result.flows)
         if sarif_inline_check is not None:
             annotate_taint(
-                payload["taint_findings"], taint_result.flows, root_dir, sarif_inline_check
+                payload["taint_findings"],
+                taint_result.flows,
+                root_dir,
+                sarif_inline_check,
+                lambda path: _validate_confined_file(path, root_dir=root_dir)[1],
             )
     if taint_result.skipped_files:
         payload["taint_skipped_files"] = list(taint_result.skipped_files)
