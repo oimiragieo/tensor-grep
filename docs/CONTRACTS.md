@@ -560,10 +560,21 @@ checkout's `src` to `PYTHONPATH`. For `python`, every argument that exists count
 search pattern included, so a pattern such as `/usr/bin/env` can make `tg` ignore the `python` in
 that folder (it names what it ignored). On Windows, arguments that name a network or device path
 are not looked at, so they do not count as searched. `--lint-cmd` and `--test-cmd` typed on the command line run a
-typed path as it is (on Windows, a file name holding any of `&|<>^%!"` is not inserted into a
-`.cmd`, `.bat` or `cmd.exe` command, where for `.cmd` and `.bat` only the part of the path below
-the working folder counts); a bare name comes from the activated environment, else from PATH under the
-rule above.
+full path as typed. A relative path is read from the current folder; neither it nor a bare name is
+taken from below that folder or the target. A bare name comes from the activated environment, else
+from PATH under the rule above. On Windows the command runs with
+`NoDefaultCurrentDirectoryInExePath=1`, and `python -m MODULE` for a checking module other than
+`pytest` with `PYTHONSAFEPATH=1` on every system (Python 3.11 or newer reads it).
+A file name put in for `$file`/`{file}` can hold any characters only where the placeholder is a
+complete argument, not the program, with no option (`python -m` before a checking module aside),
+`eval`, or program that runs its arguments (PowerShell, `cmd`, `ssh`, `wsl`, make, `parallel`,
+`watch`, `just`) before it. Elsewhere only letters, digits and `_ . / -` (on Windows also `\` and
+`:`, and only ASCII) are accepted, and the command is reported as failed without running. The name
+is judged relative to the working folder; the command receives the absolute path, so a name cannot
+start like an option. On Windows a name that is not plain stands in double quotes, and a name is
+refused when the system code page or 1252 reads one of its non-ASCII characters as punctuation or
+a space. A `.cmd`, `.bat` or `cmd.exe` command is not given a name holding any of `&|<>^%!;,=`,
+where for `.cmd` and `.bat` only the part of the path below the working folder counts.
 Activating an environment means trusting its programs: for `python` and for bare lint and test
 names, the scripts folder of `VIRTUAL_ENV` is accepted even inside the repository. A `.venv` that is
 not activated is not. Commands from a policy file keep the Python policy rule. This relies on MCP

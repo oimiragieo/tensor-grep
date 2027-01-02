@@ -23,38 +23,13 @@ pub fn activated_program<S: AsRef<Path>>(names: &[S]) -> Option<PathBuf> {
 /// Keep in step with `apply_policy.py::resolve_git`.
 pub fn resolve_program(names: &[&str], targets: &[&Path]) -> Result<PathBuf, Option<String>> {
     let cwd = env::current_dir().ok();
-    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-        .and_then(|home| canonical(&home))
-        .map(key);
     let os_root = os_root();
     let targets: Vec<PathBuf> = if targets.is_empty() {
         cwd.iter().flat_map(|c| spellings(c)).collect()
     } else {
         targets.iter().flat_map(|t| spellings(t)).collect()
     };
-    let mut untrusted = Vec::new();
-    for mut directory in targets.iter().cloned() {
-        if directory.is_file() {
-            directory.pop();
-        }
-        if let Some(tree) = worktree_root(&directory) {
-            untrusted.extend(spellings(tree));
-        }
-        untrusted.push(directory);
-    }
-    for spelling in cwd.iter().flat_map(|c| spellings(c)) {
-        // An unrelated repository the caller happens to stand in is not distrusted.
-        if let Some(tree) = worktree_root(&spelling) {
-            if targets.iter().any(|t| contains(tree, t, &os_root)) {
-                untrusted.extend(spellings(tree));
-            }
-        }
-    }
-    // The home folder holds the user's own tools. Only that very tree is exempt: a repository
-    // that merely contains it stays distrusted.
-    untrusted.retain(|directory| home.is_none() || canonical(directory).map(key) != home);
+    let untrusted = untrusted_directories(&targets, &os_root);
     let here = cwd.as_deref().and_then(canonical).map(key);
 
     let mut ignored = None;
@@ -75,15 +50,7 @@ pub fn resolve_program(names: &[&str], targets: &[&Path]) -> Result<PathBuf, Opt
             } else {
                 None
             };
-            let inside = |root: &PathBuf| {
-                // As written and with the directory's links followed: either can refuse.
-                // A directory that cannot be resolved cannot be shown to be outside.
-                contains(root, &candidate, &os_root)
-                    || parent
-                        .as_ref()
-                        .is_none_or(|p| contains(root, &p.join(name), &os_root))
-            };
-            if reason.is_none() && untrusted.iter().any(inside) {
+            if reason.is_none() && is_inside(&untrusted, &candidate, &os_root) {
                 reason = Some("inside the repository");
             }
             if let Some(reason) = reason {
@@ -99,12 +66,75 @@ pub fn resolve_program(names: &[&str], targets: &[&Path]) -> Result<PathBuf, Opt
     Err(ignored)
 }
 
-/// The program of a `--lint-cmd` or `--test-cmd` the user typed. A path runs as typed. A bare
-/// name comes from the activated environment (`VIRTUAL_ENV`), or else from a `PATH` entry the
-/// repository cannot have supplied. Commands from policy files or MCP never reach native `tg`.
+/// The directories that may not supply a program to run against `targets`.
+fn untrusted_directories(targets: &[PathBuf], os_root: &str) -> Vec<PathBuf> {
+    let cwd = env::current_dir().ok();
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .and_then(|home| canonical(&home))
+        .map(key);
+    let mut untrusted = Vec::new();
+    for mut directory in targets.iter().cloned() {
+        if directory.is_file() {
+            directory.pop();
+        }
+        if let Some(tree) = worktree_root(&directory) {
+            untrusted.extend(spellings(tree));
+        }
+        untrusted.push(directory);
+    }
+    for spelling in cwd.iter().flat_map(|c| spellings(c)) {
+        // An unrelated repository the caller happens to stand in is not distrusted.
+        if let Some(tree) = worktree_root(&spelling) {
+            if targets.iter().any(|t| contains(tree, t, os_root)) {
+                untrusted.extend(spellings(tree));
+            }
+        }
+    }
+    // The home folder holds the user's own tools. Only that very tree is exempt: a repository
+    // that merely contains it stays distrusted.
+    untrusted.retain(|directory| home.is_none() || canonical(directory).map(key) != home);
+    untrusted
+}
+
+/// Whether `candidate` is beneath an untrusted directory, as written or with its folder's links
+/// followed. A folder that cannot be resolved cannot be shown to be outside.
+fn is_inside(untrusted: &[PathBuf], candidate: &Path, os_root: &str) -> bool {
+    let parent = candidate.parent().and_then(canonical);
+    let name = candidate.file_name().unwrap_or_default();
+    untrusted.iter().any(|root| {
+        contains(root, candidate, os_root)
+            || parent
+                .as_ref()
+                .is_none_or(|p| contains(root, &p.join(name), os_root))
+    })
+}
+
+/// The program of a `--lint-cmd` or `--test-cmd` the user typed. A full path runs as typed. A
+/// relative path is read from the current folder, and neither it nor a bare name comes from below
+/// that folder or the target. A bare name comes from the activated environment (`VIRTUAL_ENV`),
+/// or else from `PATH`. Commands from policy files or MCP never reach native `tg`.
 pub fn resolve_validation_program(program: &str, working_dir: &Path) -> Result<PathBuf, String> {
-    if Path::new(program).parent() != Some(Path::new("")) {
-        return Ok(program.into());
+    let cwd = env::current_dir().ok();
+    let mut targets = vec![working_dir];
+    targets.extend(cwd.as_deref());
+    let typed = Path::new(program);
+    if typed.parent() != Some(Path::new("")) {
+        if typed.is_absolute() {
+            return Ok(typed.into());
+        }
+        let full = std::path::absolute(typed).map_err(|error| error.to_string())?;
+        let spelled: Vec<PathBuf> = targets.iter().flat_map(|t| spellings(t)).collect();
+        let os_root = os_root();
+        return if is_inside(&untrusted_directories(&spelled, &os_root), &full, &os_root) {
+            Err(format!(
+                "ignored {program}: a relative path into the current folder or the target; give \
+                 the full path of a program you trust"
+            ))
+        } else {
+            Ok(full)
+        };
     }
     let mut names = vec![program.to_string()];
     if cfg!(windows) {
@@ -119,9 +149,238 @@ pub fn resolve_validation_program(program: &str, working_dir: &Path) -> Result<P
         return Ok(found);
     }
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    resolve_program(&names, &[working_dir]).map_err(|notice| {
+    resolve_program(&names, &targets).map_err(|notice| {
         notice.unwrap_or_else(|| format!("validation command `{program}` was not found on PATH"))
     })
+}
+
+/// Split a validation command TEMPLATE into argv tokens, honoring "double" and 'single' quotes.
+/// A validation command is spawned directly (never through `sh -c` / `cmd /C`), so shell
+/// metacharacters in a token are literal data, not operators — there is nothing to escape or reject.
+pub fn split_validation_command_argv(command: &str) -> Vec<String> {
+    let mut argv = Vec::new();
+    let mut current = String::new();
+    let mut started = false; // distinguishes an empty quoted token "" from "no token here"
+    let mut in_quotes = false;
+    let mut quote_char = '\0';
+
+    for character in command.chars() {
+        if matches!(character, '"' | '\'') {
+            if in_quotes && character == quote_char {
+                in_quotes = false;
+                quote_char = '\0';
+                continue;
+            }
+            if !in_quotes {
+                in_quotes = true;
+                quote_char = character;
+                started = true;
+                continue;
+            }
+        }
+        if character.is_whitespace() && !in_quotes {
+            if started || !current.is_empty() {
+                argv.push(std::mem::take(&mut current));
+                started = false;
+            }
+            continue;
+        }
+        started = true;
+        current.push(character);
+    }
+    if in_quotes {
+        // Unterminated quote: refuse to guess token boundaries. Returning an empty argv routes to
+        // the clear "empty or unbalanced quotes" error in run_validation_command rather than
+        // spawning a mis-split program.
+        return Vec::new();
+    }
+    if started || !current.is_empty() {
+        argv.push(current);
+    }
+    argv
+}
+
+/// Whether a template lets the edited file name be read as code or as an option, as Python's
+/// policy commands decide it. Any name is taken only by a placeholder that is a complete argument
+/// with, before it, no option, no `eval` and no program that runs its arguments.
+fn needs_plain_name(template: &[String]) -> bool {
+    let reading_module = reading_module(template).is_some();
+    let mut plain_only = false;
+    for (index, argument) in template.iter().enumerate() {
+        let alone = argument == "$file" || argument == "{file}";
+        if (argument.contains("$file") || argument.contains("{file}"))
+            && (plain_only || index == 0 || !alone)
+        {
+            return true;
+        }
+        let option = argument.starts_with('-') || (cfg!(windows) && argument.starts_with('/'));
+        plain_only |= (option && !(reading_module && index == 1))
+            || argument == "eval"
+            || runs_its_arguments(argument);
+    }
+    false
+}
+
+/// Modules that read a file named after them; `python -m` is no option in front of these.
+const READING_MODULES: &[&str] = &[
+    "py_compile",
+    "compileall",
+    "mypy",
+    "ruff",
+    "pytest",
+    "flake8",
+    "pylint",
+    "black",
+    "isort",
+    "pyright",
+    "bandit",
+];
+
+/// The module of a `python -m MODULE` template that only reads the files named after it.
+fn reading_module(template: &[String]) -> Option<&str> {
+    match template {
+        [python, flag, module, ..] if flag == "-m" && is_python(python) => {
+            Some(module.as_str()).filter(|module| READING_MODULES.contains(module))
+        }
+        _ => None,
+    }
+}
+
+fn base_name(argument: &str) -> String {
+    argument
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+fn is_python(program: &str) -> bool {
+    regex::Regex::new(r"^(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?$")
+        .is_ok_and(|python| python.is_match(&base_name(program)))
+}
+
+/// These run their arguments as commands or code; PowerShell and make go by prefix and suffix.
+fn runs_its_arguments(argument: &str) -> bool {
+    let name = base_name(argument);
+    let name = [".exe", ".com", ".cmd", ".bat"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(&name);
+    ["cmd", "ssh", "wsl", "parallel", "watch", "just"].contains(&name)
+        || name.starts_with("pwsh")
+        || name.starts_with("powershell")
+        || name.ends_with("make")
+}
+
+/// A file name made of these means the same inside code as outside it. ASCII on Windows, where a
+/// program may read its arguments in the ANSI code page.
+fn is_plain_name(name: &str) -> bool {
+    let plain = if cfg!(windows) {
+        r"^(?-u:[\w./\\:-])+$"
+    } else {
+        r"^[\p{L}\p{N}_./-]+$"
+    };
+    regex::Regex::new(plain).is_ok_and(|plain| plain.is_match(name))
+}
+
+/// Whether a code page reads some non-ASCII character of `text`, taken by itself, as ASCII
+/// punctuation or a space: a program that receives its arguments in that page then sees another.
+/// The system's ANSI code page and 1252 are both asked.
+#[cfg(windows)]
+fn changes_in_ansi(text: &str) -> bool {
+    use windows_sys::Win32::Globalization::{WideCharToMultiByte, CP_ACP};
+    text.chars().filter(|c| !c.is_ascii()).any(|character| {
+        let mut units = [0u16; 2];
+        let wide = character.encode_utf16(&mut units);
+        [CP_ACP, 1252].iter().any(|&page| {
+            let mut bytes = [0u8; 8];
+            // SAFETY: each buffer is valid for the length passed with it.
+            let length = unsafe {
+                WideCharToMultiByte(
+                    page,
+                    0,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    bytes.as_mut_ptr(),
+                    bytes.len() as i32,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            };
+            let byte = bytes[0];
+            // A failed conversion cannot show the character to be harmless.
+            length == 0
+                || (length == 1 && byte.is_ascii() && !byte.is_ascii_alphanumeric() && byte != b'?')
+        })
+    })
+}
+
+#[cfg(not(windows))]
+fn changes_in_ansi(_text: &str) -> bool {
+    false
+}
+
+/// Why the edited file `inserted` must not go into the command split as `template`, or `None`.
+/// The name is judged below `working_dir`; the command still receives the whole path, which
+/// therefore never starts like an option or a file of options.
+pub fn inserted_name_refusal(
+    template: &[String],
+    program: &Path,
+    inserted: &str,
+    working_dir: &Path,
+) -> Option<String> {
+    if let Some(reason) = batch_argument_refusal(program, inserted, working_dir) {
+        return Some(reason);
+    }
+    // The whole path is what arrives, so its folder names count too.
+    if changes_in_ansi(inserted) {
+        return Some(format!(
+            "a Windows ANSI code page reads a character of the file name '{inserted}' as \
+             punctuation or a space; rename it"
+        ));
+    }
+    let root = std::path::absolute(working_dir).ok();
+    let below = root.and_then(|root| Path::new(inserted).strip_prefix(&root).ok()?.to_str());
+    let name = below.unwrap_or(inserted);
+    (needs_plain_name(template) && !is_plain_name(name)).then(|| {
+        format!(
+            "the file name '{name}' is not plain. Put $file before the tool's own options, as \
+             in eslint $file --fix; not for interpreters such as python, node, sh, perl, php or \
+             ruby, which would run the file. python -m mypy $file and a few other checking \
+             modules are accepted. After eval, PowerShell, cmd, ssh, wsl, make, just, parallel \
+             or watch only plain names are accepted"
+        )
+    })
+}
+
+/// Give `command` its arguments and environment. On Windows an inserted name that is not plain
+/// always stands in double quotes: some programs expand or unquote a bare argument even when it
+/// has no space.
+pub fn prepare_validation_command(
+    command: &mut std::process::Command,
+    template: &[String],
+    args: &[String],
+    inserted: Option<&str>,
+) {
+    // A wrapper the command starts must not take its helpers from the working folder.
+    command.env("NoDefaultCurrentDirectoryInExePath", "1");
+    // Nor Python its modules; `pytest` needs the project on its path.
+    if reading_module(template).is_some_and(|module| module != "pytest") {
+        command.env("PYTHONSAFEPATH", "1");
+    }
+    for argument in args {
+        // `%` is left to the standard library, which knows how a batch file reads it.
+        #[cfg(windows)]
+        if inserted == Some(argument) && !is_plain_name(argument) && !argument.contains('%') {
+            use std::os::windows::process::CommandExt;
+            // Backslashes before the closing quote are doubled; a name cannot hold a quote.
+            let trailing = argument.len() - argument.trim_end_matches('\\').len();
+            command.raw_arg(format!("\"{argument}{}\"", "\\".repeat(trailing)));
+            continue;
+        }
+        let _ = inserted;
+        command.arg(argument);
+    }
 }
 
 /// Why a path that `tg` inserts must not reach `program`, as Python's policy commands decide it:
@@ -150,7 +409,9 @@ pub fn batch_argument_refusal(
     }
     let root = std::path::absolute(working_dir).ok().filter(|_| !cmd_exe);
     let below = root.and_then(|root| Path::new(inserted).strip_prefix(&root).ok()?.to_str());
-    let special = ['&', '|', '<', '>', '^', '%', '!', '"', '\r', '\n'];
+    let special = [
+        '&', '|', '<', '>', '^', '%', '!', '"', '\r', '\n', ';', ',', '=',
+    ];
     below.unwrap_or(inserted).contains(special).then(|| {
         format!(
             "{} runs through cmd.exe, which would read part of the edited file name '{inserted}' \

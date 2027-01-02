@@ -76,7 +76,9 @@ use tensor_grep_rs::search_error::{
     self, exit_json_search_runtime_error_if_needed, exit_structured_search_error_if_needed,
     handle_search_runtime_error, refuse_structured_pcre2,
 };
-use tensor_grep_rs::trusted_program::{batch_argument_refusal, resolve_validation_program};
+use tensor_grep_rs::trusted_program::{
+    inserted_name_refusal, prepare_validation_command, resolve_validation_program,
+};
 
 // Root identity also appears in positional help generated from this binary.
 use crate::cli_app::*;
@@ -908,51 +910,7 @@ pub(crate) fn filter_batch_rewrite_plan(
     Ok(filtered)
 }
 
-/// Split a validation command TEMPLATE into argv tokens, honoring "double" and 'single' quotes.
-/// A validation command is spawned directly (never through `sh -c` / `cmd /C`), so shell
-/// metacharacters in a token are literal data, not operators — there is nothing to escape or reject.
-pub(crate) fn split_validation_command_argv(command: &str) -> Vec<String> {
-    let mut argv = Vec::new();
-    let mut current = String::new();
-    let mut started = false; // distinguishes an empty quoted token "" from "no token here"
-    let mut in_quotes = false;
-    let mut quote_char = '\0';
-
-    for character in command.chars() {
-        if matches!(character, '"' | '\'') {
-            if in_quotes && character == quote_char {
-                in_quotes = false;
-                quote_char = '\0';
-                continue;
-            }
-            if !in_quotes {
-                in_quotes = true;
-                quote_char = character;
-                started = true;
-                continue;
-            }
-        }
-        if character.is_whitespace() && !in_quotes {
-            if started || !current.is_empty() {
-                argv.push(std::mem::take(&mut current));
-                started = false;
-            }
-            continue;
-        }
-        started = true;
-        current.push(character);
-    }
-    if in_quotes {
-        // Unterminated quote: refuse to guess token boundaries. Returning an empty argv routes to
-        // the clear "empty or unbalanced quotes" error in run_validation_command rather than
-        // spawning a mis-split program.
-        return Vec::new();
-    }
-    if started || !current.is_empty() {
-        argv.push(current);
-    }
-    argv
-}
+pub(crate) use tensor_grep_rs::trusted_program::split_validation_command_argv;
 
 /// Build the argv used to EXECUTE a validation command. The TEMPLATE is split into argv first, then
 /// the raw file path is substituted into the `$file` / `{file}` placeholder token(s). Because the
@@ -1124,7 +1082,7 @@ pub(crate) fn run_validation_command(
     };
     let inserted = file_path.filter(|_| validation_command_uses_file_placeholder(template));
     if let Some(reason) =
-        inserted.and_then(|path| batch_argument_refusal(&program, path, working_dir))
+        inserted.and_then(|path| inserted_name_refusal(&tokens, &program, path, working_dir))
     {
         return refuse(reason);
     }
@@ -1155,8 +1113,8 @@ pub(crate) fn run_validation_command(
         // absolute or dot-PREFIXED (`./...`), also when `current_dir()` fails, so a repo file such
         // as `-cevil.ini` cannot parse as a flag. That guarantee is load-bearing.
         let mut command = Command::new(program);
+        prepare_validation_command(&mut command, &tokens, args, inserted);
         command
-            .args(args)
             .current_dir(working_dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
