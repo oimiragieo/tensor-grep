@@ -153,7 +153,7 @@ fn execute_python_passthrough_command_inner(
         .args(MODULE_FLAGS)
         .arg(DEFAULT_TENSOR_GREP_MODULE)
         .arg(command)
-        .args(args)
+        .args(&args)
         .stdin(if pipe_stdin {
             Stdio::piped()
         } else {
@@ -233,16 +233,18 @@ fn execute_python_passthrough_command_inner(
 
     let timeout = resolve_passthrough_timeout();
     let wait_outcome = poll_process_or_kill(&mut child, timeout, "passthrough");
+    let timed_out = matches!(wait_outcome, Ok(SidecarWaitOutcome::TimedOut))
+        .then(|| crate::interrupt::timed_out_message(command, &args, timeout));
+    if let Some(message) = &timed_out {
+        guard.report(message);
+    }
     guard.finish();
     let wait_outcome = wait_outcome?;
 
-    if matches!(wait_outcome, SidecarWaitOutcome::TimedOut) {
+    if let Some(message) = timed_out {
         return Err(SidecarError {
             exit_code: 124,
-            message: format!(
-                "Python passthrough command `{command}` timed out after {} ms and was terminated",
-                timeout.as_millis()
-            ),
+            message,
             stderr: String::new(),
         });
     }

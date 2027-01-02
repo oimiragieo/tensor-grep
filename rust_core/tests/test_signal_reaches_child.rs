@@ -36,7 +36,12 @@ fn run(dir: &Path, body: &str, command: &str, ignored: Option<i32>) -> Child {
         .env("TG_SIDECAR_PYTHON", &script)
         .env("T", dir)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(fs::File::create(dir.join("stderr")).unwrap())
+        .envs(
+            command
+                .ends_with("slow")
+                .then_some(("TG_PASSTHROUGH_TIMEOUT_MS", "2000")),
+        )
         .spawn()
         .unwrap()
 }
@@ -247,7 +252,7 @@ fn an_interrupted_native_apply_is_rolled_back() {
             ])
             .args(["--lint-cmd", "sh check.sh", "return x", "."])
             .current_dir(dir.path())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
             .spawn()
@@ -259,6 +264,9 @@ fn an_interrupted_native_apply_is_rolled_back() {
         unsafe { libc::kill(tg.id() as i32, signal) };
         unsafe { libc::kill(tg.id() as i32, signal) };
         assert_eq!(ended(&mut tg).signal(), Some(signal));
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut tg.stdout.take().unwrap(), &mut out).unwrap();
+        assert!(!out.contains("exceeded"), "{out}");
         assert_eq!(
             fs::read_to_string(&source).unwrap(),
             "def f(x):\n    return x\n"
@@ -266,5 +274,25 @@ fn an_interrupted_native_apply_is_rolled_back() {
         let mut said = String::new();
         std::io::Read::read_to_string(&mut tg.stderr.take().unwrap(), &mut said).unwrap();
         assert!(said.contains("putting files back"), "{said}");
+        assert!(said.contains("Ctrl+\\"), "{said}");
+    }
+}
+
+#[test]
+fn a_rollback_that_reaches_the_time_limit_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "#!/bin/sh\ntrap '' INT\necho $$ > \"$T/pid.new\"\nmv \"$T/pid.new\" \"$T/pid\"\n\
+                n=0\nwhile [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\n";
+    let mut tg = run(dir.path(), body, "checkpoint undo slow", None);
+    child_pid(dir.path());
+    unsafe { libc::kill(tg.id() as i32, libc::SIGINT) };
+    assert_eq!(ended(&mut tg).signal(), Some(libc::SIGINT));
+    let said = fs::read_to_string(dir.path().join("stderr")).unwrap();
+    for part in [
+        "timed out after 2000 ms",
+        "may still be changed",
+        "checkpoints/saved",
+    ] {
+        assert!(said.contains(part), "{said}");
     }
 }

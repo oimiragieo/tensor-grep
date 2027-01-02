@@ -1262,9 +1262,6 @@ pub(crate) fn run_validation_command(
 
         if timed_out {
             let mut cleanup_details = Vec::new();
-            if tensor_grep_rs::interrupt::interrupted() {
-                cleanup_details.push("stopped by a signal".to_string());
-            }
             if let Err(error) = &termination_result {
                 cleanup_details.push(format!("process-tree cleanup failed: {error}"));
             }
@@ -1296,9 +1293,11 @@ pub(crate) fn run_validation_command(
                 stdout: stdout
                     .map(|captured| String::from_utf8_lossy(&captured.bytes).to_string())
                     .unwrap_or_default(),
-                stderr: format!(
-                    "validation command exceeded {timeout_ms}ms timeout{cleanup_detail}"
-                ),
+                stderr: if tensor_grep_rs::interrupt::interrupted() {
+                    format!("validation command stopped by a signal{cleanup_detail}")
+                } else {
+                    format!("validation command exceeded {timeout_ms}ms timeout{cleanup_detail}")
+                },
             };
         }
 
