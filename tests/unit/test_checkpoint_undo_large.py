@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from tensor_grep.cli import checkpoint_store
+from tensor_grep.cli import checkpoint_scope, checkpoint_store
+from tensor_grep.cli.apply_rollback import roll_back_failed_apply
 from tensor_grep.cli.main import app
 from tests.helpers.checkpoint_creation import requires_checkpoint_creation
 
@@ -121,13 +126,19 @@ def test_a_rollback_leaves_an_edit_made_in_a_restored_file(
     else:
         (root / name).write_bytes(b"edited")
     (root / "z.txt").write_bytes(b"edited")
-    # Written in place, so the file keeps its number.
-    _fail_on(monkeypatch, "z.txt", lambda: (root / name).write_bytes(b"mine"))
+
+    def edit_in_place() -> None:  # same number, size and time: only the content differs
+        info = (root / name).stat()
+        assert info.st_size == len(b"mine!")
+        (root / name).write_bytes(b"mine!")
+        os.utime(root / name, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    _fail_on(monkeypatch, "z.txt", edit_in_place)
 
     with pytest.raises(checkpoint_store.CheckpointUndoUnsafeError, match="incomplete"):
         checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
 
-    assert (root / name).read_bytes() == b"mine"
+    assert (root / name).read_bytes() == b"mine!"
 
 
 @requires_checkpoint_creation
@@ -244,3 +255,199 @@ def test_a_changed_file_with_a_long_name_is_restored(
     checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
 
     assert (root / name).read_bytes() == b"saved"
+
+
+def _said(exc: BaseException) -> str:
+    return " ".join([str(exc), *getattr(exc, "__notes__", ())])
+
+
+@requires_checkpoint_creation
+def test_a_saved_copy_shares_no_file_with_a_project_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, checkpoint_id = _project(tmp_path, {"a.txt": "a", "z.txt": "z"})
+    (root / "a.txt").write_bytes(b"edited a")
+    (root / "z.txt").write_bytes(b"edited z")
+    with monkeypatch.context() as patched:
+        _fail_on(patched, "z.txt")
+        with pytest.raises(OSError, match="disk full"):
+            checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+        [first] = _saved_folders(root)
+        (root / "a.txt").write_bytes(b"edited again")
+        with pytest.raises(OSError, match="disk full"):
+            checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+    [second] = set(_saved_folders(root)) - {first}
+    os.replace(second / "z.txt", root / "z.txt")
+    with (root / "z.txt").open("ab") as handle:
+        handle.write(b" and more")
+
+    assert (first / "z.txt").read_bytes() == b"edited z"
+    checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+    assert (root / "z.txt").read_bytes() == b"z"
+
+
+@requires_checkpoint_creation
+def test_a_hard_link_to_a_project_file_is_no_copy(tmp_path: Path) -> None:
+    root, checkpoint_id = _project(tmp_path, {"a.txt": "a", "b.txt": "same"})
+    saved = root / ".tensor-grep" / "checkpoints" / "saved"
+    planted = saved / "99999999999999-ffff"
+    checkpoint_scope._private_folder(saved)
+    checkpoint_scope._private_folder(planted)
+    (root / "a.txt").write_bytes(b"same")
+    os.link(root / "b.txt", planted / "a.txt")
+
+    result = checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    assert Path(result.saved_folder) != planted
+    assert (Path(result.saved_folder) / "a.txt").stat().st_nlink == 1
+
+
+@requires_checkpoint_creation
+def test_a_folder_that_others_can_reach_is_not_reused_as_it_is(tmp_path: Path) -> None:
+    root, checkpoint_id = _project(tmp_path, {"a.txt": "a"})
+    saved = root / ".tensor-grep" / "checkpoints" / "saved"
+    checkpoint_scope._private_folder(saved)
+    planted = saved / "99999999999999-ffff"
+    # Made outside, so it has the usual access and not what saved/ passes on.
+    lax = tmp_path / "lax"
+    lax.mkdir()
+    lax.chmod(0o755)
+    (lax / "a.txt").write_bytes(b"edited")
+    lax.rename(planted)
+    (root / "a.txt").write_bytes(b"edited")
+
+    result = checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    if sys.platform == "win32":
+        assert Path(result.saved_folder) != planted
+    else:
+        assert stat.S_IMODE(Path(result.saved_folder).stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows asks the access list")
+def test_a_folder_of_another_user_is_not_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "getuid", lambda: tmp_path.stat().st_uid + 1)
+
+    assert not checkpoint_scope._is_private(tmp_path)
+
+
+@requires_checkpoint_creation
+def test_a_changed_mode_alone_is_restored(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "a.txt").write_bytes(b"a")
+    (root / "a.txt").chmod(0o444)
+    checkpoint_id = checkpoint_store.create_checkpoint(str(root)).checkpoint_id
+    (root / "a.txt").chmod(0o644)
+
+    result = checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    assert result.restored_files == 1
+    assert not (root / "a.txt").stat().st_mode & stat.S_IWUSR
+
+
+def _swap_for_a_link(root: Path) -> None:
+    """``sub`` becomes a link to a folder of the project that holds the same content."""
+    (root / "sub").rename(root / "moved")
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(root / "moved"), str(root / "sub"))
+    else:
+        (root / "sub").symlink_to(root / "moved", target_is_directory=True)
+
+
+@requires_checkpoint_creation
+def test_a_folder_that_became_a_link_refuses_even_when_nothing_differs(tmp_path: Path) -> None:
+    root, checkpoint_id = _project(tmp_path, {"a.txt": "a", "sub/c.txt": "c"})
+    (root / "a.txt").write_bytes(b"edited")
+    _swap_for_a_link(root)
+
+    with pytest.raises(checkpoint_store.CheckpointUndoUnsafeError, match="'sub' is now"):
+        checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    assert (root / "a.txt").read_bytes() == b"edited"
+
+
+@pytest.mark.parametrize("mapping", [True, False], ids=["policy", "failed-apply"])
+@requires_checkpoint_creation
+def test_a_rollback_ignores_a_link_elsewhere(tmp_path: Path, mapping: bool) -> None:
+    root, checkpoint_id = _project(tmp_path, {"a.txt": "a", "sub/c.txt": "c"})
+    (root / "a.txt").write_bytes(b"edited")
+    _swap_for_a_link(root)
+    ours = {os.path.normcase(str(root.resolve() / "a.txt")): hashlib.sha256(b"edited").digest()}
+
+    checkpoint_store.undo_checkpoint(
+        checkpoint_id, str(root), only_rewritten=ours if mapping else True
+    )
+
+    assert (root / "a.txt").read_bytes() == b"a"
+
+
+@pytest.mark.parametrize("ending", ["success", "failure", "incomplete"])
+@requires_checkpoint_creation
+def test_a_staging_folder_that_stays_does_not_hide_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    root, checkpoint_id = _project(tmp_path, {"held.txt": "saved", "z.txt": "z"})
+    (root / "held.txt").write_bytes(b"edited")
+    (root / "z.txt").write_bytes(b"edited")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    unlink = os.unlink
+
+    def held(path: str, *args: object, **kwargs: object) -> None:
+        if os.path.basename(path) == "held.txt":  # what another program holds open
+            raise OSError(errno.EBUSY, "in use")
+        unlink(path, *args, **kwargs)
+
+    if ending != "success":
+        edit = (lambda: (root / "held.txt").write_bytes(b"mine!")) if ending == "incomplete" else None
+        _fail_on(monkeypatch, "z.txt", edit or (lambda: None))
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "unlink", held)
+        if ending == "success":
+            result = checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+            assert result.restored_files == 2 and result.saved_folder
+            return
+        with pytest.raises(OSError if ending == "failure" else RuntimeError) as caught:
+            checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    [folder] = _saved_folders(root)
+    assert str(folder) in _said(caught.value)
+    assert ("disk full" if ending == "failure" else "incomplete") in str(caught.value)
+
+
+@pytest.mark.parametrize("ending", ["failure", "incomplete"])
+@requires_checkpoint_creation
+def test_a_failed_rollback_names_the_copies_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    root, checkpoint_id = _project(tmp_path, {"a.txt": "a", "z.txt": "z"})
+    (root / "a.txt").write_bytes(b"edited")
+    (root / "z.txt").write_bytes(b"edited")
+    mine = (root / "a.txt").write_bytes
+    _fail_on(monkeypatch, "z.txt", (lambda: mine(b"mine!")) if ending == "incomplete" else lambda: None)
+    payload = {"error": {"message": "apply failed."}}
+
+    roll_back_failed_apply(payload, {"checkpoint_id": checkpoint_id}, str(root), set())
+
+    [folder] = _saved_folders(root)
+    assert str(folder) in payload["error"]["message"]
+
+
+@pytest.mark.parametrize("name", ["n" * 252])
+@requires_checkpoint_creation
+def test_a_cut_link_copy_name_is_reported(tmp_path: Path, name: str) -> None:
+    root, checkpoint_id = _project(tmp_path, {name: "saved"})
+    (root / name).unlink()
+    try:
+        (root / name).symlink_to("elsewhere")
+    except OSError:
+        pytest.skip("symlink creation requires privilege on this platform")
+
+    result = checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    [copy] = [path.name for path in Path(result.saved_folder).iterdir()]
+    assert result.saved_files == [f"{name} (kept as {copy})"]

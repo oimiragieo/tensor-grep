@@ -1227,7 +1227,9 @@ def undo_checkpoint(
         kept_paths = unsaved_paths(root, snapshot_dir, metadata, new_paths)
 
     staging_pairs: list[tuple[Path, Path, bool]] = []  # staged, target, is_dir_symlink
-    staging_dir_obj = tempfile.TemporaryDirectory(prefix="tg-undo-staging-")
+    staging_dir_obj = tempfile.TemporaryDirectory(
+        prefix="tg-undo-staging-", ignore_cleanup_errors=True  # must not hide how undo ended
+    )
     try:
         staging_root = Path(staging_dir_obj.name)
 
@@ -1269,7 +1271,9 @@ def undo_checkpoint(
         writes = [(s.relative_to(staging_root).as_posix(), t, s) for s, t, _ in staging_pairs]
         touched = [rel for rel, *_ in writes] + [rel for rel, _ in removals]
         diverged_paths = sorted(set(diverged_paths).intersection(touched))
-        if folder := linked_parent(root, [*entries, *touched]):
+        # A rollback writes only its own files, so a link elsewhere is none of its business.
+        checked = [*entries, *touched] if only_rewritten is False else touched
+        if folder := linked_parent(root, checked):
             raise CheckpointUndoUnsafeError(
                 f"Undo was refused: {folder!r} is now a symlink or junction, so restoring would "
                 "change files elsewhere. Move it away and retry. No files were modified.",
@@ -1282,11 +1286,14 @@ def undo_checkpoint(
             try:
                 saved = save_current(root, _checkpoint_storage_dir(root), doomed)
             except (OSError, ValueError) as exc:
-                raise CheckpointUndoUnsafeError(
+                refused = CheckpointUndoUnsafeError(
                     f"Undo was refused: a copy of the current files could not be kept ({exc}). "
-                    + " ".join(["No files were modified.", *getattr(exc, "__notes__", ())]),
+                    "No files were modified.",
                     path=str(getattr(exc, "filename", None) or root),
-                ) from exc
+                )
+                for note in getattr(exc, "__notes__", ()):
+                    refused.add_note(note)
+                raise refused from exc
 
         # --- COMMIT PHASE (mutate working tree only after all copies succeed) ---
         # At this point every file to be restored lives in the staging dir.
@@ -1439,15 +1446,16 @@ def undo_checkpoint(
             if rollback_failures:
                 failed_path = rollback_failures[0]
                 cause = overwrite_error if overwrite_error is not None else original_error
-                raise CheckpointUndoUnsafeError(
+                incomplete = CheckpointUndoUnsafeError(
                     "Checkpoint undo rollback is incomplete. Original files could not all be "
                     f"restored safely; check {failed_path} before retrying."
                     + save_unrestored(
                         root, rollback_failures, committed_removes, committed_overwrites
-                    )
-                    + saved.where(),
+                    ),
                     path=str(failed_path),
-                ) from cause
+                )
+                saved.name_in(incomplete)
+                raise incomplete from cause
             if overwrite_error is not None:
                 raise overwrite_error from original_error
             if rollback_interruptions:

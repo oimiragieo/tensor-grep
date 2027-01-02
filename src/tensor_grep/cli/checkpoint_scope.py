@@ -133,7 +133,8 @@ def _is_private(folder: Path) -> bool:
 
 def _holds(root: Path, copy: Path, content: bytes) -> bool:
     try:
-        return read_confined(root, copy, len(content), require_single_link=False) == content
+        # A hard link is no copy: an edit under its other name would change it.
+        return read_confined(root, copy, len(content), require_single_link=True) == content
     except (OSError, ValueError):
         return False
 
@@ -149,26 +150,20 @@ def _new_folder(root: Path, base: Path) -> Path:
 def _keep(root: Path, base: Path, needed: list[tuple[str, bytes]]) -> Path:
     """The folder that holds every (name, content) of ``needed``.
 
-    A retry of a failed undo finds them in an earlier folder and writes nothing. Otherwise a
-    new folder links to the copies that exist and writes the others. Nothing is ever replaced.
+    A retry of a failed undo finds them in an earlier folder and writes nothing. Otherwise
+    every copy is written into a new folder. Nothing is ever replaced.
     """
     if found := linked_parent(root, [(base / "x").relative_to(root).as_posix()]):
         raise OSError(f"{found!r} is a link")
     _private_folder(base)
     _keep_git_away(root, base)  # before any copy, also where an earlier folder is reused
-    earlier: dict[str, Path] = {}
     # shortcut: only the three newest folders are searched; more if retries alternate more
     old = sorted((p for p in base.iterdir() if p.is_dir()), reverse=True)[:3]
     for folder in old:
         if linked_parent(root, [(folder / "x").relative_to(root).as_posix()]):
             continue
-        if not _is_private(folder):
-            continue
-        held = [(name, folder / name) for name, data in needed if _holds(root, folder / name, data)]
-        if len(held) == len(needed):
+        if _is_private(folder) and all(_holds(root, folder / name, data) for name, data in needed):
             return folder
-        for name, copy in held:
-            earlier.setdefault(name, copy)
     from tensor_grep.cli import checkpoint_undo_io
 
     new = _new_folder(root, base)
@@ -176,12 +171,6 @@ def _keep(root: Path, base: Path, needed: list[tuple[str, bytes]]) -> Path:
         for name, content in needed:
             copy = new / name
             copy.parent.mkdir(parents=True, exist_ok=True)
-            if name in earlier:
-                try:
-                    os.link(earlier[name], copy)
-                    continue
-                except OSError:
-                    pass  # no hard links on this drive
             checkpoint_undo_io._write_for_this_user(root, copy, content)
     except (OSError, ValueError) as exc:
         exc.add_note(f"Some copies are in {new}.")
@@ -239,8 +228,10 @@ def save_current(
             kept = os.fsencode(os.readlink(snapshot)) if link else snapshot.read_bytes()
             if kept == content:
                 continue
-        needed.append((_link_copy_name(rel, taken) if link else rel, content))
-        saved.files.append(rel)
+        name = _link_copy_name(rel, taken) if link else rel
+        needed.append((name, content))
+        cut = not name.startswith(rel)  # a long link name does not fit with ".link" after it
+        saved.files.append(f"{rel} (kept as {name.rpartition('/')[2]})" if cut else rel)
     if needed:
         saved.folder = _keep(root, storage / "saved", needed)
     saved.files.sort()
