@@ -91,6 +91,7 @@ const CODE_TEMPLATES: &[&str] = &[
     "uv run --no-sync lint $file",
 ];
 const DATA: &str = "tool $file";
+const FILE_FIRST: &str = "eslint $file --fix";
 
 const DATA_TEMPLATES: &[&str] = &[
     "eslint $file",
@@ -270,34 +271,37 @@ fn the_rows_for_characters_outside_ascii() {
     }
 }
 
-/// Normal tools: the name is an argument of its own, and no program reads it as code.
+/// Known checking tools with the name as an argument of its own, nothing before it but a
+/// subcommand or a flag that takes no value.
 const TOOLS: &[&str] = &[
     "eslint --fix $file",
     "ruff check --fix $file",
     "black --check $file",
-    "mypy --strict $file",
+    "mypy.exe --strict $file",
     "python -B -m ruff --fix $file",
     "python -m mypy --strict $file",
-    "py -3 -m mypy --strict $file",
-    "uv run --no-sync mypy --strict $file",
 ];
 
-/// The program reads an argument as code or as a command.
-const RUNNERS: &[&str] = &[
+/// Everything else: a program that may read an argument as code, one that is not on the list, or
+/// an option before the name that may take it as its value.
+const OTHERS: &[&str] = &[
     r#"sh -c "cat $file""#,
-    r#"bash.exe -lc "cat $file""#,
     r#"python -c "print('$file')""#,
     "python3.12 --check $file",
     r#"node -e "f('$file')""#,
     r#"env sh -c "cat $file""#,
-    r#"uv run python -c "print('$file')""#,
-    "npx --yes node --check $file",
     "xargs -0 cat $file",
-    "find . -newer $file",
-    "sudo -n cat $file",
-    "timeout -k 1 5 cat $file",
+    "sometool --check $file",
+    "uv run mypy --strict $file",
+    "npx eslint --fix $file",
     "python -m timeit --setup $file",
+    "eslint -c $file",
+    "eslint --config $file",
+    "eslint --rulesdir $file",
+    "eslint --resolve-plugins-relative-to $file",
+    "eslint --max-warnings 0 $file",
     "eslint --fix=$file",
+    "prettier --plugin $file",
 ];
 
 /// Whether `template`, typed in `working`, takes `file` of a tree made below a new folder.
@@ -328,7 +332,7 @@ fn below(above: &str, template: &str) -> bool {
 }
 
 #[test]
-fn a_normal_tool_takes_a_name_below_the_users_own_folders() {
+fn a_checking_tool_takes_a_name_below_the_users_own_folders() {
     for above in [
         "a (b)",
         "o'brien",
@@ -337,7 +341,7 @@ fn a_normal_tool_takes_a_name_below_the_users_own_folders() {
         "\u{ff08}\u{65b0}\u{ff09}",
         "a\u{3000}b",
     ] {
-        for template in TOOLS.iter().chain(&[DATA]) {
+        for template in TOOLS.iter().chain(&[FILE_FIRST]) {
             assert!(below(above, template), "{above} {template}");
         }
     }
@@ -375,9 +379,9 @@ fn what_a_code_page_turns_into_syntax_is_refused_above_the_project_too() {
 }
 
 #[test]
-fn a_program_that_runs_code_has_the_whole_path_checked() {
+fn every_other_command_has_the_whole_path_checked() {
     for above in ["a (b)", "o'brien", "R&D", "a;b"] {
-        for template in RUNNERS {
+        for template in OTHERS {
             assert!(!below(above, template), "{above} {template}");
         }
     }
@@ -387,7 +391,12 @@ fn a_program_that_runs_code_has_the_whole_path_checked() {
 fn folder_names_inside_a_repository_still_count() {
     for name in ["a (b)/x.py", "app/(group)/page.tsx", "a;b/x.py"] {
         let file = format!("up/project/{name}");
-        assert!(takes(&file, "up/project", &["up/project"], DATA), "{name}");
+        for template in [DATA, FILE_FIRST] {
+            assert!(
+                takes(&file, "up/project", &["up/project"], template),
+                "{name}"
+            );
+        }
         for template in TOOLS {
             assert!(
                 !takes(&file, "up/project", &["up/project"], template),
@@ -405,7 +414,7 @@ fn a_git_folder_inside_a_crafted_folder_does_not_hide_its_name() {
     assert!(!takes(file, "project", &["project/a;b"], template));
     // The user stands in it: a folder of their own now, for a normal tool only.
     assert!(takes(file, "project/a;b", &["project/a;b"], template));
-    assert!(!takes(file, "project/a;b", &["project/a;b"], RUNNERS[0]));
+    assert!(!takes(file, "project/a;b", &["project/a;b"], OTHERS[0]));
     // It is a submodule: the outer repository decides.
     assert!(!takes(
         file,

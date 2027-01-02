@@ -571,15 +571,18 @@ complete argument, not the program, with no option (`python -m` before a checkin
 `watch`, `just`) before it. Elsewhere only letters, digits and `_ . / -` (on Windows also `\` and
 `:`, and only ASCII) are accepted, and the command is reported as failed without running. The name
 is judged relative to the outermost of the repository root (`.git` or `.jj`), the working folder and
-the current folder that holds the file. Above that folder, a program that only takes the name (the
-placeholder is a complete argument, and no argument is a shell, interpreter or runner such as `sh`,
-`python`, `node`, `awk`, `sed`, `env`, `xargs`, `find`, `timeout`, `sudo`, `make` or `ssh`, with a
-version or `.exe` suffix too; the arguments of `python -m` a checking module are the module's) is
-refused only for `$(`, `${` and a backtick, and on Windows for a character the code page turns into
-a quote, backslash, `$`, backtick, `%`, `&`, `|`, `<`, `>`, `^`, a control character or a space
-(U+3000 excepted: the argument is quoted). A program that is not on that list counts as a normal
-tool. Every other command, and a batch file for the code page, has the whole path checked: none of
-``$ ` " ' ; & | < > ( )`` or a line break where only a plain name is accepted.
+the current folder that holds the file. Above that folder, looser rules hold only for a known checking
+tool (`eslint`, `prettier`, `stylelint`, `biome`, `tsc`, `ruff`, `black`, `isort`, `flake8`,
+`pylint`, `mypy`, `pyright`, `bandit`, `rustfmt`, `gofmt`, `golangci-lint`, `clang-format`,
+`clang-tidy`, `shellcheck`, `rubocop`, with or without `.exe`/`.cmd`, or `python -m` a checking
+module) whose placeholder is an argument of its own with nothing before it but `check`, `format`,
+`run`, `lint`, `ci`, `--`, `--check`, `--fix`, `--strict`, `--diff`, `--write`, `--quiet`,
+`--verbose` or `--no-cache`. Such a command is refused there only for `$(`, `${` and a backtick,
+and on Windows for a character the code page turns into a quote, backslash, `$`, backtick, `%`,
+`&`, `|`, `<`, `>`, `^`, a control character or a space (U+3000 excepted: the argument is quoted).
+Every other command, wrappers such as `npx` and `uv run` included, and a batch file for the code
+page, has the whole path checked: none of ``$ ` " ' ; & | < > ( )`` or a line break where only a
+plain name is accepted. Put `$file` directly after the program, or rename the folder.
 Folder names inside the project count: `app/(group)/page.tsx` needs `$file` first
 (`eslint $file --fix`). The command receives the absolute path, so a name cannot
 start like an option. On Windows a name that is not plain stands in double quotes, and a name is

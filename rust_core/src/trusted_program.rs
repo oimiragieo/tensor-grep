@@ -293,90 +293,82 @@ fn runs_its_arguments(argument: &str) -> bool {
         || name.ends_with("make")
 }
 
-/// Programs that read an argument as code or as a command, beside those of `runs_its_arguments`.
-/// `apply_policy.py` holds the same list.
-const CODE_RUNNERS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "cmd",
-    "powershell",
-    "pwsh",
-    "python",
-    "pythonw",
-    "py",
-    "node",
-    "perl",
-    "ruby",
-    "php",
-    "deno",
-    "bun",
-    "lua",
-    "rscript",
-    "awk",
-    "gawk",
-    "sed",
-    "env",
-    "xargs",
-    "find",
-    "nohup",
-    "timeout",
-    "time",
-    "sudo",
-    "make",
-    "ssh",
-    "eval",
+/// Checking and formatting tools that only read the files named to them. `apply_policy.py` holds
+/// the same lists.
+const CHECKING_TOOLS: &[&str] = &[
+    "eslint",
+    "prettier",
+    "stylelint",
+    "biome",
+    "tsc",
+    "ruff",
+    "black",
+    "isort",
+    "flake8",
+    "pylint",
+    "mypy",
+    "pyright",
+    "bandit",
+    "rustfmt",
+    "gofmt",
+    "golangci-lint",
+    "clang-format",
+    "clang-tidy",
+    "shellcheck",
+    "rubocop",
 ];
 
-/// Whether the name reaches the program only as an argument of its own: every placeholder is a
-/// complete argument, and no argument names a program that runs code or commands. The arguments
-/// of `python -m MODULE`, for a checking module, are the module's.
-fn takes_it_as_an_argument(template: &[String]) -> bool {
-    let placed_alone = template.iter().enumerate().all(|(index, argument)| {
-        !(argument.contains("$file") || argument.contains("{file}"))
-            || (index > 0 && (argument == "$file" || argument == "{file}"))
-    });
-    if !placed_alone {
-        return false;
-    }
-    for (index, argument) in template.iter().enumerate() {
-        let name = base_name(argument);
-        let name = [".exe", ".com", ".cmd", ".bat"]
-            .iter()
-            .find_map(|suffix| name.strip_suffix(suffix))
-            .unwrap_or(&name);
-        let unversioned = name.trim_end_matches(|c: char| c.is_ascii_digit() || ".-".contains(c));
-        if runs_its_arguments(argument) || CODE_RUNNERS.contains(&unversioned) {
-            return is_python(argument) && hands_over_to_a_module(&template[index + 1..]);
-        }
-    }
-    true
-}
+/// What may stand between such a tool and the name: subcommands, and flags that take no value.
+const BEFORE_THE_NAME: &[&str] = &[
+    "check",
+    "format",
+    "run",
+    "lint",
+    "ci",
+    "--",
+    "--check",
+    "--fix",
+    "--strict",
+    "--diff",
+    "--write",
+    "--quiet",
+    "--verbose",
+    "--no-cache",
+];
 
-/// Whether Python's arguments start with its own options and then `-m` with a checking module.
-fn hands_over_to_a_module(arguments: &[String]) -> bool {
-    let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
-        let Some(flags) = argument.strip_prefix('-').filter(|f| !f.starts_with('-')) else {
+/// Whether a known checking tool gets the name as an argument of its own: the program, or
+/// `python -m` with a checking module, then only `BEFORE_THE_NAME` up to each placeholder.
+fn takes_it_as_an_argument(template: &[String]) -> bool {
+    let Some((program, mut arguments)) = template.split_first() else {
+        return false;
+    };
+    if is_python(program) {
+        let Some(at) = arguments.iter().position(|argument| argument == "-m") else {
             return false;
         };
-        if flags.starts_with(['W', 'X']) {
-            if flags.len() == 1 {
-                arguments.next();
-            }
-        } else if let Some((before, attached)) = flags.split_once('m') {
-            let module = match attached {
-                "" => arguments.next().map(String::as_str),
-                attached => Some(attached),
-            };
-            return !before.contains('c')
-                && module.is_some_and(|module| READING_MODULES.contains(&module));
-        } else if flags.contains('c') {
+        let flags = ["-B", "-u", "-I", "-E", "-3"];
+        let module = arguments.get(at + 1).map(String::as_str);
+        if !arguments[..at].iter().all(|a| flags.contains(&a.as_str()))
+            || !module.is_some_and(|module| READING_MODULES.contains(&module))
+        {
+            return false;
+        }
+        arguments = &arguments[at + 2..];
+    } else {
+        let name = base_name(program);
+        let name = name.strip_suffix(".exe").or(name.strip_suffix(".cmd"));
+        if !CHECKING_TOOLS.contains(&name.unwrap_or(&base_name(program))) {
             return false;
         }
     }
-    false
+    let alone = |argument: &String| argument == "$file" || argument == "{file}";
+    arguments.iter().enumerate().all(|(index, argument)| {
+        !(argument.contains("$file") || argument.contains("{file}"))
+            || (alone(argument)
+                && arguments[..index]
+                    .iter()
+                    .all(|before| alone(before) || BEFORE_THE_NAME.contains(&before.as_str())))
+    })
 }
 
 /// A file name made of these means the same inside code as outside it. ASCII on Windows, where a
@@ -503,8 +495,8 @@ pub fn inserted_name_refusal(
     let name = if refused { inserted } else { below };
     (needs_plain_name(template) && (refused || !is_plain_name(name))).then(|| {
         format!(
-            "the file name '{name}' is not plain. Put $file before the tool's own options, as \
-             in eslint $file --fix; not for interpreters such as python, node, sh, perl, php or \
+            "the file name '{name}' is not plain. Put $file directly after the program, as in \
+             eslint $file --fix, or rename the folder or file; not for interpreters such as python, node, sh, perl, php or \
              ruby, which would run the file. python -m mypy $file and a few other checking \
              modules are accepted. After eval, PowerShell, cmd, ssh, wsl, make, just, parallel \
              or watch only plain names are accepted"
