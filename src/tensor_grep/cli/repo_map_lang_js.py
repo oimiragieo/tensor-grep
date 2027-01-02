@@ -16,6 +16,8 @@ import importlib
 import os
 import re
 import sys
+import time
+from bisect import bisect_right
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -277,6 +279,47 @@ def _js_ts_lines_inside_text(path: Path) -> set[int]:
     return lines
 
 
+# Every quote and the text up to the next one on its line; overlapping, so none is paired away.
+_JS_TS_QUOTED_TEXT = re.compile(rb"""(?=["']([^"'\n]*)["'])""")
+
+
+def _js_ts_quoted_spans(root: Any) -> list[tuple[int, int]]:
+    """Byte spans of comments and template text (not the code in `${...}`), in order."""
+    spans: list[tuple[int, int]] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "comment":
+            spans.append((node.start_byte, node.end_byte))
+        elif node.type == "template_string":
+            start = node.start_byte
+            for child in node.children:
+                if child.type == "template_substitution":
+                    spans.append((start, child.start_byte))
+                    start = child.end_byte
+                    stack.append(child)
+            spans.append((start, node.end_byte))
+        else:
+            stack.extend(node.children)
+    return sorted(spans)
+
+
+def _js_ts_specifiers_in_code(path: Path) -> set[bytes] | None:
+    """Every quoted text of `path` outside comments and templates; None without a grammar."""
+    parsed = _self._parsed_source_and_tree(str(path))
+    if parsed is None:
+        return None
+    _source, source_bytes, tree = parsed
+    spans = _js_ts_quoted_spans(tree.root_node)
+    starts = [start for start, _end in spans]
+    found: set[bytes] = set()
+    for match in _JS_TS_QUOTED_TEXT.finditer(source_bytes):
+        index = bisect_right(starts, match.start()) - 1
+        if index < 0 or match.start() >= spans[index][1]:
+            found.add(match.group(1))
+    return found
+
+
 def _js_ts_import_name(path: Path) -> str:
     """The last segment an import uses for `path`: no extension; an index goes by its folder."""
     name = path.name
@@ -287,7 +330,9 @@ def _js_ts_import_name(path: Path) -> str:
 
 def _js_ts_declaration_or_data_files(written: Path) -> list[Path]:
     """Files that satisfy an import of `written` but are not JS/TS sources."""
-    declaration = {".js": ".d.ts", ".mjs": ".d.mts", ".cjs": ".d.cts"}.get(written.suffix.lower())
+    declaration = {".js": ".d.ts", ".jsx": ".d.ts", ".mjs": ".d.mts", ".cjs": ".d.cts"}.get(
+        written.suffix.lower()
+    )
     if declaration:
         return [written.with_name(written.stem + declaration)]
     endings = (".d.ts", ".d.mts", ".d.cts", ".json")
@@ -298,28 +343,47 @@ def _js_ts_declaration_or_data_files(written: Path) -> list[Path]:
     ]
 
 
-def _js_ts_has_unresolved_relative_import(path: Path, target: Path) -> bool:
-    """Whether `path` has an import that resolves to no file and could have meant `target`."""
+def _js_ts_has_unresolved_relative_import(
+    path: Path, target: Path, *, deadline_monotonic: float | None = None
+) -> bool | None:
+    """Whether `path` has an import that resolves to no file and could have meant `target`.
+
+    None when the deadline passed before the answer was known."""
     wanted = _js_ts_import_name(target)
-    inside_text: set[int] | None = None
+    index_target = target.stem.removesuffix(".d") == "index"
+    seen: set[str] = set()
+    scanned = False
+    in_code: set[bytes] | None = None
     for entry in _js_ts_imports_with_lines(path):
-        module = str(entry.get("module", "")).split("?", 1)[0]
-        joined = join_project_path(path.parent, module) if module.startswith(".") else None
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return None
+        specifier = str(entry.get("module", ""))
+        if not specifier.startswith(".") or specifier in seen:
+            continue
+        seen.add(specifier)
+        module = specifier.split("?", 1)[0]
+        # By the text alone first: most imports name something else and need no file system.
+        last = Path(module.rstrip("/").rsplit("/", 1)[-1])
+        if last.stem.removesuffix(".d") not in {"", "..", "index"}:
+            if _js_ts_import_name(last) != wanted:
+                continue
+        if not scanned:
+            scanned, in_code = True, _js_ts_specifiers_in_code(path)
+        if in_code is not None and specifier.encode("utf-8", "replace") not in in_code:
+            continue
+        joined = join_project_path(path.parent, module)
         if not joined:
             continue
         written = Path(_resolved_path_str(str(joined)))
-        if _js_ts_import_name(written) != wanted:
+        # `../dist/index.js` may be a build of `src/index.ts`: an explicit index names the file.
+        if _js_ts_import_name(written) != wanted and not (index_target and written.stem == "index"):
             continue
         candidates = [
             written,
             *_js_ts_module_candidates(path, module)["paths"],
             *_js_ts_declaration_or_data_files(written),
         ]
-        if any(_self._is_file_with_receipt(candidate) for candidate in candidates):
-            continue
-        if inside_text is None:
-            inside_text = _js_ts_lines_inside_text(path)
-        if entry["line"] not in inside_text:
+        if not any(_self._is_file_with_receipt(candidate) for candidate in candidates):
             return True
     return False
 

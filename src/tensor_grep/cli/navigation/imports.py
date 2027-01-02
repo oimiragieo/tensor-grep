@@ -610,7 +610,13 @@ def build_file_importers_from_map(
             if deadline_monotonic is not None and _repo_map.time.monotonic() >= deadline_monotonic:
                 deadline_hit = True
                 break
-            if _js_ts_has_unresolved_relative_import(_repo_map.Path(candidate), resolved_file):
+            unresolved = _js_ts_has_unresolved_relative_import(
+                _repo_map.Path(candidate), resolved_file, deadline_monotonic=deadline_monotonic
+            )
+            if unresolved is None:
+                deadline_hit = True
+                break
+            if unresolved:
                 unresolved_js_ts.append(candidate)
     edges.sort(key=lambda item: (str(item["file"]), int(item.get("line", 0) or 0)))
 
