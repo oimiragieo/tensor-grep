@@ -217,11 +217,16 @@ def _js_ts_module_candidates(
     module_name: str,
     repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
+    # `?raw`, `?worker`, `?url` are for the bundler; a leading `#` names a package import.
+    module_name = module_name.split("?", 1)[0]
     if module_name.startswith("."):
         # Fix B: same (importer_path, module_name) pair recurs across many definition_file
         # iterations of caller_scan -- cache the resolve() by string.
         joined = join_project_path(importer_path.parent, module_name)
         paths = _js_ts_candidate_files(Path(_resolved_path_str(str(joined)))) if joined else []
+        if module_name.rsplit("/", 1)[-1] in {"", ".", ".."}:  # a folder, never `<folder>.ts`
+            folder = Path(_resolved_path_str(str(joined))) if joined else None
+            paths = [path for path in paths if path.parent == folder and path.stem == "index"]
         return {
             "paths": paths,
             "provenance": [],
@@ -389,6 +394,23 @@ def _js_ts_has_unresolved_relative_import(
     return False
 
 
+def _js_ts_path_ends_with(definition_path: str, module_name: str) -> bool:
+    """The last-resort match for an alias no tsconfig at ROOT explains: by whole path segments."""
+    module_name = module_name.split("?", 1)[0]
+    if "/" not in module_name:
+        return _self._module_path_matches_definition(module_name, definition_path)
+    segments = [part for part in module_name.split("/") if part not in {"", ".", ".."}]
+    if not segments:
+        return False
+    segments[0] = segments[0].lstrip("@~#$")  # `@/x`, `~/x`: the alias is not a folder
+    stem, dot, suffix = segments[-1].rpartition(".")
+    if dot + suffix in _self._JS_TS_SUFFIXES:
+        segments[-1] = stem
+    segments = [os.path.normcase(part) for part in segments if part]
+    parts = _self._definition_module_parts(definition_path)
+    return bool(segments) and parts[-len(segments) :] == segments
+
+
 def _js_ts_module_match_details(
     importer_path: Path,
     module_name: str,
@@ -406,9 +428,7 @@ def _js_ts_module_match_details(
             "confidence": float(candidate_info["confidence"] or 1.0),
         }
 
-    if not module_name.startswith(".") and _self._module_path_matches_definition(
-        module_name, definition_path
-    ):
+    if not module_name.startswith(".") and _js_ts_path_ends_with(definition_path, module_name):
         return {
             "matched": True,
             "provenance": ["partial-resolution"],
@@ -784,7 +804,7 @@ _JS_NAME = r"[^\s{}*,;'\"()=]+"
 # One `import` / `export ... from` statement, over any number of lines. Every `\s*` is followed
 # by something it cannot match, so hostile input cannot make it backtrack for long.
 _JS_TS_STATEMENT_RE = re.compile(
-    rf"^[ \t]*(?:import\b\s*(?:type\s+)?(?:(?:{_JS_NAME}(?:\s*,)?\s*)?"
+    rf"(?:^|;)[ \t]*(?:import\b\s*(?:type\s+)?(?:(?:{_JS_NAME}(?:\s*,)?\s*)?"
     rf"(?:(?:\*\s*as\s+{_JS_NAME}|\{{[^{{}}]*\}})\s*)?from\s*)?"
     rf"|export\b\s*(?:type\s*)?(?:\*(?:\s*as\s+{_JS_NAME})?|\{{[^{{}}]*\}})\s*from\s*)"
     r"[\"'](?P<module>[^\"'\n]+)[\"']",
@@ -795,7 +815,10 @@ _JS_TS_ONE_LINE_RE = re.compile(
     r"^[ \t]*(?:import|export)\s+(?=\S).*?from\s+[\"'](?P<module>[^\"'\n]+)[\"']", re.MULTILINE
 )
 _JS_TS_CALL_RE = re.compile(r"\b(?:import|require)\s*\(")
-_JS_TS_LITERAL_ARGUMENT_RE = re.compile(r"""\s*["']([^"'\n]+)["']\s*(?:,\s*)?\)""")
+# The first argument when it is one string: comments may precede it, more arguments may follow.
+_JS_TS_LITERAL_ARGUMENT_RE = re.compile(
+    r"""\s*(?:/\*[^*\n]{0,200}\*/\s*)*["']([^"'\n]+)["']\s*[,)]"""
+)
 _JS_TS_ASSIGNED_REQUIRE_RE = re.compile(
     rf"[ \t]*(?:const|let|var)\s+(?:\{{[^}}]+\}}|{_JS_NAME})\s*=\s*require\s*\("
 )
@@ -805,7 +828,8 @@ def _js_ts_module_entries(text: str) -> list[dict[str, Any]]:
     """Every module `text` names, with the line its statement or call starts on.
 
     `text` has `\n` line ends. A call that is not `const x = require("y")` is `dynamic`, and
-    `dynamic_unresolved` when its argument is not one string literal; one call entry per line."""
+    `dynamic_unresolved` when its argument is not one string literal (one such entry per line,
+    and none beside a literal)."""
     newlines = [match.start() for match in re.finditer("\n", text)]
 
     def _line(offset: int) -> int:
@@ -817,25 +841,35 @@ def _js_ts_module_entries(text: str) -> list[dict[str, Any]]:
             line, module = _line(match.start()), match.group("module")
             statements.setdefault((line, module), {"module": module, "line": line})
 
-    calls: dict[int, dict[str, Any]] = {}
+    calls: dict[tuple[int, str], dict[str, Any]] = {}
+    seen_lines: set[int] = set()
     for match in _JS_TS_CALL_RE.finditer(text):
         line = _line(match.start())
-        if line in calls and not calls[line].get("dynamic_unresolved"):
-            continue
         literal = _JS_TS_LITERAL_ARGUMENT_RE.match(text, match.end())
         module = literal.group(1) if literal else ""
-        line_start = newlines[line - 2] + 1 if line > 1 else 0
-        if literal and _JS_TS_ASSIGNED_REQUIRE_RE.fullmatch(text, line_start, match.end()):
-            calls[line] = {"module": module, "line": line}
-        elif literal or line not in calls:
-            calls[line] = {
-                "module": module,
-                "line": line,
-                "dynamic": True,
-                "dynamic_unresolved": not literal,
-            }
+        # Only a line's first call can be `const x = require(...)`; one look keeps this linear.
+        first, line_start = line not in seen_lines, newlines[line - 2] + 1 if line > 1 else 0
+        seen_lines.add(line)
+        if (
+            literal
+            and first
+            and _JS_TS_ASSIGNED_REQUIRE_RE.fullmatch(text, line_start, match.end())
+        ):
+            calls[line, module] = {"module": module, "line": line}
+        else:
+            calls.setdefault(
+                (line, module),
+                {
+                    "module": module,
+                    "line": line,
+                    "dynamic": True,
+                    "dynamic_unresolved": not literal,
+                },
+            )
+    literal_lines = {line for line, module in calls if module}
+    kept = [entry for (line, module), entry in calls.items() if module or line not in literal_lines]
     # A stable sort keeps a line's statement ahead of its call.
-    return sorted([*statements.values(), *calls.values()], key=lambda entry: int(entry["line"]))
+    return sorted([*statements.values(), *kept], key=lambda entry: int(entry["line"]))
 
 
 _JS_TS_SYMBOL_KIND_BY_NODE_TYPE: dict[str, str] = {

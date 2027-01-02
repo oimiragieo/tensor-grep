@@ -269,7 +269,9 @@ def _scoped_repo_map_for_edit_plan_blast_radius(
                 continue
             imported_aliases: set[str] = set()
             for import_name in entry.get("imports", []):
-                imported_aliases.update(_repo_map._import_alias_candidates(str(import_name)))
+                imported_aliases.update(
+                    _repo_map._import_alias_candidates(str(import_name), importer)
+                )
             if definition_aliases & imported_aliases:
                 _add_file(importer)
             if len(selected_files) >= limit:
