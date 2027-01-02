@@ -605,6 +605,11 @@ def run_command(
             str(exc), pattern, search_path, json_mode=json_mode, backend_name=backend_name
         )
 
+    if not stdin:
+        from tensor_grep.cli.marked_text import disclose_unsearched_utf16
+
+        disclose_unsearched_utf16(all_results, search_path, candidate_files, cfg)
+
     # Filter matches
     if compiled_filter is not None:
         all_results.matches = [m for m in all_results.matches if compiled_filter.search(m.text)]
