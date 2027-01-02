@@ -154,11 +154,13 @@ Inspect provenance and `resolution_gaps` before interpreting an empty result.
 For JavaScript and TypeScript, compare `tg refs` and `tg callers` when the task
 requires both reference and call information; they answer different questions.
 
-For `tg blast-radius ... --json`, `blast_radius_score` is a bounded `0.0` to
-`1.0` evidence-density score derived from ranked files, direct callers, and
-related tests before output limiting. Use `affected_files` for the concrete
-file list and treat the score as a prioritization hint, not a correctness
-proof.
+For `tg blast-radius ... --json`, `blast_radius_score` is a `0.0` to `1.0` score
+of how many affected files and direct callers were found: 10 files or 20 callers
+score `0.4`, 25 files or 50 callers score `0.7`, and larger counts approach
+`1.0`. It does not measure how complete the search was. Use `affected_files` for
+the concrete file list and treat the score as a prioritization hint, not a
+correctness proof. `tg diff-impact` additionally rates a change at least `high`
+when its evidence is incomplete.
 
 For broad repo roots, read `scan_limit` before assuming the inventory is complete. If `no_match` is true on `defs` or `source`, treat the compact payload as a real miss and refine the symbol/query instead of scanning unrelated inventories.
 
