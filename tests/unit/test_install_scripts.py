@@ -140,7 +140,9 @@ def test_install_ps1_should_prepend_native_frontdoor_ahead_of_cmd_shim_dirs():
     assert "$managedPathDirs = @($frontdoorDir) + $shimDirs" in content
     assert (
         "$userPathParts = @($managedPathDirs + "
-        "($userPathParts | Where-Object { $managedPathDirs -notcontains $_ }))"
+        "($userPathParts | Where-Object "
+        "{ $managedPathDirs.TrimEnd('\\') -notcontains "
+        "[Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') }))"
     ) in content
     assert "$currentPathParts = @($managedPathDirs + " in content
     assert "$env:Path = ($currentPathParts -join ';')" in content
