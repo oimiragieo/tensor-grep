@@ -45,6 +45,33 @@ def test_the_case_rule_applies_inside_the_package(tmp_path: Path) -> None:
     assert _importers(root, "app/server.py") == []
 
 
+@pytest.mark.parametrize("init", ["from . import impl as dup\n", "import math as dup\n"])
+def test_an_import_in_the_package_wins_over_a_submodule(tmp_path: Path, init: str) -> None:
+    root = _project(tmp_path, init, "from app import dup", "dup.py", "impl.py")
+    assert _resolved(root) == ["__init__.py"]
+    assert _importers(root, "app/dup.py") == []
+
+
+@pytest.mark.parametrize("init", ["from . import dup\n", "from . import dup as dup\n"])
+def test_a_package_that_imports_its_submodule_keeps_it(tmp_path: Path, init: str) -> None:
+    root = _project(tmp_path, init, "from app import dup", "dup.py")
+    assert _resolved(root) == ["dup.py"]
+
+
+def test_a_package_file_over_the_parse_limit_is_not_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _project(tmp_path, "x = 1\n" * 200, "from app import dup", "dup.py")
+    monkeypatch.setenv("TENSOR_GREP_MAX_PARSE_BYTES", "500")
+    parsed: list[int] = []
+    parse = repo_map._cached_ast_parse
+    monkeypatch.setattr(
+        repo_map, "_cached_ast_parse", lambda text: parsed.append(len(text)) or parse(text)
+    )
+    assert _resolved(root) == ["dup.py"]
+    assert max(parsed) <= 500
+
+
 def test_every_submodule_is_listed(tmp_path: Path) -> None:
     root = _project(tmp_path, "", "from app import core, util", "core.py", "util.py")
     assert _resolved(root) == ["core.py", "util.py"]

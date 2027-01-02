@@ -40,6 +40,8 @@ def _python_submodule_file(directory: Path, name: str) -> Path | None:
 def _python_package_binds(init_file: Path, name: str) -> bool:
     """Whether the package's own code defines `name`, which then wins over a submodule."""
     try:
+        if _repo_map._file_size_with_receipt(init_file) > _repo_map._max_parse_bytes():
+            return False
         tree = _repo_map._cached_ast_parse(lang_registry.read_source_text(init_file))
     except (OSError, SyntaxError, UnicodeError):
         return False
@@ -64,8 +66,13 @@ def _python_package_binds(init_file: Path, name: str) -> bool:
             own = (node.level == 1 and not node.module) or (
                 not node.level and (node.module or "").split(".")[-1] == init_file.parent.name
             )
-            if not own:
-                bound = [alias.asname or alias.name for alias in node.names]
+            bound = [
+                alias.asname or alias.name
+                for alias in node.names
+                if not own or alias.asname not in {None, alias.name}
+            ]
+        elif isinstance(node, ast.Import):
+            bound = [alias.asname or alias.name.split(".")[0] for alias in node.names]
         elif isinstance(node, (ast.If, ast.Try)):
             statements.extend(ast.iter_child_nodes(node))
         elif isinstance(node, ast.ExceptHandler):
