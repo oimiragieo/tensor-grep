@@ -133,7 +133,8 @@ def test_the_copies_are_owner_only_and_the_text_output_names_them(root: Path) ->
     result = CliRunner().invoke(app, ["checkpoint", "undo", checkpoint_id, str(root)])
 
     assert result.exit_code == 0, result.output
-    [folder] = (root / ".tensor-grep" / "checkpoints" / "saved").iterdir()
+    saved = root / ".tensor-grep" / "checkpoints" / "saved"
+    [folder] = [path for path in saved.iterdir() if path.is_dir()]
     assert f"1 file(s) that undo replaced or removed in {folder}: a.txt" in result.output
     if sys.platform != "win32":
         assert folder.stat().st_mode & 0o777 == 0o700
@@ -225,3 +226,90 @@ def test_a_newline_in_a_name_cannot_forge_an_output_line(monkeypatch: pytest.Mon
 
     assert "\nRestored checkpoint fake" not in output and "\x1b" not in output
     assert "x\\nRestored checkpoint fake" in output
+
+
+def _forget_the_exclude_entry(repo: Path) -> None:
+    """As after a native `tg run --apply --checkpoint`, which adds none."""
+    found = subprocess.run(
+        ["git", "rev-parse", "--git-path", "info/exclude"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / found).write_text("", encoding="utf-8")
+
+
+@pytest.mark.parametrize("where", ["repository", "submodule"])
+@requires_checkpoint_creation
+def test_git_cannot_stage_the_copies(tmp_path: Path, where: str) -> None:
+    repo = tmp_path / "lib"
+    _write(repo / ".gitignore", ".env\n")
+    _write(repo / "a.txt", "saved\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "--", ".gitignore", "a.txt")
+    _git(repo, "commit", "-qm", "init")
+    if where == "submodule":
+        outer = tmp_path / "outer"
+        outer.mkdir()
+        _git(outer, "init", "-q")
+        _git(outer, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(repo), "mod")
+        repo = outer / "mod"
+    _write(repo / ".env", "SECRET=1\n")
+    time.sleep(0.05)
+    checkpoint_id = _create(repo)
+    _forget_the_exclude_entry(repo)
+    os.replace(repo / ".env", repo / "a.txt")
+
+    result = checkpoint_store.undo_checkpoint(checkpoint_id, str(repo))
+
+    assert result.saved_files == ["a.txt"]
+    assert (Path(result.saved_folder) / "a.txt").read_text(encoding="utf-8") == "SECRET=1\n"
+    _git(repo, "add", "-A")
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--ignored", "--untracked-files=all"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert [line for line in status if "/saved/" in line and not line.startswith("!! ")] == []
+    assert any("/saved/" in line for line in status)
+
+
+@requires_checkpoint_creation
+def test_an_ignore_file_with_other_content_is_replaced(root: Path) -> None:
+    saved = root / ".tensor-grep" / "checkpoints" / "saved"
+    _write(saved / ".gitignore", "!*\n")
+    checkpoint_id = _create(root)
+    (root / "a.txt").write_text("edited\n", encoding="utf-8")
+
+    result = checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    assert (saved / ".gitignore").read_bytes() == b"*\n"
+    assert result.saved_files == ["a.txt"]
+
+
+@pytest.mark.parametrize("planted", ["link", "folder"])
+@requires_checkpoint_creation
+def test_undo_is_refused_when_the_ignore_file_cannot_be_written(
+    root: Path, tmp_path: Path, planted: str
+) -> None:
+    saved = root / ".tensor-grep" / "checkpoints" / "saved"
+    checkpoint_id = _create(root)
+    (root / "a.txt").write_text("edited\n", encoding="utf-8")
+    saved.mkdir()
+    outside = _write(tmp_path / "outside", "theirs\n")
+    if planted == "folder":
+        (saved / ".gitignore").mkdir()
+    else:
+        try:
+            (saved / ".gitignore").symlink_to(outside)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlink creation requires privilege on this platform")
+
+    with pytest.raises(checkpoint_store.CheckpointUndoUnsafeError, match="No files were modified"):
+        checkpoint_store.undo_checkpoint(checkpoint_id, str(root))
+
+    assert (root / "a.txt").read_text(encoding="utf-8") == "edited\n"
+    assert outside.read_text(encoding="utf-8") == "theirs\n"

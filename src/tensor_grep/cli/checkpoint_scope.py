@@ -78,6 +78,26 @@ def _private_folder(folder: Path) -> None:
         raise OSError(f"cannot create the owner-only folder {str(folder)!r}")
 
 
+def _keep_git_away(root: Path, folder: Path) -> None:
+    """``folder/.gitignore`` holds ``*``: the copies can hold what the project ignores, and not
+    every checkpoint has the ``.git/info/exclude`` entry (native tg writes none).
+    """
+    from tensor_grep.cli import checkpoint_undo_io
+
+    marker = folder / ".gitignore"
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{str(marker)!r} is not a regular file")
+        if marker.read_bytes() == b"*\n":
+            return
+        marker.unlink()
+    checkpoint_undo_io._write_for_this_user(root, marker, b"*\n")
+
+
 def save_current(
     root: Path,
     storage: Path,
@@ -116,6 +136,7 @@ def save_current(
             if found := linked_parent(root, [(base / name / "x").relative_to(root).as_posix()]):
                 raise OSError(f"{found!r} is a link")
             _private_folder(base)
+            _keep_git_away(root, base)
             _private_folder(base / name)
             saved.folder = base / name
         copy = saved.folder / (f"{rel}.link" if link else rel)
