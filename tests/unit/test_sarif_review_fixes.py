@@ -13,9 +13,12 @@ import pytest
 from typer.testing import CliRunner
 
 from tensor_grep.backends.ast_wrapper_backend import AstGrepWrapperBackend
-from tensor_grep.cli import _ast_scan_paths
+from tensor_grep.cli import _ast_scan_paths, ast_taint
+from tensor_grep.cli.ast_scan import _occurrence_has_inline_suppression
 from tensor_grep.cli.main import _run_ast_scan_payload, app
 from tensor_grep.cli.sarif import FINGERPRINT_KEY, scan_payload_to_sarif
+
+TAINTED_CALL = "subprocess.run(input(), shell=True)"
 
 
 def _scan(root: Path, pattern: str, **kwargs: Any) -> dict[str, Any]:
@@ -145,7 +148,7 @@ def test_offsets_that_do_not_fit_the_line_give_no_columns(tmp_path: Path) -> Non
 
 def test_taint_results_have_a_full_region_and_honour_inline_ignores(tmp_path: Path) -> None:
     pytest.importorskip("tree_sitter_python")
-    call = "subprocess.run(input(), shell=True)"
+    call = TAINTED_CALL
     (tmp_path / "a.py").write_text(
         f"import subprocess\n{call}\n{call}  # tg-ignore: python-taint-subprocess-shell\n",
         encoding="utf-8",
@@ -311,3 +314,69 @@ def test_folders_below_a_link_give_uris_relative_to_their_common_folder(tmp_path
             result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
             for result in run["results"]
         ) == ["src/a.py", "tests/t.py"], order
+
+
+def test_a_taint_file_replaced_after_the_scan_is_not_read_again(tmp_path: Path) -> None:
+    secret = "\u00e9 outside = 1  # tg-ignore: rule\n"
+    (tmp_path / "a.py").write_text(secret, encoding="utf-8")
+    flow = SimpleNamespace(
+        file="a.py", sink_line=1, sink_span=(3, 10), rule_id="rule", language="python"
+    )
+
+    def refused(path: str) -> bytes:
+        raise ValueError(f"Refusing symlink or reparse point: {path}")
+
+    for read, region, status in (
+        (refused, {}, "new"),
+        (
+            lambda path: (tmp_path / path).read_bytes(),
+            {"startColumn": 3, "endLine": 1, "endColumn": 10},
+            "inline-suppressed",
+        ),
+    ):
+        rows: list[dict[str, object]] = [{}]
+        _ast_scan_paths.annotate_taint(
+            rows, [flow], tmp_path, _occurrence_has_inline_suppression, read
+        )
+        assert rows == [{"sarif_region": region, "sarif_status": status}]
+
+
+def test_taint_regions_use_the_confined_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("tree_sitter_python")
+    source = tmp_path / "a.py"
+    source.write_text(f"import subprocess\n{TAINTED_CALL}\n", encoding="utf-8")
+    read, scan = ast_taint._validate_confined_file, ast_taint.scan_files_taint
+    calls: list[str] = []
+
+    def scan_then_grow(*args: Any, **kwargs: Any) -> Any:
+        result = scan(*args, **kwargs)
+        assert result.flows
+        with source.open("ab") as handle:
+            handle.write(b"#" * ast_taint.MAX_TAINT_FILE_BYTES)
+        calls.clear()
+        return result
+
+    def recorded(path: Any, **kwargs: Any) -> Any:
+        calls.append(str(path))
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(ast_taint, "scan_files_taint", scan_then_grow)
+    monkeypatch.setattr(ast_taint, "_validate_confined_file", recorded)
+    (found,) = _scan(tmp_path, "NOTHING", ruleset_name="subprocess-safe")["results"]
+    assert len(calls) == 1
+    assert _region(found) == {"startLine": 2}
+
+
+def test_an_empty_match_before_a_match_at_the_same_column_keeps_both() -> None:
+    matches = list(re.finditer("(?=TOKEN)|TOKEN", "TOKEN"))
+    rows = _ast_scan_paths.regex_occurrences("a.py", 1, "TOKEN", matches)
+    grouped = _ast_scan_paths.group_occurrences(rows, sarif_root=Path("."))
+    assert [match["endColumn"] for match in grouped[0]["sarif_matches"]] == [1, 6]
+
+
+def test_regex_matches_keep_one_entry_per_line_without_sarif() -> None:
+    line = "TOKEN " * 50
+    matches = list(re.finditer("TOKEN", line))
+    assert len(_ast_scan_paths.regex_occurrences("a.py", 1, line, matches, False)) == 1
